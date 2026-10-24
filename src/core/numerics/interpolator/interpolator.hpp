@@ -12,6 +12,7 @@
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <type_traits>
 
 
 namespace PHARE::core
@@ -26,6 +27,31 @@ namespace PHARE::core
 constexpr int nbrPointsSupport(int interpOrder)
 {
     return interpOrder + 1;
+}
+
+
+
+/** \brief weights of a particle on the dual nodes, along one direction, from its weights on the
+ * primal nodes: the mean of the two primal neighbours.
+ *
+ * Primal and dual have the same ghost width, so dual node j sits between primal nodes j and j+1:
+ * the averaged stencil has one more node than the primal one and starts one node left of it.
+ * The one definition of this average for the gathers, on doubles or on batches of doubles (the
+ * push kernels of boris.hpp).
+ */
+template<typename PrimalWeights, typename AveragedWeights>
+PHARE_ALWAYS_INLINE void averagePrimalWeightsToDual(PrimalWeights const& primal,
+                                                    AveragedWeights& averaged)
+{
+    using Value                = std::remove_cvref_t<decltype(averaged[0])>;
+    constexpr auto nbrAveraged = sizeof(AveragedWeights) / sizeof(Value);
+    static_assert(sizeof(PrimalWeights) == (nbrAveraged - 1) * sizeof(Value));
+
+    Value const half(.5);
+    averaged[0] = half * primal[0];
+    for (std::size_t node = 1; node < nbrAveraged - 1; ++node)
+        averaged[node] = half * (primal[node - 1] + primal[node]);
+    averaged[nbrAveraged - 1] = half * primal[nbrAveraged - 2];
 }
 
 
@@ -542,15 +568,23 @@ protected:
     PHARE_ALWAYS_INLINE auto primalIndexAndWeights_(GridLayout const& layout, ICell const& iCell_,
                                                     Delta const& delta)
     {
+        primalIndexAndWeights_(layout.AMRToLocal(Point{iCell_}), delta, primal_startIndex_,
+                               primal_weights_);
+    }
+
+    // same from a local cell index, into caller-owned arrays
+    template<typename LocalCell, typename Delta>
+    PHARE_ALWAYS_INLINE static void primalIndexAndWeights_(LocalCell const& iCell,
+                                                           Delta const& delta, auto& startIndex,
+                                                           auto& weights)
+    {
         auto constexpr primal = QtyCentering::primal;
-        auto iCell            = layout.AMRToLocal(Point{iCell_});
         for (auto iDim = 0u; iDim < dimension; ++iDim)
         {
-            auto const shift         = computeStartLeftShift<QtyCentering, primal>(delta[iDim]);
-            primal_startIndex_[iDim] = iCell[iDim] - shift;
-            weightComputer_.computeWeight(
-                detail::interpolator_relative_position<primal>(delta[iDim], shift),
-                primal_weights_[iDim]);
+            auto const shift = computeStartLeftShift<QtyCentering, primal>(delta[iDim]);
+            startIndex[iDim] = iCell[iDim] - shift;
+            Weighter<interpOrder>{}.computeWeight(
+                detail::interpolator_relative_position<primal>(delta[iDim], shift), weights[iDim]);
         }
     }
 
@@ -574,14 +608,14 @@ public:
         using Scalar    = HybridQuantity::Scalar;
 
         // the particle's weights are computed once, on the primal nodes and averaged to the
-        // dual ones (computeGatherWeights_); each E and B component then picks, direction by
+        // dual ones (gatherWeights_); each E and B component then picks, direction by
         // direction, the set matching its centering. E and B share them: with B gathered by
         // its own dual weights, a cold plasma drifting at v would not see E + v x B = 0 at the
         // particle where B curves, since Ohm's law builds E = -v x B from B averaged to the E
         // nodes: an error of (k dx)^2/8 to (k dx)^2/4 of the magnetic force.
 
-        computeGatherWeights_(layout, currPart.iCell, currPart.delta);
-        auto const indexWeights = gatherIndexWeights_();
+        auto const gatherWeights = gatherWeights_(layout, currPart.iCell, currPart.delta);
+        auto const indexWeights  = gatherWeights.indexWeights();
 
         E_B_tuple particle_EB;
         auto& [pE, pB]        = particle_EB;
@@ -689,15 +723,24 @@ protected:
     using AveragedWeights
         = std::array<std::array<double, nbrPointsSupport(interpOrder) + 1>, dimension>;
 
-    Weighter<interpOrder> weightComputer_;
     MeshToParticle<dimension> meshToParticle_;
     ParticleToMesh<dimension> particleToMesh_;
 
     Starts primal_startIndex_;
     Weights primal_weights_;
 
-    Starts averagedToDual_startIndex_;
-    AveragedWeights averagedToDual_weights_;
+    struct GatherWeights
+    {
+        Starts dualStarts;
+        AveragedWeights dualWeights;
+        Starts primalStarts;
+        Weights primalWeights;
+
+        NO_DISCARD auto indexWeights() const
+        {
+            return std::forward_as_tuple(dualStarts, dualWeights, primalStarts, primalWeights);
+        }
+    };
 
     // E and B are gathered as if first averaged to the moment (primal) nodes along their dual
     // directions: the dual node between primal nodes j and j+1 weighs the mean of their weights.
@@ -706,37 +749,24 @@ protected:
     // (Ions::computeChargeFluxOnENodes), and that current has the density's shape. Gathering E
     // with the dual weights would need a current deposited with them, narrower than the density
     // Ohm's law divides it by: the density behind a strong shock then empties (#1577).
+    //
+    // Returned by value: per-particle scratch, which can live in registers.
     template<typename GridLayout, typename ICell, typename Delta>
-    PHARE_ALWAYS_INLINE void computeGatherWeights_(GridLayout const& layout, ICell const& iCell,
-                                                   Delta const& delta)
+    PHARE_ALWAYS_INLINE static GatherWeights gatherWeights_(GridLayout const& layout,
+                                                            ICell const& iCell, Delta const& delta)
     {
-        primalIndexAndWeights_(layout, iCell, delta);
+        GatherWeights g;
+        primalIndexAndWeights_(layout.AMRToLocal(Point{iCell}), delta, g.primalStarts,
+                               g.primalWeights);
         for (auto iDim = 0u; iDim < dimension; ++iDim)
-            averagePrimalWeightsToDual_(iDim);
-    }
-
-    // primal and dual have the same ghost width, so dual node j sits between primal nodes j and
-    // j+1: the averaged stencil starts one dual node left of the primal one
-    PHARE_ALWAYS_INLINE void averagePrimalWeightsToDual_(std::size_t const iDim)
-    {
-        auto const& primalWeights = primal_weights_[iDim];
-        auto& averaged            = averagedToDual_weights_[iDim];
-
-        // the averaged stencil starts one dual node left of the primal one: for a particle at the
-        // particle ghost width outside the patch, that node is the last field ghost node, at
-        // every order
-        assert(primal_startIndex_[iDim] > 0 && "the averaged stencil starts left of the field");
-        averagedToDual_startIndex_[iDim] = primal_startIndex_[iDim] - 1;
-        averaged.front()                 = .5 * primalWeights.front();
-        for (auto node = 1u; node < primalWeights.size(); ++node)
-            averaged[node] = .5 * (primalWeights[node - 1] + primalWeights[node]);
-        averaged.back() = .5 * primalWeights.back();
-    }
-
-    NO_DISCARD auto gatherIndexWeights_() const
-    {
-        return std::forward_as_tuple(averagedToDual_startIndex_, averagedToDual_weights_,
-                                     primal_startIndex_, primal_weights_);
+        {
+            // for a particle at the particle ghost width outside the patch, that node is the last
+            // field ghost node, at every order
+            assert(g.primalStarts[iDim] > 0 && "the averaged stencil starts left of the field");
+            g.dualStarts[iDim] = g.primalStarts[iDim] - 1;
+            averagePrimalWeightsToDual(g.primalWeights[iDim], g.dualWeights[iDim]);
+        }
+        return g;
     }
 
 private:
