@@ -960,9 +960,12 @@ struct IonUpdaterOwnershipTest : public IonUpdaterTest<DimInterpT>
         }
     }
 
+    // the live particles of a sorted (bag layout) array
     static std::size_t count(auto const& particles, auto&& predicate)
     {
-        return sum_from(particles, [&](auto const& p) { return predicate(p) ? 1ul : 0ul; });
+        std::size_t n = 0;
+        particles.forEachLiveParticle([&](auto const& p) { n += predicate(p) ? 1 : 0; });
+        return n;
     }
 
     // particles of `cell` whose displacement takes them into the next cell
@@ -975,7 +978,9 @@ struct IonUpdaterOwnershipTest : public IonUpdaterTest<DimInterpT>
 
     static double weights(auto const& particles)
     {
-        return sum_from(particles, [](auto const& particle) { return particle.weight; });
+        double w = 0;
+        particles.forEachLiveParticle([&](auto const& particle) { w += particle.weight; });
+        return w;
     }
 
     static double total(auto const& field) { return sum(field); }
@@ -1018,7 +1023,9 @@ struct IonUpdaterOwnershipTest : public IonUpdaterTest<DimInterpT>
         for (auto& pop : this->ions)
         {
             auto const& domain = pop.domainParticles();
-            EXPECT_EQ(domain.size(), nbrDomain[ipop] + (withNonOwned ? 0 : nbrEntering[ipop]));
+            // a domain array sorted by the updater (particle_sort) has free slots in its rows:
+            // size() is its storage, liveSize() its number of particles
+            EXPECT_EQ(domain.liveSize(), nbrDomain[ipop] + (withNonOwned ? 0 : nbrEntering[ipop]));
             EXPECT_EQ(count(domain, [&](auto const& p) { return !boxing.isOwned(p.iCell); }), 0u);
             ++ipop;
         }
@@ -1139,7 +1146,7 @@ struct IonUpdaterOwnershipTest : public IonUpdaterTest<DimInterpT>
 
             if (mode == UpdaterMode::all)
             {
-                EXPECT_EQ(pop.domainParticles().size(), nbrDomain[ipop]);
+                EXPECT_EQ(pop.domainParticles().liveSize(), nbrDomain[ipop]);
                 EXPECT_EQ(pop.patchGhostParticles().size(), 0u);
                 // the others stay in the level ghost layer
                 EXPECT_EQ(pop.levelGhostParticles().size(), nbrStaying[ipop]);
@@ -1180,7 +1187,7 @@ TYPED_TEST(IonUpdaterOwnershipTest, particleEnteringNonOwnedCellLeavesDomainAndI
         auto const& domain     = pop.domainParticles();
         auto const& patchGhost = pop.patchGhostParticles();
 
-        EXPECT_EQ(domain.size(), nbrDomain[ipop] - nbrCrossing[ipop]);
+        EXPECT_EQ(domain.liveSize(), nbrDomain[ipop] - nbrCrossing[ipop]);
         EXPECT_EQ(
             TestFixture::count(domain, [&](auto const& p) { return !boxing.isOwned(p.iCell); }),
             0u);
