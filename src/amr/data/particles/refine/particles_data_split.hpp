@@ -207,8 +207,7 @@ namespace amr
                 };
 
 
-                for (auto const& particle : srcInteriorParticles)
-                {
+                srcInteriorParticles.forEachLiveParticle([&](auto const& particle) {
                     std::array<typename ParticleArray::value_type, nbRefinedPart> refinedParticles;
                     auto particleRefinedPos = toFineGrid<interpOrder>(particle);
 
@@ -259,7 +258,7 @@ namespace amr
                                          std::back_inserter(destDomainParticles), isInDest);
                         }
                     } // end is candidate for split
-                } // end loop on source particle arrays
+                }); // end loop on source particles
             } // loop on destination box
         }
 

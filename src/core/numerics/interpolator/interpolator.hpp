@@ -758,7 +758,8 @@ public:
     }
 
 
-    /**\brief deposit the density and flux of all particles in the range on the mesh
+    /**\brief deposit the density and flux of all particles in the range on the mesh (the live
+     * particles of a ParticleArray)
      */
     template<typename ParticleRange, typename VecField, typename GridLayout, typename Field>
     inline void operator()(ParticleRange& particleRange, Field& particleDensity, VecField& flux,
@@ -766,8 +767,9 @@ public:
     {
         PHARE_LOG_START(3, "ParticleToMesh::operator()");
 
-        for (auto const& part : particleRange)
+        forEachParticle(particleRange, [&](auto const& part) {
             deposit(part, particleDensity, flux, layout, coef);
+        });
 
         PHARE_LOG_STOP(3, "ParticleToMesh::operator()");
     }
@@ -779,6 +781,18 @@ public:
     }
 
 
+
+
+    // fn(particle) over a range, or over the live particles of a ParticleArray
+    template<typename ParticleRange, typename Fn>
+    static void forEachParticle(ParticleRange&& range, Fn&& fn)
+    {
+        if constexpr (requires { range.forEachLiveParticle(fn); })
+            range.forEachLiveParticle(fn);
+        else
+            for (auto const& part : range)
+                fn(part);
+    }
 
 
     /**
@@ -955,16 +969,14 @@ public:
     inline void operator()(ParticleRange&& particleRange, TensorField& momentumTensor,
                            GridLayout const& layout, double mass = 1.)
     {
-        auto begin                           = particleRange.begin();
-        auto end                             = particleRange.end();
         auto& startIndex_                    = this->primal_startIndex_;
         auto& weights_                       = this->primal_weights_;
         auto const& [xx, xy, xz, yy, yz, zz] = momentumTensor();
 
         PHARE_LOG_START(3, "ParticleToMesh::operator()");
 
-        for (auto currPart = begin; currPart != end; ++currPart)
-        {
+        this->forEachParticle(particleRange, [&](auto const& particle) {
+            auto const* const currPart = &particle;
             this->template indexAndWeights_<QtyCentering, QtyCentering::primal>(
                 layout, currPart->iCell, currPart->delta);
 
@@ -986,7 +998,7 @@ public:
             this->particleToMesh_(
                 zz, *currPart, [](auto const& part) { return part.v[2] * part.v[2]; }, startIndex_,
                 weights_, mass);
-        }
+        });
         PHARE_LOG_STOP(3, "ParticleToMesh::operator()");
     }
 };

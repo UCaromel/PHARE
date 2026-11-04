@@ -22,7 +22,7 @@ public:
         using Packer       = core::ParticlePacker<dim>;
 
         Packer packer(particles);
-        core::ContiguousParticles<dim> copy{particles.size()};
+        core::ContiguousParticles<dim> copy{packer.size()};
         packer.pack(copy);
 
         std::size_t part_idx = 0;

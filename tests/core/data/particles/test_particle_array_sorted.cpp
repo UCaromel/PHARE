@@ -1,7 +1,9 @@
-// Sorted mode of ParticleArray: bag sort (sortBags), row layout (layoutRows), compaction and the
-// box queries / cell counter on sorted arrays, checked against brute force.
+// Sorted mode of ParticleArray: bag sort (sortBags), row layout (layoutRows), compaction, the
+// box queries / cell counter on sorted arrays checked against brute force, and readers that leave
+// the layout untouched.
 
 #include "core/data/particles/particle_array.hpp"
+#include "core/data/particles/particle_packer.hpp"
 
 #include "gtest/gtest.h"
 
@@ -25,6 +27,26 @@ bool inBox(std::array<int, dim> const& cell, Box<int, dim> const& box)
     return true;
 }
 
+
+// everything a later sortBags depends on: the layout and the particles of the live slots
+template<std::size_t dim>
+void expectSameStorage(ParticleArray<dim> const& a, ParticleArray<dim> const& b)
+{
+    ASSERT_EQ(a.rawSize(), b.rawSize());
+    ASSERT_EQ(a.bagged(), b.bagged());
+    ASSERT_EQ(a.csrValid(), b.csrValid());
+    ASSERT_EQ(a.csrPrefix(), b.csrPrefix());
+    if (a.csrValid())
+    {
+        ASSERT_EQ(a.csr(), b.csr());
+        for (int k = 0; k < a.nbrCells(); ++k)
+            ASSERT_EQ(a.rowEnds()[k], b.rowEnds()[k]);
+    }
+    a.forEachLiveRun([&](std::size_t first, std::size_t last) {
+        for (auto i = first; i < last; ++i)
+            ASSERT_EQ(a.raw(i), b.raw(i));
+    });
+}
 
 /** random "pushes" on a bag layout: 5 % of the live particles move to a neighbour cell (some
  * leave the owned box), particles are appended (sometimes all in one cell: row overflow and
@@ -113,6 +135,22 @@ void randomBagSorts(unsigned const seed, int const steps)
         EXPECT_EQ(array.nbr_particles_in(query), inQuery);
         EXPECT_EQ(exported.size(), inQuery);
         EXPECT_EQ(perCells, inQuery);
+
+        // readers leave the storage as it is
+        auto const before = array;
+        ContiguousParticles<dim> packed{ParticlePacker<dim>{array}.size()};
+        ParticlePacker<dim>{array}.pack(packed);
+        EXPECT_EQ(packed.size(), expected.size());
+        EXPECT_TRUE(array == before);
+        std::size_t nLive = 0;
+        array.forEachLiveParticle([&](auto const&) { ++nLive; });
+        EXPECT_EQ(nLive, expected.size());
+        expectSameStorage(array, before);
+        // the cell map, built from the live slots when the CSR is not valid
+        auto unsorted = array;
+        unsorted.invalidateCSR();
+        EXPECT_EQ(unsorted.nbr_particles_in(query), inQuery);
+        EXPECT_EQ(unsorted.bagged(), array.bagged());
     };
 
     array.sortBags(keyOf, 0, crossers, scratch);
