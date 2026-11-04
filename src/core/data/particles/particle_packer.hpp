@@ -36,30 +36,27 @@ public:
 
     NO_DISCARD static auto& keys() { return keys_; }
 
-    NO_DISCARD auto get(std::size_t i) const { return get(particles_[i]); }
-    NO_DISCARD bool hasNext() const { return it_ < particles_.size(); }
-    NO_DISCARD auto next() { return get(it_++); }
+    // number of particles pack() writes: the live particles of the array
+    NO_DISCARD std::size_t size() const { return particles_.liveSize(); }
 
-    void pack(ContiguousParticles<dim>& copy)
+    // the live particles in live order (ParticleArray::forEachLiveParticle), the array untouched
+    void pack(ContiguousParticles<dim>& copy) const
     {
         auto copyTo = [](auto& a, auto& idx, auto size, auto& v) {
             std::copy(a.begin(), a.begin() + size, v.begin() + (idx * size));
         };
         std::size_t idx = 0;
-        while (this->hasNext())
-        {
-            auto next        = this->next();
-            copy.weight[idx] = std::get<0>(next);
-            copyTo(std::get<1>(next), idx, dim, copy.iCell);
-            copyTo(std::get<2>(next), idx, dim, copy.delta);
-            copyTo(std::get<3>(next), idx, 3, copy.v);
+        particles_.forEachLiveParticle([&](Particle<dim> const& particle) {
+            copy.weight[idx] = particle.weight;
+            copyTo(particle.iCell, idx, dim, copy.iCell);
+            copyTo(particle.delta, idx, dim, copy.delta);
+            copyTo(particle.v, idx, 3, copy.v);
             idx++;
-        }
+        });
     }
 
 private:
     ParticleArray<dim> const& particles_;
-    std::size_t it_ = 0;
     static inline std::array<std::string, n_keys> const keys_{"weight", "iCell", "delta", "v"};
 
     static_assert(std::tuple_size_v<decltype(get(default_particle))> == n_keys);

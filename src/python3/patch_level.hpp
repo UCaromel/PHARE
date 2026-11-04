@@ -296,13 +296,13 @@ public:
 
         auto getParticleData = [&](Inner& inner, GridLayout& grid, std::string patchID,
                                    std::string key, auto& particles) {
-            if (particles.size() == 0)
+            if (particles.liveSize() == 0)
                 return;
 
             if (!inner.count(key))
                 inner.emplace(key, Nested());
 
-            auto& patch_data = inner[key].emplace_back(particles.size());
+            auto& patch_data = inner[key].emplace_back(particles.liveSize());
             setPatchDataFromGrid(patch_data, grid, patchID);
             core::ParticlePacker<dimension>{particles}.pack(patch_data.data);
         };

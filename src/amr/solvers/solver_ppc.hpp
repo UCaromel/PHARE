@@ -636,15 +636,19 @@ void SolverPPC<HybridModel, AMR_Types>::moveIons_(level_t& level, HybridModel& m
     {
         PHARE_LOG_SCOPE(1, "SolverPPC::moveIons::fillIonGhostParticles");
 
-        // the filter below is exact only if the updater kept owned domain particles only
+        // the filter below is exact only if the updater kept owned domain particles only;
+        // walks the live particles: a bag layout has holes
         PHARE_DEBUG_DO({
             for (auto& patch : rm.enumerate(level, ions))
             {
                 auto const& boxes = levelBoxing.at(amr::to_string(patch->getGlobalId()));
                 for (auto const& pop : ions)
-                    for (auto const& particle : pop.domainParticles())
+                {
+                    pop.domainParticles().forEachLiveParticle([&](auto const& particle) {
                         if (!boxes.isOwned(particle.iCell))
                             throw std::runtime_error("domain particle outside owned cells");
+                    });
+                }
             }
         })
 

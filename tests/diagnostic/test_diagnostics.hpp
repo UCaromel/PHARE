@@ -182,7 +182,7 @@ void validateParticleDump(Simulator& sim, Hi5Diagnostic& hi5)
     auto& hybridModel = *sim.getHybridModel();
 
     auto checkParticles = [&](auto& hifile, auto& particles, auto path) {
-        if (!particles.size())
+        if (!particles.liveSize())
             return;
         auto weightV = hifile.template read_data_set_flat<float, 2>(path + "weight");
         auto vV      = hifile.template read_data_set_flat<float, 2>(path + "v");
@@ -190,26 +190,26 @@ void validateParticleDump(Simulator& sim, Hi5Diagnostic& hi5)
         auto deltaV  = hifile.template read_data_set_flat<float, 2>(path + "delta");
 
         core::ParticlePacker packer{particles};
+        core::ContiguousParticles<std::decay_t<decltype(particles)>::dimension> packed{
+            packer.size()};
+        packer.pack(packed);
 
         auto first            = packer.empty();
         std::size_t iCellSize = std::get<1>(first).size();
         std::size_t deltaSize = std::get<2>(first).size();
         std::size_t vSize     = std::get<3>(first).size();
-        std::size_t part_idx  = 0;
-        while (packer.hasNext())
+        for (std::size_t part_idx = 0; part_idx < packed.size(); ++part_idx)
         {
-            auto next = packer.next();
-
             for (std::size_t i = 0; i < iCellSize; i++)
-                EXPECT_EQ(iCellV[(part_idx * iCellSize) + i], std::get<1>(next)[i]);
+                EXPECT_EQ(iCellV[(part_idx * iCellSize) + i],
+                          packed.iCell[(part_idx * iCellSize) + i]);
 
             for (std::size_t i = 0; i < deltaSize; i++)
-                EXPECT_FLOAT_EQ(deltaV[(part_idx * deltaSize) + i], std::get<2>(next)[i]);
+                EXPECT_FLOAT_EQ(deltaV[(part_idx * deltaSize) + i],
+                                packed.delta[(part_idx * deltaSize) + i]);
 
             for (std::size_t i = 0; i < vSize; i++)
-                EXPECT_FLOAT_EQ(vV[(part_idx * vSize) + i], std::get<3>(next)[i]);
-
-            part_idx++;
+                EXPECT_FLOAT_EQ(vV[(part_idx * vSize) + i], packed.v[(part_idx * vSize) + i]);
         }
     };
 

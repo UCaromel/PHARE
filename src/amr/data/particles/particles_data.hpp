@@ -120,13 +120,13 @@ namespace amr
 
             auto putParticles = [&](std::string name, auto& particles) {
                 // SAMRAI errors on writing 0 size arrays
-                if (particles.size() == 0)
+                if (particles.liveSize() == 0)
                     return;
 
                 particles.sortMapping();
 
                 Packer packer(particles);
-                core::ContiguousParticles<dim> soa{particles.size()};
+                core::ContiguousParticles<dim> soa{packer.size()};
                 packer.pack(soa);
 
                 std::size_t part_idx = 0;
