@@ -488,7 +488,7 @@ namespace amr
             // first copy particles that fall into our domain array
             // they can come from the source domain or patch ghost
             auto const destBox = myDomainBox * overlapBox;
-            auto new_size      = domainParticles.size();
+            auto new_size      = domainParticles.rawSize();
 
             if (!destBox.empty())
             {
@@ -507,7 +507,7 @@ namespace amr
             SAMRAI::hier::BoxContainer ghostLayerBoxes{};
             ghostLayerBoxes.removeIntersections(overlapBox, myDomainBox);
 
-            new_size = domainParticles.size();
+            new_size = domainParticles.rawSize();
             for (auto& selectionBox : ghostLayerBoxes)
             {
                 if (!selectionBox.empty())
@@ -542,7 +542,7 @@ namespace amr
             // first copy particles that fall into our domain array
             // they can come from the source domain or patch ghost
             auto destBox  = myDomainBox * overlapBox;
-            auto new_size = domainParticles.size();
+            auto new_size = domainParticles.rawSize();
             auto offset   = transformation.getOffset();
             auto offseter = [&](auto const& particle) {
                 // we make a copy because we do not want to
@@ -586,7 +586,7 @@ namespace amr
             SAMRAI::hier::BoxContainer ghostLayerBoxes{};
             ghostLayerBoxes.removeIntersections(overlapBox, myDomainBox);
 
-            new_size = domainParticles.size();
+            new_size = domainParticles.rawSize();
             for (auto& selectionBox : ghostLayerBoxes)
             {
                 if (!selectionBox.empty())
@@ -781,7 +781,7 @@ void ParticlesData<ParticleArray_t>::unpack_from_ghost(SAMRAI::tbox::MessageStre
     auto& particleArray = *tmp.get(numberParticles);
     stream.unpack(particleArray.data(), numberParticles);
 
-    domainParticles.reserve(domainParticles.size() + numberParticles);
+    domainParticles.reserve(domainParticles.rawSize() + numberParticles);
     // we disregard the overlap boxes in this function
     // contrary to unpack_cell_overlap.
     // the reason is that we only get here when we're unpacking
