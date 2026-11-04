@@ -37,6 +37,29 @@ struct Xsimd
 
 inline constexpr std::size_t laneCount = 8;
 
+
+/** slot i and slot count of the storage the kernels walk: the raw storage of a ParticleArray
+ * (raw(), rawSize(): holes of a bag layout included, the kernels skip them by its rows), the
+ * elements of any other range
+ */
+template<typename Particles>
+[[gnu::always_inline]] inline decltype(auto) rawAt(Particles& particles, std::size_t const i)
+{
+    if constexpr (requires { particles.raw(i); })
+        return particles.raw(i);
+    else
+        return particles[i];
+}
+
+template<typename Particles>
+[[gnu::always_inline]] inline std::size_t rawSize(Particles const& particles)
+{
+    if constexpr (requires { particles.rawSize(); })
+        return particles.rawSize();
+    else
+        return particles.size();
+}
+
 // lane pointers of one block of laneCount particles: same member names as the push kernel's
 // lane block (delta, cell, v), each pointing to laneCount contiguous values
 template<std::size_t dim>
@@ -75,7 +98,7 @@ struct AoSLanes
     {
         for (std::size_t l = 0; l < laneCount; ++l)
         {
-            auto const& part = particles[std::min(i0 + l, size - 1)];
+            auto const& part = rawAt(particles, std::min(i0 + l, size - 1));
             blk.weight[l]    = part.weight;
             for (std::size_t d = 0; d < dim; ++d)
             {

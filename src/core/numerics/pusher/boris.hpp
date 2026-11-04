@@ -13,6 +13,7 @@
 
 
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <sstream>
@@ -115,7 +116,7 @@ public:
 #endif
         for (; idx < end; ++idx)
         {
-            auto& currPart = particles[idx];
+            auto& currPart = hyb::rawAt(particles, idx);
 
             //  get electromagnetic fields interpolated on the particles of rangeOut stop at newEnd.
             //  get the particle velocity from t=n to t=n+1
@@ -165,7 +166,7 @@ public:
         postCrossings_.clear();
 
         auto moveOne = [&](std::size_t const idx) {
-            auto& currPart = particles[idx];
+            auto& currPart = hyb::rawAt(particles, idx);
 
             std::array<int, dim> midCell;
             if (!advancePosition_(halfDtOverDl, currPart, currPart, midCell)) [[unlikely]]
@@ -220,7 +221,7 @@ public:
 #endif
                 for (std::size_t l = 0; l < n; ++l)
                 {
-                    auto& part = particles[idx + l];
+                    auto& part = hyb::rawAt(particles, idx + l);
                     std::array<int, dim> oldCell, midCell, newCell;
                     for (std::size_t iDim = 0; iDim < dim; ++iDim)
                     {
@@ -239,12 +240,50 @@ public:
                 }
             });
 
-        for (auto const& [idx, oldCell, newCell] : preCrossings_)
-            particles.map_icell_change(oldCell, newCell, idx);
-        for (auto const& [idx, oldCell, newCell] : postCrossings_)
-            particles.map_icell_change(oldCell, newCell, idx);
+        if (particles.mapValid()) // a sorted array does not keep its cell map
+        {
+            for (auto const& [idx, oldCell, newCell] : preCrossings_)
+                particles.map_icell_change(oldCell, newCell, idx);
+            for (auto const& [idx, oldCell, newCell] : postCrossings_)
+                particles.map_icell_change(oldCell, newCell, idx);
+        }
 
         return selector(range);
+    }
+
+
+    /** fn(idx, cellBefore, cellAfter) for every particle of the last moveInPlace whose iCell
+     * differs between before and after the push, in ascending idx (the input of the bag sort,
+     * ParticleArray::sortBags)
+     */
+    template<typename Fn>
+    void forEachCellChange(Fn&& fn) const
+    {
+        std::size_t ipre = 0, ipost = 0;
+        while (ipre < preCrossings_.size() or ipost < postCrossings_.size())
+        {
+            bool const havePre  = ipre < preCrossings_.size();
+            bool const havePost = ipost < postCrossings_.size();
+            if (havePre and havePost and preCrossings_[ipre].idx == postCrossings_[ipost].idx)
+            {
+                if (preCrossings_[ipre].oldCell != postCrossings_[ipost].newCell)
+                    fn(preCrossings_[ipre].idx, preCrossings_[ipre].oldCell,
+                       postCrossings_[ipost].newCell);
+                ++ipre, ++ipost;
+            }
+            else if (havePre and (!havePost or preCrossings_[ipre].idx < postCrossings_[ipost].idx))
+            {
+                fn(preCrossings_[ipre].idx, preCrossings_[ipre].oldCell,
+                   preCrossings_[ipre].newCell);
+                ++ipre;
+            }
+            else
+            {
+                fn(postCrossings_[ipost].idx, postCrossings_[ipost].oldCell,
+                   postCrossings_[ipost].newCell);
+                ++ipost;
+            }
+        }
     }
 
 
@@ -299,16 +338,16 @@ public:
                                      Interpolator& interpolator, GridLayout const& layout,
                                      double const coef1, OnPushed&& onPushed)
     {
-        using Particle_t = std::decay_t<decltype(particles[0])>;
+        using Particle_t = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
 
         auto pushOne = [&](std::size_t const idx) {
-            Particle_t pushed = particles[idx];
+            Particle_t pushed = hyb::rawAt(particles, idx);
             push(pushed, emFields, interpolator, layout, coef1);
             onPushed(pushed);
         };
 
         auto const fields = blockFields_(emFields, layout);
-        auto const end    = particles.size();
+        auto const end    = hyb::rawSize(particles);
         PushBlock block;
         pushBlocks_<Interpolator, Backend>(
             particles, 0, end, fields, coef1, block,
@@ -321,7 +360,7 @@ public:
                 }
                 for (std::size_t l = 0; l < n; ++l)
                 {
-                    Particle_t pushed = particles[idx + l];
+                    Particle_t pushed = hyb::rawAt(particles, idx + l);
                     for (std::size_t iDim = 0; iDim < dim; ++iDim)
                     {
                         pushed.iCell[iDim] = block.cell[iDim][l];
@@ -355,10 +394,10 @@ public:
                                             double const coef1, Targets const& targets,
                                             Keep const& keep)
     {
-        using Particle_t = std::decay_t<decltype(particles[0])>;
+        using Particle_t = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
 
         auto const fields = blockFields_(emFields, layout);
-        auto const end    = particles.size();
+        auto const end    = hyb::rawSize(particles);
         PushBlock block;
         double weight[blockSize];
         hyb::LanePtrs<dim> lanes;
@@ -378,7 +417,7 @@ public:
                 {
                     for (auto i = idx; i < idx + n; ++i)
                     {
-                        Particle_t pushed = particles[i];
+                        Particle_t pushed = hyb::rawAt(particles, i);
                         push(pushed, emFields, interpolator, layout, coef1);
                         if (keep(pushed.iCell))
                             interpolator.depositOn(pushed, targets, layout);
@@ -386,7 +425,7 @@ public:
                     return;
                 }
                 for (std::size_t l = 0; l < blockSize; ++l)
-                    weight[l] = particles[idx + std::min(l, n - 1)].weight;
+                    weight[l] = hyb::rawAt(particles, idx + std::min(l, n - 1)).weight;
                 Interpolator::template depositLanesOOL<Backend>(lanes, n, fields.amrToLocal,
                                                                 targets, 1., keep);
             });
@@ -478,12 +517,13 @@ private:
         auto const& particles = range.array();
         for (auto idx = failedIdx + 1; idx < range.iend(); ++idx)
         {
-            auto part = particles[idx];
+            auto part = hyb::rawAt(particles, idx);
             std::array<int, dim> cell;
             if (!advancePosition_(halfDtOverDl_, part, part, cell))
                 throwMovedTwoCells_("PrePush", halfDtOverDl_, part);
         }
-        throwMovedTwoCells_("PostPush", halfDtOverDl_, particles[failedIdx], &em, &layout);
+        throwMovedTwoCells_("PostPush", halfDtOverDl_, hyb::rawAt(particles, failedIdx), &em,
+                            &layout);
     }
 
 
@@ -800,7 +840,7 @@ private:
         // every particle goes through the same, vectorised, arithmetic
         for (std::size_t l = 0; l < blockSize; ++l)
         {
-            auto const& part = particles[first + std::min(l, n - 1)];
+            auto const& part = hyb::rawAt(particles, first + std::min(l, n - 1));
             for (std::size_t iDim = 0; iDim < dim; ++iDim)
             {
                 b.delta[iDim][l] = part.delta[iDim];
@@ -1128,7 +1168,7 @@ private:
                   hyb::xs::bd (&delta)[dim], hyb::xs::bi (&cell)[dim], hyb::xs::bd (&v)[3])
     {
         using namespace hyb::xs;
-        using P                  = std::decay_t<decltype(particles[0])>;
+        using P                  = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
         constexpr std::size_t qC = (dim + 1) / 2; // qwords of iCell (+ padding)
         constexpr std::size_t nq = qC + dim + 3;
         static_assert(offsetof(P, weight) == 0 and offsetof(P, iCell) == 8
@@ -1138,15 +1178,16 @@ private:
         __m512d z[blockSize];
         // a full zmm read of a particle ends inside the next one: masked only for the last
         // particle of the array
-        if (mask == 0xFF or first + n < particles.size()) [[likely]]
+        if (mask == 0xFF or first + n < hyb::rawSize(particles)) [[likely]]
             for (std::size_t l = 0; l < blockSize; ++l)
-                z[l] = _mm512_loadu_pd(
-                    reinterpret_cast<double const*>(&particles[first + std::min(l, n - 1)]) + 1);
+                z[l] = _mm512_loadu_pd(reinterpret_cast<double const*>(
+                                           &hyb::rawAt(particles, first + std::min(l, n - 1)))
+                                       + 1);
         else
             for (std::size_t l = 0; l < blockSize; ++l)
-                z[l] = _mm512_maskz_loadu_pd(
-                    mask,
-                    reinterpret_cast<double const*>(&particles[first + std::min(l, n - 1)]) + 1);
+                z[l] = _mm512_maskz_loadu_pd(mask, reinterpret_cast<double const*>(&hyb::rawAt(
+                                                       particles, first + std::min(l, n - 1)))
+                                                       + 1);
         __m512d t[blockSize], u[blockSize];
         for (std::size_t p = 0; p < blockSize / 2; ++p)
         {
@@ -1190,7 +1231,7 @@ private:
     [[gnu::always_inline]] void writeBackLanesAoS_(Particles& particles, std::size_t const first,
                                                    std::size_t const n, PushBlock const& b)
     {
-        using P                  = std::decay_t<decltype(particles[0])>;
+        using P                  = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
         constexpr std::size_t qC = (dim + 1) / 2;
         constexpr std::size_t nq = qC + dim + 3;
         static_assert(offsetof(P, weight) == 0 and offsetof(P, iCell) == 8
@@ -1228,8 +1269,9 @@ private:
         unsigned pre = 0;
         for (std::size_t l = 0; l < n; ++l)
         {
-            auto const* c = reinterpret_cast<std::uint32_t const*>(&particles[first + l].iCell[0]);
-            bool diff     = false;
+            auto const* c = reinterpret_cast<std::uint32_t const*>(
+                &hyb::rawAt(particles, first + l).iCell[0]);
+            bool diff = false;
             for (std::size_t k = 0; k < qC; ++k)
             {
                 std::uint64_t old = c[2 * k];
@@ -1250,7 +1292,8 @@ private:
                 newCell[iDim] = b.cell[iDim][l];
             }
             if (pre >> l & 1u)
-                preCrossings_.push_back({first + l, particles[first + l].iCell, midCell});
+                preCrossings_.push_back(
+                    {first + l, hyb::rawAt(particles, first + l).iCell, midCell});
             if (post >> l & 1u)
                 postCrossings_.push_back({first + l, midCell, newCell});
         }
@@ -1282,7 +1325,7 @@ private:
         {
             if (l >= n)
                 break;
-            double* const p = reinterpret_cast<double*>(&particles[first + l]) + 1;
+            double* const p = reinterpret_cast<double*>(&hyb::rawAt(particles, first + l)) + 1;
             __m512d const y = row(l);
             if constexpr (nq == 8)
                 _mm512_storeu_pd(p, y);
@@ -1329,7 +1372,7 @@ private:
                 st(&newV[c][0], v[c]);
             for (std::size_t l = 0; l < n; ++l)
             {
-                auto& part = particles[idx + l];
+                auto& part = hyb::rawAt(particles, idx + l);
                 std::array<int, dim> cellAfter;
                 for (std::size_t iDim = 0; iDim < dim; ++iDim)
                 {
@@ -1348,14 +1391,39 @@ private:
 #endif // PHARE_HYB_XSIMD
 
     /** the particles [begin, end) pushed by blocks of blockSize into block, after(idx, n, ok)
-     * called for each block in ascending idx (ok: pushBlock_'s return)
+     * called for each block in ascending idx (ok: pushBlock_'s return).
+     * A bag layout (sorted ParticleArray, whole array) has holes between its rows: blocks per
+     * row, the last block of a row partial, then blocks over the unsorted appends.
      */
     template<typename Interpolator_t, typename Backend, typename Particles, typename After>
     [[gnu::always_inline]] void pushBlocks_(Particles const& particles, std::size_t const begin,
                                             std::size_t const end, BlockFields const& f,
                                             double const coef1, PushBlock& block, After&& after)
     {
-        for (auto idx = begin; idx < end; idx += blockSize)
+        std::size_t idx = begin;
+        if constexpr (requires { particles.bagged(); })
+        {
+            if (particles.bagged())
+            {
+                assert(begin == 0 and end == hyb::rawSize(particles) and particles.csrValid());
+                auto const& csr       = particles.csr();
+                int const* const ends = particles.rowEnds();
+                int const K           = particles.nbrCells();
+                for (int k = 0; k < K; ++k)
+                {
+                    auto const e = static_cast<std::size_t>(ends[k]);
+                    for (auto i = static_cast<std::size_t>(csr[k]); i < e; i += blockSize)
+                    {
+                        auto const n = std::min(blockSize, e - i);
+                        after(
+                            i, n,
+                            pushBlock_<Interpolator_t, Backend>(particles, i, n, f, coef1, block));
+                    }
+                }
+                idx = static_cast<std::size_t>(csr[K]);
+            }
+        }
+        for (; idx < end; idx += blockSize)
         {
             auto const n = std::min(blockSize, end - idx);
             after(idx, n, pushBlock_<Interpolator_t, Backend>(particles, idx, n, f, coef1, block));
