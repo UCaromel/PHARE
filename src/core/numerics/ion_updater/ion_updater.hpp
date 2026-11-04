@@ -11,6 +11,7 @@
 #include "core/numerics/moments/moments.hpp"
 #include "core/numerics/pusher/pusher_factory.hpp"
 #include "core/numerics/interpolator/interpolator.hpp"
+#include "core/numerics/interpolator/cell_deposit.hpp"
 #include "core/numerics/boundary_condition/boundary_condition.hpp"
 
 #include "initializer/data_provider.hpp"
@@ -72,6 +73,7 @@ public:
         : pusher_{makePusher(dict["pusher"]["name"].template to<std::string>())}
         , sortParticles_{cppdict::get_value(dict, "particle_sort", sortByDefault)}
     {
+        boris_->cellKernels(cellKernels_);
     }
 
     template<typename Boxing_t>
@@ -120,13 +122,21 @@ private:
     void updateAndDepositAll_(Ions& ions, Electromag const& em, Boxing_t const& boxing);
 
 
-    // corrector deposit of the domain particles: by blocks or per particle
-    // (hyb::blockedDeposit). A bag layout has holes: it is deposited by its dense runs, which
-    // keeps the bags for the next sort (no compaction)
+    // corrector deposit of the domain particles: cell deposit with the cell kernels, else by
+    // blocks or per particle (hyb::blockedDeposit). A bag layout has holes: it is deposited by
+    // its dense runs, which keeps the bags for the next sort (no compaction)
     template<typename Field>
     void depositDomain_(ParticleArray const& particles, Field& density, VecField& flux,
                         GridLayout const& layout)
     {
+#if PHARE_HYB_XSIMD
+        if (cellKernels_)
+        {
+            cellDep_.depositArray(particles, interpolator_.depositTargets(density, flux),
+                                  Interpolator::amrToLocal(layout));
+            return;
+        }
+#endif
         auto deposit = [&](auto const& range) {
             if constexpr (hyb::blockedDeposit<interp_order>)
             {
@@ -146,10 +156,19 @@ private:
 
     // domain arrays kept sorted by cell (ParticleArray bag layout) by the corrector (dict
     // "particle_sort"). Sorted arrays have a fixed, cache-friendly particle order whatever their
-    // age, and their rows are what per-cell kernels need; the sort replaces the cell map
+    // age, and their rows are what the cell kernels need; the sort replaces the cell map
     // bookkeeping of the push.
     static constexpr bool sortByDefault = false;
     bool sortParticles_                 = sortByDefault;
+
+    // with the sort, the cell kernels (same-cell gather in the push, cell deposit in the
+    // predictor and corrector) whatever the number of particles per cell
+    bool cellKernels_ = PHARE_HYB_XSIMD != 0 and sortParticles_;
+
+#if PHARE_HYB_XSIMD
+    // window scratch of the cell deposit, predictor and corrector
+    CellDeposit<dimension, interp_order> cellDep_;
+#endif
 
     // sort scratch, reused across populations and patches
     typename ParticleArray::SortScratch sortScratch_;
@@ -295,10 +314,16 @@ void IonUpdater<Ions, Electromag, GridLayout>::updateAndDepositDomain_(Ions& ion
         if (sortParticles_ and !pop.domainParticles().csrValid())
             pop.domainParticles().layoutRows(domainKey_(pop.domainParticles(), boxing),
                                              sortScratch_);
-        if constexpr (hyb::blockedDeposit<interp_order>)
+        auto const keep = [&](auto const& cell) { return isIn(Point{cell}, keepBoxes); };
+#if PHARE_HYB_XSIMD
+        if (cellKernels_)
+            boris_->pushEachDepositCell(pop.domainParticles(), em, interpolator_, layout, coef1,
+                                        targets, cellDep_, keep);
+        else
+#endif
+            if constexpr (hyb::blockedDeposit<interp_order>)
             boris_->pushEachDeposit(pop.domainParticles(), em, interpolator_, layout, coef1,
-                                    targets,
-                                    [&](auto const& cell) { return isIn(Point{cell}, keepBoxes); });
+                                    targets, keep);
         else
             boris_->pushEach(pop.domainParticles(), em, interpolator_, layout, coef1,
                              [&](Particle_t const& pushed) {
