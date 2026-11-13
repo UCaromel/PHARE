@@ -106,7 +106,14 @@ public:
         auto const halfDtOverDl = halfDtOverDl_;
         auto& particles         = rangeOut.array();
         auto const end          = rangeOut.iend();
-        for (auto idx = rangeOut.ibegin(); idx < end; ++idx)
+        auto idx                = rangeOut.ibegin();
+#if PHARE_HYB_XSIMD
+        // the selected particles (all in the first selector's cells at mid step) by blocks, the
+        // loop below takes over from a block where a particle moves too far
+        if constexpr (requires { Interpolator::interp_order; })
+            idx = secondHalfBlocks_<Interpolator>(particles, idx, end, emFields, layout, coef1);
+#endif
+        for (; idx < end; ++idx)
         {
             auto& currPart = particles[idx];
 
@@ -1026,7 +1033,7 @@ private:
     /** the xsimd lane core on registers: delta, cell, v pushed in place from t=n to t=n+1, cells
      * after the first half step to midCell. Returns false if a lane moves too far.
      */
-    template<typename Interpolator_t, typename MidCell>
+    template<typename Interpolator_t, bool fromMid = false, typename MidCell>
     [[gnu::always_inline]] inline bool coreXs_(hyb::xs::bd (&delta)[dim], hyb::xs::bi (&cell)[dim],
                                                hyb::xs::bd (&v)[3], MidCell& midCell,
                                                BlockFields const& f, double const coef1) const
@@ -1038,7 +1045,8 @@ private:
 
         auto const halfDtOverDl = halfDtOverDl_;
 
-        bool tooFar = advanceXs_(halfDtOverDl, delta, cell, v);
+        // fromMid: the lanes are at mid step already (move(): advanced and selected)
+        bool tooFar = !fromMid and advanceXs_(halfDtOverDl, delta, cell, v);
 
         bi dS[dim], pS[dim];
         bd dW[dim][nbrPts], pW[dim][nbrPts];
@@ -1106,6 +1114,69 @@ private:
         for (std::size_t c = 0; c < 3; ++c)
             st(&b.v[c][0], v[c]);
         return true;
+    }
+
+    /** the lanes of particles [first, first + n) (lane l >= n: particle n - 1) straight from the
+     * AoS into registers: per lane one zmm load of the particle past its weight (iCell, delta,
+     * v), an 8 x 8 transpose in registers, cells split out of their int pairs. Same values as
+     * staging through a PushBlock, without the narrow stores and wide reloads (which cannot be
+     * store-forwarded).
+     */
+    template<typename Particles>
+    [[gnu::always_inline]] static void
+    loadLanesAoS_(Particles const& particles, std::size_t const first, std::size_t const n,
+                  hyb::xs::bd (&delta)[dim], hyb::xs::bi (&cell)[dim], hyb::xs::bd (&v)[3])
+    {
+        using namespace hyb::xs;
+        using P                  = std::decay_t<decltype(particles[0])>;
+        constexpr std::size_t qC = (dim + 1) / 2; // qwords of iCell (+ padding)
+        constexpr std::size_t nq = qC + dim + 3;
+        static_assert(offsetof(P, weight) == 0 and offsetof(P, iCell) == 8
+                      and offsetof(P, delta) == 8 * (1 + qC)
+                      and offsetof(P, v) == 8 * (1 + qC + dim) and sizeof(P) == 8 * (1 + nq));
+        constexpr __mmask8 mask = static_cast<__mmask8>((1u << nq) - 1u);
+        __m512d z[blockSize];
+        // a full zmm read of a particle ends inside the next one: masked only for the last
+        // particle of the array
+        if (mask == 0xFF or first + n < particles.size()) [[likely]]
+            for (std::size_t l = 0; l < blockSize; ++l)
+                z[l] = _mm512_loadu_pd(
+                    reinterpret_cast<double const*>(&particles[first + std::min(l, n - 1)]) + 1);
+        else
+            for (std::size_t l = 0; l < blockSize; ++l)
+                z[l] = _mm512_maskz_loadu_pd(
+                    mask,
+                    reinterpret_cast<double const*>(&particles[first + std::min(l, n - 1)]) + 1);
+        __m512d t[blockSize], u[blockSize];
+        for (std::size_t p = 0; p < blockSize / 2; ++p)
+        {
+            t[2 * p]     = _mm512_unpacklo_pd(z[2 * p], z[2 * p + 1]);
+            t[2 * p + 1] = _mm512_unpackhi_pd(z[2 * p], z[2 * p + 1]);
+        }
+        // u[4h + 0..3]: rows 4h..4h+3, columns (0|4), (2|6), (1|5), (3|7)
+        for (std::size_t h = 0; h < 2; ++h)
+        {
+            u[4 * h + 0] = _mm512_shuffle_f64x2(t[4 * h], t[4 * h + 2], 0x88);
+            u[4 * h + 1] = _mm512_shuffle_f64x2(t[4 * h], t[4 * h + 2], 0xDD);
+            u[4 * h + 2] = _mm512_shuffle_f64x2(t[4 * h + 1], t[4 * h + 3], 0x88);
+            u[4 * h + 3] = _mm512_shuffle_f64x2(t[4 * h + 1], t[4 * h + 3], 0xDD);
+        }
+        auto col = [&](std::size_t const q) __attribute__((always_inline)) {
+            constexpr int src[8] = {0, 2, 1, 3, 0, 2, 1, 3}; // u index of column q (mod 4)
+            return q < 4 ? _mm512_shuffle_f64x2(u[src[q]], u[4 + src[q]], 0x88)
+                         : _mm512_shuffle_f64x2(u[src[q]], u[4 + src[q]], 0xDD);
+        };
+        for (std::size_t k = 0; k < qC; ++k)
+        {
+            __m512i const pair = _mm512_castpd_si512(col(k));
+            cell[2 * k]        = bi(_mm512_cvtepi64_epi32(pair));
+            if (2 * k + 1 < dim)
+                cell[2 * k + 1] = bi(_mm512_cvtepi64_epi32(_mm512_srli_epi64(pair, 32)));
+        }
+        for (std::size_t iDim = 0; iDim < dim; ++iDim)
+            delta[iDim] = bd(col(qC + iDim));
+        for (std::size_t c = 0; c < 3; ++c)
+            v[c] = bd(col(qC + dim + c));
     }
 
     /** corrector write-back of a pushed block (xsimd): crossings of lanes l < n recorded as
@@ -1221,6 +1292,57 @@ private:
                 _mm_storeu_pd(p + 4, _mm512_extractf64x2_pd(y, 2));
             }
         }
+    }
+
+    /** second half of move() for the particles [begin, end), at mid step and in the cells of
+     * the first selector (the field gather stays in bounds), by blocks on the xsimd lanes: gather,
+     * acceleration and half-step advance with the arithmetic of move()'s per-particle loop, iCell
+     * changes through change_icell in index order. Returns end, or the first particle of a block
+     * where a particle moves too far, for move()'s loop to take over (and throw).
+     */
+    template<typename Interpolator_t, typename Particles>
+    [[gnu::noinline]] std::size_t
+    secondHalfBlocks_(Particles& particles, std::size_t const begin, std::size_t const end,
+                      Electromag const& emFields, GridLayout const& layout,
+                      double const coef1) const
+    {
+        using namespace hyb::xs;
+        auto const f = blockFields_(emFields, layout);
+        alignas(64) int midCell[dim][blockSize];
+        alignas(64) int newCell[dim][blockSize];
+        alignas(64) double newDelta[dim][blockSize], newV[3][blockSize];
+        for (std::size_t idx = begin; idx < end; idx += blockSize)
+        {
+            auto const n = std::min(blockSize, end - idx);
+            bd delta[dim], v[3];
+            bi cell[dim];
+            loadLanesAoS_(particles, idx, n, delta, cell, v);
+            if (!coreXs_<Interpolator_t, /*fromMid=*/true>(delta, cell, v, midCell, f, coef1))
+                [[unlikely]]
+                return idx;
+            for (std::size_t iDim = 0; iDim < dim; ++iDim)
+            {
+                st(&newDelta[iDim][0], delta[iDim]);
+                sti(&newCell[iDim][0], cell[iDim]);
+            }
+            for (std::size_t c = 0; c < 3; ++c)
+                st(&newV[c][0], v[c]);
+            for (std::size_t l = 0; l < n; ++l)
+            {
+                auto& part = particles[idx + l];
+                std::array<int, dim> cellAfter;
+                for (std::size_t iDim = 0; iDim < dim; ++iDim)
+                {
+                    part.delta[iDim] = newDelta[iDim][l];
+                    cellAfter[iDim]  = newCell[iDim][l];
+                }
+                for (std::size_t c = 0; c < 3; ++c)
+                    part.v[c] = newV[c][l];
+                if (cellAfter != part.iCell)
+                    particles.change_icell(cellAfter, idx + l);
+            }
+        }
+        return end;
     }
 
 #endif // PHARE_HYB_XSIMD
