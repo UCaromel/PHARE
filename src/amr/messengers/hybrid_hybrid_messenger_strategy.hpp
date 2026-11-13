@@ -217,6 +217,7 @@ namespace amr
         void registerLevel(hierarchy_ptr const& hierarchy, int const levelNumber) override
         {
             // the level is new: drop the schedules of the level it replaces, rebuild same-level
+            ghostMoments_.erase(levelNumber);
             sameLevelBuiltOn_.erase(levelNumber);
             interLevelBuiltOn_.erase(levelNumber);
             removeInterLevelSchedules_(levelNumber);
@@ -276,6 +277,7 @@ namespace amr
             auto level        = hierarchy->getPatchLevel(levelNumber);
 
             bool const isRegriddingL0 = levelNumber == 0 and oldLevel;
+            ghostMoments_.erase(levelNumber);
 
             magneticRegriding_(hierarchy, level, oldLevel, hybridModel, initDataTime);
             electricInitRefiners_.regrid(hierarchy, levelNumber, oldLevel, initDataTime);
@@ -335,6 +337,7 @@ namespace amr
                        double const initDataTime) override
         {
             auto levelNumber = level.getLevelNumber();
+            ghostMoments_.erase(levelNumber);
 
             auto const levelPtr = hierarchy->getPatchLevel(levelNumber);
 
@@ -482,36 +485,47 @@ namespace amr
         {
             PHARE_LOG_SCOPE(1, "HybridHybridMessengerStrategy::fillIonPopMomentGhosts");
 
-            auto alpha = timeInterpCoef_(afterPushTime, level.getLevelNumber());
-            if (level.getLevelNumber() > 0 and (alpha < 0 or alpha > 1))
+            auto const levelNumber = level.getLevelNumber();
+            if (levelNumber == 0) // no levelGhost on root level
+                return;
+
+            auto alpha = timeInterpCoef_(afterPushTime, levelNumber);
+            if (alpha < 0 or alpha > 1)
             {
                 std::cout << std::setprecision(12) << alpha << "\n";
                 throw std::runtime_error("ion moment ghost time interp coef invalid : alpha: "
                                          + std::to_string(alpha) + " beforePushTime "
                                          + std::to_string(afterPushTime) + " on level "
-                                         + std::to_string(level.getLevelNumber()));
+                                         + std::to_string(levelNumber));
             }
             for (auto const& patch : level)
             {
                 auto dataOnPatch = resourcesManager_->setOnPatch(*patch, ions);
                 auto layout      = layoutFromPatch<GridLayoutT>(*patch);
+                auto& cached     = ghostMoments_[levelNumber][amr::to_string(patch->getGlobalId())];
+                auto const& ownership
+                    = levelGhostOwnership_.at(levelNumber).at(patch->getGlobalId());
+                cached.oldPops.resize(ions.size());
+                cached.newPops.resize(ions.size());
+                std::size_t iPop = 0;
 
                 for (auto& pop : ions)
                 {
                     auto& particleDensity = pop.particleDensity();
                     auto& flux            = pop.flux();
 
-                    if (level.getLevelNumber() > 0) // no levelGhost on root level
-                    {
-                        // levelGhostParticlesOld and New, those this patch owns, with (1-alpha)
-                        // and alpha coefs, respectively
-                        auto const& ownership = levelGhostOwnership_.at(level.getLevelNumber())
-                                                    .at(patch->getGlobalId());
-                        core::depositOwned(interpolate_, pop.levelGhostParticlesOld(),
-                                           particleDensity, flux, layout, ownership, 1. - alpha);
-                        core::depositOwned(interpolate_, pop.levelGhostParticlesNew(),
-                                           particleDensity, flux, layout, ownership, alpha);
-                    }
+                    // levelGhostParticlesOld and New, those this patch owns, projected with
+                    // (1-alpha) and alpha coefs; their deposits are kept while the arrays do not
+                    // change
+                    addGhostMoments_(depositGhostMoments_(cached.oldPops[iPop],
+                                                          pop.levelGhostParticlesOld(), ownership,
+                                                          particleDensity, flux, layout),
+                                     particleDensity, flux, 1. - alpha);
+                    addGhostMoments_(depositGhostMoments_(cached.newPops[iPop],
+                                                          pop.levelGhostParticlesNew(), ownership,
+                                                          particleDensity, flux, layout),
+                                     particleDensity, flux, alpha);
+                    ++iPop;
                 }
             }
         }
@@ -558,6 +572,8 @@ namespace amr
                 PHARE_LOG_START(3, "HybridHybridMessengerStrategy::firstStep.fill");
                 lvlGhostPartNewRefiners_.fill(levelNumber, currentTime);
                 PHARE_LOG_STOP(3, "HybridHybridMessengerStrategy::firstStep.fill");
+                for (auto& [id, cached] : ghostMoments_[levelNumber])
+                    cached.newPops.clear();
 
                 // during firstStep() coarser level and current level are at the same time
                 // so 'time' is also the beforePushCoarseTime_
@@ -581,6 +597,13 @@ namespace amr
                 return;
 
             PHARE_LOG_SCOPE(3, "HybridHybridMessengerStrategy::lastStep");
+
+            // the deposits follow the arrays: New becomes Old, New is refilled at firstStep
+            for (auto& [id, cached] : ghostMoments_[level.getLevelNumber()])
+            {
+                std::swap(cached.oldPops, cached.newPops);
+                cached.newPops.clear();
+            }
 
             auto& hybridModel = static_cast<HybridModel&>(model);
             for (auto& patch : level)
@@ -726,6 +749,7 @@ namespace amr
             {
                 auto& ownership = levelGhostOwnership_[levelNumber];
                 ownership = makeLevelGhostOwnershipOfLevel<GridLayoutT>(*hierarchy, levelNumber);
+                ghostMoments_.erase(levelNumber); // cached deposits follow the ownership
                 PHARE_DEBUG_DO(checkLevelGhostOwnership<GridLayoutT>(
                                    *hierarchy, *level, [&](auto const& patch) -> auto const& {
                                        return ownership.at(patch.getGlobalId());
@@ -821,6 +845,7 @@ namespace amr
         void removeSameLevelSchedules_(int const levelNumber)
         {
             levelGhostOwnership_.erase(levelNumber);
+            ghostMoments_.erase(levelNumber);
             magPatchGhostsRefineSchedules.erase(levelNumber);
             elecPatchGhostsRefineSchedules.erase(levelNumber);
             patchGhostRefluxedSchedules.erase(levelNumber);
@@ -1166,6 +1191,62 @@ namespace amr
         std::unordered_map<std::size_t, double> afterPushCoarseTime_;
 
         core::Interpolator<dimension, interpOrder> interpolate_;
+
+        // deposit (coefficient 1) of the particles a patch owns in a levelGhostParticlesOld or
+        // New array of a population: density, then x, y, z flux, node by node. The arrays change
+        // only at firstStep (New), lastStep (New becomes Old), regrid and initLevel, which update
+        // or drop these, while their moments are added at every fillIonPopMomentGhosts. Recomputed
+        // whenever the array's storage or size or the patch's node count differ.
+        struct GhostMoments
+        {
+            void const* storage = nullptr;
+            std::size_t size    = 0;
+            bool valid          = false;
+            std::vector<double> m;
+        };
+        struct PatchGhostMoments
+        {
+            std::vector<GhostMoments> oldPops, newPops;
+        };
+        // per level, per patch (global id)
+        std::unordered_map<int, std::unordered_map<std::string, PatchGhostMoments>> ghostMoments_;
+
+        template<typename Particles, typename Ownership, typename Field, typename VecField>
+        GhostMoments const& depositGhostMoments_(GhostMoments& g, Particles const& particles,
+                                                 Ownership const& ownership, Field& density,
+                                                 VecField& flux, GridLayoutT const& layout)
+        {
+            std::size_t const nodes = density.size();
+            void const* storage     = particles.size() ? &particles[0] : nullptr;
+            if (g.valid and g.storage == storage and g.size == particles.size()
+                and g.m.size() == 4 * nodes)
+                return g;
+            g.m.assign(4 * nodes, 0.);
+            auto targets    = interpolate_.depositTargets(density, flux);
+            targets.density = g.m.data();
+            targets.xFlux   = g.m.data() + nodes;
+            targets.yFlux   = g.m.data() + 2 * nodes;
+            targets.zFlux   = g.m.data() + 3 * nodes;
+            for (std::size_t i = 0; i < particles.size(); ++i)
+                if (ownership.owns(particles[i].iCell))
+                    interpolate_.depositOn(particles[i], targets, layout);
+            g.storage = storage;
+            g.size    = particles.size();
+            g.valid   = true;
+            return g;
+        }
+
+        template<typename Field, typename VecField>
+        void addGhostMoments_(GhostMoments const& g, Field& density, VecField& flux,
+                              double const coef)
+        {
+            std::size_t const nodes = density.size();
+            auto const targets      = interpolate_.depositTargets(density, flux);
+            double* const dst[4] = {targets.density, targets.xFlux, targets.yFlux, targets.zFlux};
+            for (std::size_t c = 0; c < 4; ++c)
+                for (std::size_t i = 0; i < nodes; ++i)
+                    dst[c][i] += coef * g.m[c * nodes + i];
+        }
 
         using rm_t                    = ResourcesManagerT;
         using RefineOperator          = SAMRAI::hier::RefineOperator;

@@ -908,7 +908,7 @@ private:
     /** density and flux deposit of lanes [0, n) of a block (in: members weight, cell (AMR),
      * delta, v, each indexable [component][lane] over hyb::laneCount lanes, lanes >= n hold
      * valid copies), lane l only if keep(cell of l). Start indices and weights in lane loops
-     * (as localIndexAndWeights_, vectorised by Backend), then the lanes deposited one by one,
+     * (as primalIndexAndWeights_, vectorised by Backend), then the lanes deposited one by one,
      * in order, by the per-particle kernel.
      */
     template<typename Backend, typename Lanes, typename Targets, typename Keep>
