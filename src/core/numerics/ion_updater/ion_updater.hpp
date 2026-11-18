@@ -292,8 +292,8 @@ void IonUpdater<Ions, Electromag, GridLayout>::updateAndDepositDomain_(Ions& ion
         auto const targets    = interpolator_.depositTargets(pop.particleDensity(), pop.flux());
         auto const& keepBoxes = boxing.nonLevelGhostBox;
         double const coef1    = boris_->accelerationCoef(pop.charge(), pop.mass());
-        // sorted mode: an array not laid out by a corrector (initial, restarted, regridded,
-        // load balanced) gets its rows here
+        // sorted mode: an array not laid out by a corrector (initial, regridded, load
+        // balanced, or restarted from a file without layout) gets its rows here
         if (sortParticles_ and !pop.domainParticles().csrValid())
             pop.domainParticles().layoutRows(domainKey_(pop.domainParticles(), boxing),
                                              sortScratch_);

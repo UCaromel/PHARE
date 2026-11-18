@@ -119,6 +119,15 @@ namespace amr
             using Packer = core::ParticlePacker<dim>;
 
             auto putParticles = [&](std::string name, auto& particles) {
+                // the live particles in live order, plus the sorted layout of a sorted array:
+                // the restarted run gets back the same storage, so that it pushes and deposits
+                // the particles in the same order as the uninterrupted run
+                auto const layout = particles.layout();
+                if (!layout.starts.empty())
+                    putVectorToRestart(*restart_db, name + "_rowStarts", layout.starts);
+                if (!layout.ends.empty())
+                    putVectorToRestart(*restart_db, name + "_rowEnds", layout.ends);
+
                 // SAMRAI errors on writing 0 size arrays
                 if (particles.liveSize() == 0)
                     return;
@@ -159,25 +168,38 @@ namespace amr
                     throw std::runtime_error("ParticlesData::getFromRestart has been given an "
                                              "invalid input file, inconsistent state detected");
 
-                if (none) // can't read what doesn't exist
-                    return;
-
-                auto n_particles
-                    = restart_db->getArraySize(name + "_" + Packer::arbitrarySingleValueKey());
-                core::ContiguousParticles<dim> soa{n_particles};
-
+                if (all)
                 {
+                    auto n_particles
+                        = restart_db->getArraySize(name + "_" + Packer::arbitrarySingleValueKey());
+                    core::ContiguousParticles<dim> soa{n_particles};
+
                     std::size_t part_idx = 0;
                     core::apply(soa.as_tuple(), [&](auto& arg) {
                         getVectorFromRestart(*restart_db, name + "_" + Packer::keys()[part_idx++],
                                              arg);
                     });
+
+                    assert(particles.size() == 0);
+                    particles.reserve(n_particles);
+                    for (std::size_t i = 0; i < n_particles; ++i)
+                        particles.push_back(soa.copy(i));
                 }
 
-                assert(particles.size() == 0);
-                particles.reserve(n_particles);
-                for (std::size_t i = 0; i < n_particles; ++i)
-                    particles.push_back(soa.copy(i));
+                // a sorted array (none: no particle left) gets its layout back; a file without
+                // layout gives an unsorted array, which the ion updater lays out
+                if (!restart_db->keyExists(name + "_rowStarts"))
+                    return;
+                auto const nCells = static_cast<std::size_t>(particles.nbrCells());
+                typename ParticleArray::Layout layout;
+                layout.starts.resize(nCells + 1);
+                getVectorFromRestart(*restart_db, name + "_rowStarts", layout.starts);
+                if (restart_db->keyExists(name + "_rowEnds"))
+                {
+                    layout.ends.resize(nCells);
+                    getVectorFromRestart(*restart_db, name + "_rowEnds", layout.ends);
+                }
+                particles.restoreLayout(layout);
             };
 
             getParticles("domainParticles", domainParticles);

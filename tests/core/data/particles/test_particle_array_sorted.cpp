@@ -1,6 +1,6 @@
 // Sorted mode of ParticleArray: bag sort (sortBags), row layout (layoutRows), compaction, the
-// box queries / cell counter on sorted arrays checked against brute force, and readers that leave
-// the layout untouched.
+// box queries / cell counter on sorted arrays checked against brute force, readers that leave the
+// layout untouched, and the layout round trip of a restart (layout / restoreLayout).
 
 #include "core/data/particles/particle_array.hpp"
 #include "core/data/particles/particle_packer.hpp"
@@ -47,6 +47,18 @@ void expectSameStorage(ParticleArray<dim> const& a, ParticleArray<dim> const& b)
             ASSERT_EQ(a.raw(i), b.raw(i));
     });
 }
+
+// the live particles of `from` in live order, then its layout: what a restart file gives back
+template<std::size_t dim>
+ParticleArray<dim> restored(ParticleArray<dim> const& from)
+{
+    ParticleArray<dim> to(from.box());
+    from.forEachLiveParticle([&](auto const& p) { to.push_back(p); });
+    if (auto const layout = from.layout(); !layout.starts.empty())
+        to.restoreLayout(layout);
+    return to;
+}
+
 
 /** random "pushes" on a bag layout: 5 % of the live particles move to a neighbour cell (some
  * leave the owned box), particles are appended (sometimes all in one cell: row overflow and
@@ -191,10 +203,30 @@ void randomBagSorts(unsigned const seed, int const steps)
             expected.insert(p.weight);
         }
 
+        // restart between the push and the sort (unsorted appends after the rows): the restored
+        // array has the same storage, and the same sort leaves both the same
+        bool const roundTrip = step % 5 == 0;
+        ParticleArray<dim> twin(box);
+        typename ParticleArray<dim>::SortScratch twinScratch;
+        if (roundTrip)
+        {
+            twin = restored(array);
+            SCOPED_TRACE("restored, step " + std::to_string(step));
+            expectSameStorage(array, twin);
+        }
+
         array.sortBags(keyOf, oldPrefix, crossers, scratch);
         for (auto const& p : scratch.leavers)
             EXPECT_EQ(keyOf(p), K);
         verify(step);
+
+        if (roundTrip)
+        {
+            twin.sortBags(keyOf, oldPrefix, crossers, twinScratch);
+            SCOPED_TRACE("sorted after restore, step " + std::to_string(step));
+            expectSameStorage(array, twin);
+            EXPECT_EQ(scratch.leavers, twinScratch.leavers);
+        }
 
         if (step % 37 == 36)
         {
@@ -205,6 +237,8 @@ void randomBagSorts(unsigned const seed, int const steps)
             for (auto const& p : array)
                 live.insert(p.weight);
             EXPECT_EQ(live, expected);
+            // a packed CSR (no bags) also comes back as it was
+            expectSameStorage(array, restored(array));
         }
     }
 }
@@ -223,6 +257,40 @@ TEST(ParticleArraySorted, randomBagSorts3D)
 {
     for (unsigned seed = 0; seed < 4; ++seed)
         randomBagSorts<3>(seed, 150);
+}
+
+
+// a bag layout whose particles all left (holes only) and an array never sorted (no layout)
+TEST(ParticleArraySorted, restoredLayoutWithoutLiveParticles)
+{
+    Box<int, 2> const box{{0, 0}, {3, 4}};
+    ParticleArray<2> array(box);
+    int const K = array.nbrCells();
+    auto keyOf
+        = [&](Particle<2> const& p) { return inBox<2>(p.iCell, box) ? array.key(p.iCell) : K; };
+    for (int i = 0; i < 3 * K; ++i)
+    {
+        Particle<2> p;
+        p.weight = i;
+        p.iCell  = {i % 4, (i / 4) % 5};
+        array.push_back(p);
+    }
+    EXPECT_TRUE(restored(array).layout().starts.empty()); // never sorted
+
+    ParticleArray<2>::SortScratch scratch;
+    std::vector<std::pair<std::size_t, int>> crossers;
+    array.sortBags(keyOf, 0, crossers, scratch);
+    for (int k = 0; k < K; ++k)
+        for (int i = array.csr()[k]; i < array.rowEnds()[k]; ++i)
+        {
+            array.raw(i).iCell[0] = -1;
+            crossers.emplace_back(i, k);
+        }
+    array.sortBags(keyOf, array.csrPrefix(), crossers, scratch);
+    ASSERT_TRUE(array.bagged());
+    ASSERT_EQ(array.liveSize(), 0u);
+    ASSERT_GT(array.rawSize(), 0u);
+    expectSameStorage(array, restored(array));
 }
 
 

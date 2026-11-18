@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -707,6 +708,77 @@ public:
         for (auto const& p : sc.leavers)
             particles_.push_back(p);
         sc.leavers.clear();
+    }
+
+    /** sorted layout of the array, for a restart file: starts = csr()[0, nbrCells()], and for
+     * a bag layout ends = rowEnds()[0, nbrCells()); both empty if the CSR is not valid. With the
+     * live particles in live order, restoreLayout gives back the same storage.
+     */
+    struct Layout
+    {
+        std::vector<int> starts, ends;
+    };
+
+    NO_DISCARD Layout layout() const
+    {
+        Layout l;
+        if (!csrValid_)
+            return l;
+        l.starts.assign(csr_.begin(), csr_.begin() + nCells_ + 1);
+        if (bagged_)
+            l.ends = ends_;
+        return l;
+    }
+
+    /** the array holds the live particles of an array with layout l, in live order and nothing
+     * else (e.g. read from a restart file): they go back to the rows of l, its unsorted tail after
+     * the rows' capacity. Same storage as the array l was taken from, but for the content of the
+     * holes, which no code reads.
+     */
+    void restoreLayout(Layout const& l)
+    {
+        auto const K = nCells_;
+        auto const fail
+            = [] { throw std::runtime_error("ParticleArray::restoreLayout: layout does not fit"); };
+        bool const bags = !l.ends.empty();
+        if (csrValid_ or bagged_ or l.starts.size() != static_cast<std::size_t>(K + 1)
+            or l.starts[0] != 0 or (bags and l.ends.size() != static_cast<std::size_t>(K)))
+            fail();
+        std::size_t rows = 0; // live particles in the rows
+        for (int k = 0; k < K; ++k)
+        {
+            int const e = bags ? l.ends[k] : l.starts[k + 1];
+            if (l.starts[k] > e or e > l.starts[k + 1])
+                fail();
+            rows += static_cast<std::size_t>(e - l.starts[k]);
+        }
+        auto const n = particles_.size();
+        if (rows > n)
+            fail();
+        auto const tail   = n - rows;
+        auto const capEnd = static_cast<std::size_t>(l.starts[K]);
+        particles_.resize(capEnd + tail);
+        // backwards, from the tail to row 0: a particle never moves down, so it never lands on
+        // one not moved yet
+        for (auto j = tail; j-- > 0;)
+            particles_[capEnd + j] = particles_[rows + j];
+        auto src = rows;
+        for (int k = K; k-- > 0;)
+        {
+            auto const s = static_cast<std::size_t>(l.starts[k]);
+            auto const e = bags ? l.ends[k] : l.starts[k + 1];
+            auto const c = static_cast<std::size_t>(e - l.starts[k]);
+            src -= c;
+            for (auto j = c; j-- > 0;)
+                particles_[s + j] = particles_[src + j];
+        }
+        csr_.assign(l.starts.begin(), l.starts.end());
+        csr_.push_back(l.starts[K]);
+        ends_      = l.ends;
+        bagged_    = bags;
+        csrPrefix_ = capEnd;
+        csrValid_  = true;
+        mapValid_  = false;
     }
 
 
