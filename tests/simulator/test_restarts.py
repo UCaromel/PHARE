@@ -108,6 +108,46 @@ def setup_model(sim, ppc=100):
     return model
 
 
+def setup_periodic_model(sim, ppc):
+    """exactly periodic profiles of any dimension, drifting across the patch borders"""
+    L = sim.simulation_domain()[0]
+
+    def zero(*xyz):
+        return 0.0 * xyz[0]
+
+    def one(*xyz):
+        return 1.0 + zero(*xyz)
+
+    def by(*xyz):
+        return -np.cos(2 * np.pi * xyz[0] / L)
+
+    def bz(*xyz):
+        return 0.5 + zero(*xyz)
+
+    def T(*xyz):
+        return 1 - (by(*xyz) ** 2 + bz(*xyz) ** 2) * 0.5
+
+    def vx(*xyz):
+        return 2.0 + zero(*xyz)
+
+    v = dict(vbulkx=vx, vbulky=one, vbulkz=zero, vthx=T, vthy=T, vthz=T)
+    model = ph.MaxwellianFluidModel(
+        bx=zero,
+        by=by,
+        bz=bz,
+        protons=dict(
+            mass=1,
+            charge=1,
+            density=one,
+            nbr_part_per_cell=ppc,
+            init={"seed": 1337},
+            **v,
+        ),
+    )
+    ph.ElectronModel(closure="isothermal", Te=0.12)
+    return model
+
+
 timestep = 0.001
 out = "phare_outputs/restarts"
 simArgs = dict(
@@ -254,7 +294,8 @@ class RestartsTest(SimulatorTest):
         diag_dir0 = sim.diag_options["options"]["dir"]
         diag_dir1 = diag_dir0 + "_n2"
 
-        # second restarted simulation
+        # second restarted simulation, which does not write over the file it starts from
+        del simput["restart_options"]["timestamps"]
         simput["restart_options"]["dir"] = diag_dir0
         simput["restart_options"]["restart_time"] = restart_time
         simput["diag_options"]["options"]["dir"] = diag_dir1
@@ -434,6 +475,69 @@ class RestartsTest(SimulatorTest):
         self.check_diags(
             diag_dir0, diag_dir1, model.populations, timestamps, expected_num_levels
         )
+
+    def test_restart_sorted_2d(self):
+        """A cell-sorted 2D run gives the same result bitwise whether it writes nothing on the
+        way (R0), writes every diagnostic at every step and a restart file mid-run (R1), or
+        restarts from that file (R2). Several patches exchange particles at every step, so the
+        dumped domain arrays have an unsorted tail after their rows. R3 restarts from a file that
+        a restarted run (R2) wrote again at its first time, before any push.
+        """
+        ndim, interp, ppc = 2, 2, 24
+        if "2_2_4" not in (cpp.built_simulator_ids() or ["2_2_4"]):
+            self.skipTest("no 2,2,4 permutation in this build")
+
+        print(f"test_restart_sorted_2d dim/interp:{ndim}/{interp}")
+
+        dt, time_step_nbr, restart_idx = 0.005, 10, 5
+        restart_time, final_time = dt * restart_idx, dt * time_step_nbr
+        simput = dict(
+            time_step_nbr=time_step_nbr,
+            time_step=dt,
+            cells=[40] * ndim,
+            dl=[0.3] * ndim,
+            interp_order=interp,
+            largest_patch_size=20,  # 4 patches
+            smallest_patch_size=10,
+            refinement_boxes={},
+            particle_sort=True,
+            diag_options=dict(
+                format="phareh5", options=dict(dir=out, mode="overwrite")
+            ),
+        )
+        base = self.simulation(**simput).diag_options["options"]["dir"]
+        ph.global_vars.sim = None
+
+        def run(name, timestamps, restart_options=None):
+            diag_dir = f"{base}_{name}"
+            self.register_diag_dir_for_cleanup(diag_dir)
+            kwargs = copy.deepcopy(simput)
+            kwargs["diag_options"]["options"]["dir"] = diag_dir
+            if restart_options:
+                kwargs["restart_options"] = restart_options
+            if restart_options and "restart_time" in restart_options:
+                kwargs["time_step_nbr"] = time_step_nbr - restart_idx
+            sim = ph.Simulation(**kwargs)
+            model = setup_periodic_model(sim, ppc)
+            dump_all_diags(model.populations, timestamps=timestamps)
+            Simulator(sim).run().reset()
+            ph.global_vars.sim = None
+            return diag_dir, model
+
+        dir0, _ = run("r0", [final_time])
+        restart_dir = f"{base}_restart"
+        self.register_diag_dir_for_cleanup(restart_dir)
+        dir1, _ = run(
+            "r1",
+            dt * np.arange(time_step_nbr + 1),
+            dict(dir=restart_dir, mode="overwrite", timestamps=[restart_time]),
+        )
+        restarted = dict(dir=restart_dir, mode="overwrite", restart_time=restart_time)
+        dir2, _ = run("r2", [final_time], dict(**restarted, timestamps=[restart_time]))
+        dir3, model = run("r3", [final_time], restarted)
+
+        for other in [dir1, dir2, dir3]:
+            self.check_diags(dir0, other, model.populations, [final_time], 1)
 
     def test_mode_conserve(self, ndim=1, interp=1, simput=dup(simArgs)):
         print(f"test_mode_conserve dim/interp:{ndim}/{interp}")
