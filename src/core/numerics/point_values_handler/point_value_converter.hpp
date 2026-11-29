@@ -34,8 +34,10 @@ public:
         static constexpr auto toPointValue = PointValueConversionMode::ToPointValue;
         static constexpr auto shrink       = point_value_conversion_shrink;
 
-        bool const limited   = limiter_.enabled();
+        auto const& knobs    = RippleKnobs::get();
+        bool const limited   = limiter_.enabled() && !knobs.noConv;
         bool const hydroOnly = limiter_.limitsHydroOnly();
+        bool const blend     = limited && knobs.blend;
         auto const& troubled = pv.troubled;
 
         auto convert_cell = [&](auto const& src, auto& dst) {
@@ -43,7 +45,14 @@ public:
             for (std::size_t i = 0; i < dimension; ++i)
                 amount[i] = shrink;
 
-            if (limited)
+            if (blend)
+                layout_.evalOnShrinkedGhostBox(src, amount, [&](auto&... args) mutable {
+                    dst(args...) = src(args...)
+                                   + (1. - troubled(args...))
+                                         * (getCellCentered<toPointValue>(src, {args...})
+                                            - src(args...));
+                });
+            else if (limited)
                 layout_.evalOnShrinkedGhostBox(src, amount, [&](auto&... args) mutable {
                     dst(args...) = troubled(args...) > 0.
                                        ? src(args...)
@@ -67,7 +76,15 @@ public:
             for (std::size_t i = 0; i < dimension; ++i)
                 amount[i] = (i == static_cast<std::size_t>(dir_tag)) ? 0u : shrink;
 
-            if (limited && !hydroOnly)
+            if (blend && !hydroOnly)
+                layout_.evalOnShrinkedGhostBox(src, amount, [&](auto&... args) mutable {
+                    dst(args...)
+                        = src(args...)
+                          + (1. - faceTroubleWeight<dir_tag>(layout_, troubled, {args...}))
+                                * (getFaceCentered<dir_tag, toPointValue>(src, {args...})
+                                   - src(args...));
+                });
+            else if (limited && !hydroOnly)
                 layout_.evalOnShrinkedGhostBox(src, amount, [&](auto&... args) mutable {
                     dst(args...) = faceIsTroubled<dir_tag>(layout_, troubled, {args...})
                                        ? src(args...)
@@ -97,7 +114,9 @@ public:
     {
         static constexpr auto toAverage = PointValueConversionMode::ToAverage;
 
+        auto const& knobs    = RippleKnobs::get();
         bool const skipping  = limiter_.skipsFluxAveraging();
+        bool const blend     = skipping && knobs.blend;
         auto const& troubled = pv.troubled;
 
         pv.tmpE.copyData(E);
@@ -107,7 +126,18 @@ public:
                                                       auto& src_etot_f, auto& dst_rho_f,
                                                       auto& dst_rhov_f, auto& dst_etot_f) {
             auto convert = [&](auto const& src, auto& dst) {
-                if (skipping)
+                if (knobs.skipAll)
+                    layout_.evalOnBox(dst,
+                                      [&](auto&... args) mutable { dst(args...) = src(args...); });
+                else if (blend)
+                    layout_.evalOnBox(dst, [&](auto&... args) mutable {
+                        dst(args...)
+                            = src(args...)
+                              + (1. - faceTroubleWeight<dir_tag>(layout_, troubled, {args...}))
+                                    * (getFaceCentered<dir_tag, toAverage>(src, {args...})
+                                       - src(args...));
+                    });
+                else if (skipping)
                     layout_.evalOnBox(dst, [&](auto&... args) mutable {
                         dst(args...) = faceIsTroubled<dir_tag>(layout_, troubled, {args...})
                                            ? src(args...)
@@ -142,9 +172,20 @@ public:
         }
 
         auto convert_edge = [&]<auto dir_tag>(auto const& src, auto& dst) {
-            layout_.evalOnBox(dst, [&](auto&... args) mutable {
-                dst(args...) = getEdgeCentered<dir_tag, toAverage>(src, {args...});
-            });
+            constexpr bool inPlane = dimension == 2 && dir_tag != Direction::Z;
+            if (knobs.eNoAvg)
+                layout_.evalOnBox(dst, [&](auto&... args) mutable { dst(args...) = src(args...); });
+            else if (knobs.eMask && limiter_.enabled() && inPlane)
+                layout_.evalOnBox(dst, [&](auto&... args) mutable {
+                    auto const w = edgeTroubleWeight<dir_tag>(layout_, troubled, {args...});
+                    dst(args...) = src(args...)
+                                   + (1. - w) * (getEdgeCentered<dir_tag, toAverage>(src, {args...})
+                                                 - src(args...));
+                });
+            else
+                layout_.evalOnBox(dst, [&](auto&... args) mutable {
+                    dst(args...) = getEdgeCentered<dir_tag, toAverage>(src, {args...});
+                });
         };
 
         convert_edge.template operator()<Direction::X>(pv.tmpE(core::Component::X),
@@ -196,9 +237,14 @@ private:
         layout_.evalOnShrinkedGhostBox(
             pv.Etot, layers(ConversionLimiterInfo::hydroEnergyShrink), [&](auto&... args) mutable {
                 MeshIndex<dimension> const index{args...};
-                pv.Etot(index) = troubled(index) > 0.
-                                     ? eh(index) + m(index)
-                                     : eh(index) - layout_.lapl(eh, index) / 24. + m(index);
+                if (RippleKnobs::get().blend)
+                    pv.Etot(index) = eh(index)
+                                     - (1. - troubled(index)) * layout_.lapl(eh, index) / 24.
+                                     + m(index);
+                else
+                    pv.Etot(index) = troubled(index) > 0.
+                                         ? eh(index) + m(index)
+                                         : eh(index) - layout_.lapl(eh, index) / 24. + m(index);
             });
     }
 

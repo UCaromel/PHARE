@@ -3,6 +3,7 @@
 
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/utilities/index/index.hpp"
+#include "core/numerics/point_values_handler/troubled_cell_detector.hpp"
 #include <utility>
 
 namespace PHARE::core
@@ -36,6 +37,59 @@ public:
                               recons_wenoz_R_(u_2, u_1, u, u1, u2));
     }
 
+    // STUDY ONLY (exp/o4-ripples): per side, the cell-average coefficients in place of the
+    // point-value ones (avgL: the cell before the face, avgR: the cell after it).
+    template<auto direction, typename Field>
+    static auto reconstruct(Field const& F, MeshIndex<Field::dimension> index, bool const avgL,
+                            bool const avgR)
+    {
+        using Avg = WENOZReconstruction<GridLayout, SlopeLimiter, false>;
+        auto pv   = reconstruct<direction>(F, index);
+        if (avgL || avgR)
+        {
+            auto const av = Avg::template reconstruct<direction>(F, index);
+            if (avgL)
+                pv.first = av.first;
+            if (avgR)
+                pv.second = av.second;
+        }
+        return pv;
+    }
+
+    template<auto direction, auto src, auto dst, typename Field>
+    static auto center_reconstruct(Field const& U, MeshIndex<Field::dimension> index,
+                                   bool const avgL, bool const avgR)
+    {
+        using Avg = WENOZReconstruction<GridLayout, SlopeLimiter, false>;
+        auto pv   = center_reconstruct<direction, src, dst>(U, index);
+        if (avgL || avgR)
+        {
+            // same fourth-order projection of the face field, average coefficients along the sweep
+            auto const P = [&](auto const& idx) {
+                return GridLayout::template project<src, dst, projectionOrder>(U, idx);
+            };
+            auto const p1 = GridLayout::template previous<direction>(index);
+            auto const p2 = GridLayout::template previous<direction>(p1);
+            auto const p3 = GridLayout::template previous<direction>(p2);
+            auto const n1 = GridLayout::template next<direction>(index);
+            auto const n2 = GridLayout::template next<direction>(n1);
+            if (avgL)
+                pv.first = Avg::left(P(p3), P(p2), P(p1), P(index), P(n1));
+            if (avgR)
+                pv.second = Avg::right(P(p2), P(p1), P(index), P(n1), P(n2));
+        }
+        return pv;
+    }
+
+    static auto left(auto const a, auto const b, auto const c, auto const d, auto const e)
+    {
+        return recons_wenoz_L_(a, b, c, d, e);
+    }
+    static auto right(auto const a, auto const b, auto const c, auto const d, auto const e)
+    {
+        return recons_wenoz_R_(a, b, c, d, e);
+    }
+
     template<auto direction, auto src, auto dst, typename Field>
     static auto center_reconstruct(Field const& U, MeshIndex<Field::dimension> index)
     {
@@ -63,6 +117,9 @@ private:
     {
         if constexpr (PointValues)
         {
+            if (RippleKnobs::get().avgRecAll) // STUDY ONLY: average coefficients everywhere, CT too
+                return WENOZReconstruction<GridLayout, SlopeLimiter, false>::left(ull, ul, u, ur,
+                                                                                  urr);
             static constexpr auto dL0  = 1. / 16.;
             static constexpr auto dL1  = 5. / 8.;
             static constexpr auto dL2  = 5. / 16.;
@@ -88,6 +145,9 @@ private:
     {
         if constexpr (PointValues)
         {
+            if (RippleKnobs::get().avgRecAll)
+                return WENOZReconstruction<GridLayout, SlopeLimiter, false>::right(ull, ul, u, ur,
+                                                                                   urr);
             static constexpr auto dR0  = 5. / 16.;
             static constexpr auto dR1  = 5. / 8.;
             static constexpr auto dR2  = 1. / 16.;
