@@ -45,6 +45,19 @@ public:
     {
         using Avg = WENOZReconstruction<GridLayout, SlopeLimiter, false>;
         auto pv   = reconstruct<direction>(F, index);
+        if ((avgL || avgR) && RippleKnobs::get().minmodFallback)
+        {
+            auto const m2 = F(GridLayout::template previous<direction>(
+                GridLayout::template previous<direction>(index)));
+            auto const m1 = F(GridLayout::template previous<direction>(index));
+            auto const u0 = F(index);
+            auto const p1 = F(GridLayout::template next<direction>(index));
+            if (avgL)
+                pv.first = m1 + 0.5 * minmod_(u0 - m1, m1 - m2);
+            if (avgR)
+                pv.second = u0 - 0.5 * minmod_(p1 - u0, u0 - m1);
+            return pv;
+        }
         if (avgL || avgR)
         {
             auto const av = Avg::template reconstruct<direction>(F, index);
@@ -73,12 +86,25 @@ public:
             auto const p3 = GridLayout::template previous<direction>(p2);
             auto const n1 = GridLayout::template next<direction>(index);
             auto const n2 = GridLayout::template next<direction>(n1);
+            if (RippleKnobs::get().minmodFallback)
+            {
+                if (avgL)
+                    pv.first = P(p1) + 0.5 * minmod_(P(index) - P(p1), P(p1) - P(p2));
+                if (avgR)
+                    pv.second = P(index) - 0.5 * minmod_(P(n1) - P(index), P(index) - P(p1));
+                return pv;
+            }
             if (avgL)
                 pv.first = Avg::left(P(p3), P(p2), P(p1), P(index), P(n1));
             if (avgR)
                 pv.second = Avg::right(P(p2), P(p1), P(index), P(n1), P(n2));
         }
         return pv;
+    }
+
+    static double minmod_(double const a, double const b)
+    {
+        return a * b <= 0. ? 0. : (std::abs(a) < std::abs(b) ? a : b);
     }
 
     static auto left(auto const a, auto const b, auto const c, auto const d, auto const e)
