@@ -22,13 +22,13 @@ public:
     NO_DISCARD auto getCompileTimeResourcesViewList()
     {
         return std::forward_as_tuple(rho, V, B, P, rhoV, Etot, J, tmpFluxes, tmpE, troubled, sensed,
-                                     magneticEnergy, hydroEnergy);
+                                     magneticEnergy, hydroEnergy, hsMag);
     }
 
     NO_DISCARD auto getCompileTimeResourcesViewList() const
     {
         return std::forward_as_tuple(rho, V, B, P, rhoV, Etot, J, tmpFluxes, tmpE, troubled, sensed,
-                                     magneticEnergy, hydroEnergy);
+                                     magneticEnergy, hydroEnergy, hsMag);
     }
 
     Field rho{"point_value_rho", MHDQuantity::Scalar::rho};
@@ -53,6 +53,20 @@ public:
                                          {"pvh_rhoV_fz", MHDQuantity::Vector::VecFlux_z},
                                          {"pvh_B_fz", MHDQuantity::Vector::VecFlux_z},
                                          {"pvh_Etot_fz", MHDQuantity::Scalar::ScalarFlux_z}};
+
+    // exp/o4-hydroskip: magnetic part of the point-value rhoV and Etot fluxes
+    AllFluxes<Field, VecField> hsMag{{"hsm_rho_fx", MHDQuantity::Scalar::ScalarFlux_x},
+                                     {"hsm_rhoV_fx", MHDQuantity::Vector::VecFlux_x},
+                                     {"hsm_B_fx", MHDQuantity::Vector::VecFlux_x},
+                                     {"hsm_Etot_fx", MHDQuantity::Scalar::ScalarFlux_x},
+                                     {"hsm_rho_fy", MHDQuantity::Scalar::ScalarFlux_y},
+                                     {"hsm_rhoV_fy", MHDQuantity::Vector::VecFlux_y},
+                                     {"hsm_B_fy", MHDQuantity::Vector::VecFlux_y},
+                                     {"hsm_Etot_fy", MHDQuantity::Scalar::ScalarFlux_y},
+                                     {"hsm_rho_fz", MHDQuantity::Scalar::ScalarFlux_z},
+                                     {"hsm_rhoV_fz", MHDQuantity::Vector::VecFlux_z},
+                                     {"hsm_B_fz", MHDQuantity::Vector::VecFlux_z},
+                                     {"hsm_Etot_fz", MHDQuantity::Scalar::ScalarFlux_z}};
 
     VecField tmpE{"pvh_E", MHDQuantity::Vector::E};
 

@@ -9,9 +9,12 @@
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
 #include "core/numerics/reconstructions/reconstructor.hpp"
+#include "core/numerics/point_values_handler/hs_probe.hpp"
 
 #include "initializer/data_provider.hpp"
 
+#include <algorithm>
+#include <array>
 #include <limits>
 #include <utility>
 #include <tuple>
@@ -140,8 +143,42 @@ public:
                             return equations_.template compute<direction>(std::get<i>(u));
                         });
 
+                        if (hsProbe.report)
+                        {
+                            auto const where = hsAMR(layout_, {indices...});
+                            auto const d     = static_cast<int>(direction);
+                            hsProbe.faceP.see(std::min(uL.P, uR.P), where, -1, d);
+                            hsProbe.faceRho.see(std::min(uL.rho, uR.rho), where, -1, d);
+                        }
+
+                        // magnetic part of the rhoV and Etot fluxes of one side:
+                        // {B^2 vn - (v.B) Bn, B^2/2 n - Bn B, B^2/2}
+                        auto const magPart = [&](auto const& u) {
+                            constexpr auto n = static_cast<std::size_t>(direction);
+                            auto const b2    = u.B.x * u.B.x + u.B.y * u.B.y + u.B.z * u.B.z;
+                            auto const vb    = u.V.x * u.B.x + u.V.y * u.B.y + u.V.z * u.B.z;
+                            auto const vn    = n == 0 ? u.V.x : n == 1 ? u.V.y : u.V.z;
+                            auto const bn    = n == 0 ? u.B.x : n == 1 ? u.B.y : u.B.z;
+                            std::array<double, 5> m{b2 * vn - vb * bn, -bn * u.B.x, -bn * u.B.y,
+                                                    -bn * u.B.z, 0.5 * b2};
+                            m[1 + n] += 0.5 * b2;
+                            return m;
+                        };
+                        auto const mL = magPart(uL);
+                        auto const mR = magPart(uR);
+
                         fluxes.template get_dir<direction>({indices...})
                             = riemann_.template solve<direction>(uL, uR, fL, fR);
+
+                        if constexpr (requires { state.hsMag; })
+                        {
+                            auto const S = 2. * riemann_.uct_coefs[2];
+                            auto M       = state.hsMag.template get_dir<direction>({indices...});
+                            M.P          = 0.5 * (mL[0] + mR[0]) - 0.5 * S * (mR[4] - mL[4]);
+                            M.V.x        = 0.5 * (mL[1] + mR[1]);
+                            M.V.y        = 0.5 * (mL[2] + mR[2]);
+                            M.V.z        = 0.5 * (mL[3] + mR[3]);
+                        }
 
                         ct_state.template save<direction>(riemann_.vt, riemann_.uct_coefs,
                                                           {indices...});

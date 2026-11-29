@@ -95,6 +95,7 @@ public:
                                     double const gamma, bool const computeCurrent)
     {
         typename Dispatchers_t::PointValue_t pointValue{level, model, limiter_};
+        core::hsProbe.nextCall(level.getLevelNumber());
 
         if (limiter_.enabled())
         {
@@ -114,6 +115,7 @@ public:
         typename Dispatchers_t::ToPrimitiveConverter_t{level, model}.pointValuesOnShrinkedGhostBox(
             pointValues_, gamma, core::point_value_conversion_shrink);
         TimeSetter{level, model, time}(pointValues_.V, pointValues_.P);
+        pointValue.hsProbe(pointValues_, state);
         return pointValues_;
     }
 

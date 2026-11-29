@@ -265,6 +265,12 @@ public:
                 gamma, state.rho, state.rhoV, state.B, state.Etot, pointValues.V, pointValues.P);
             core::TroubledCellDetector<GridLayout>{layout, limiter}(
                 state.rho, pointValues.V, pointValues.P, pointValues.sensed, pointValues.troubled);
+            if (core::hsProbe.report)
+                layout.evalOnBox(state.rho, [&](auto&... args) mutable {
+                    core::MeshIndex<GridLayout::dimension> const i{args...};
+                    core::hsProbe.pavg.see(pointValues.P(i), core::hsAMR(layout, i),
+                                           pointValues.troubled(i));
+                });
         }
     }
 
@@ -278,6 +284,18 @@ public:
         }
         TimeSetter{level, model, newTime}(pointValues.rho, pointValues.rhoV, pointValues.Etot,
                                           pointValues.B);
+    }
+
+    void hsProbe(auto& pointValues, auto& state)
+    {
+        if (!core::hsProbe.active())
+            return;
+        auto& rm = *model.resourcesManager;
+        for (auto& patch : rm.enumerate(level, pointValues, state))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            core::hsCellReport(layout, pointValues, state, limiter.limitsHydroOnly());
+        }
     }
 
     void fluxesToAverages(auto& pointValues, auto& fluxes, auto& E)
