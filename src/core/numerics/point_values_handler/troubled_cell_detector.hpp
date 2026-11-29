@@ -13,12 +13,65 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 namespace PHARE::core
 {
 enum class TroubledCellDetectorType { None, Jameson, DerivativeRatio };
+
+// STUDY ONLY (exp/o4-ripples): environment knobs, read once.
+//  PHARE_RIP_FLAG_ALL=1   every cell is troubled
+//  PHARE_RIP_NOCONV=1     the flags do not limit the forward conversion (flux skip / E mask only)
+//  PHARE_RIP_SKIP_ALL=1   transverse flux averaging skipped on every face
+//  PHARE_RIP_E_NOAVG=1    EMF edge averaging skipped on every edge
+//  PHARE_RIP_E_MASK=1     EMF edge averaging skipped on the edges that touch a troubled cell (2D)
+//  PHARE_RIP_DILATE=n     n more layers of growth around the sensed cells (2D, diamond)
+//  PHARE_RIP_BLEND=lo     weight theta = clamp((sensor - lo) / (threshold - lo), 0, 1) in place of the
+//                         binary flag: conversion and flux corrections scaled by (1 - theta)
+struct RippleKnobs
+{
+    bool flagAll = false, noConv = false, skipAll = false, eNoAvg = false, eMask = false;
+    bool avgRecAll = false; // PHARE_RIP_AVGREC_ALL=1: average coefficients in every WENOZ call
+    bool avgRec  = false; // =2: a side switches when ANY cell of its 5-cell stencil is troubled
+    bool avgRecStencil = false; // PHARE_RIP_AVGREC=1: cell-average WENO coefficients in troubled cells
+    int dilate   = 0;
+    bool blend   = false;
+    double blendLo = 0.;
+
+    static RippleKnobs const& get()
+    {
+        static RippleKnobs const knobs = [] {
+            auto const on = [](char const* name) {
+                auto const* v = std::getenv(name);
+                return v != nullptr && std::string{v} == "1";
+            };
+            auto const on2 = [](char const* name) {
+                auto const* v = std::getenv(name);
+                return v != nullptr && std::string{v} == "2";
+            };
+            RippleKnobs k;
+            k.flagAll = on("PHARE_RIP_FLAG_ALL");
+            k.noConv  = on("PHARE_RIP_NOCONV");
+            k.skipAll = on("PHARE_RIP_SKIP_ALL");
+            k.eNoAvg  = on("PHARE_RIP_E_NOAVG");
+            k.eMask   = on("PHARE_RIP_E_MASK");
+            k.avgRec  = on("PHARE_RIP_AVGREC") || on2("PHARE_RIP_AVGREC");
+            k.avgRecStencil = on2("PHARE_RIP_AVGREC");
+            k.avgRecAll = on("PHARE_RIP_AVGREC_ALL");
+            if (auto const* v = std::getenv("PHARE_RIP_DILATE"))
+                k.dilate = std::atoi(v);
+            if (auto const* v = std::getenv("PHARE_RIP_BLEND"))
+            {
+                k.blend   = true;
+                k.blendLo = std::atof(v);
+            }
+            return k;
+        }();
+        return knobs;
+    }
+};
 
 /**
  * @brief What a troubled cell limits.
@@ -185,6 +238,35 @@ public:
                 throw std::logic_error("TroubledCellDetector: no detector selected");
         }
 
+        auto const& knobs = RippleKnobs::get();
+        if (knobs.flagAll)
+        {
+            layout_.evalOnBox(troubled, [&](auto&... args) mutable { troubled(args...) = 1.; });
+            return;
+        }
+        if (knobs.dilate > 0)
+        {
+            if constexpr (dimension == 2)
+            {
+                int const r = 1 + knobs.dilate;
+                layout_.evalOnBox(troubled, [&](auto&... args) mutable {
+                    MeshIndex<dimension> const index{args...};
+                    double flag = 0.;
+                    for (int di = -r; di <= r; ++di)
+                        for (int dj = -(r - std::abs(di)); dj <= r - std::abs(di); ++dj)
+                            flag = std::max(
+                                flag, static_cast<double>(sensed(
+                                          static_cast<std::uint32_t>(static_cast<int>(index[0]) + di),
+                                          static_cast<std::uint32_t>(static_cast<int>(index[1])
+                                                                     + dj))));
+                    troubled(index) = flag;
+                });
+                return;
+            }
+            else
+                throw std::runtime_error("PHARE_RIP_DILATE: 2D only");
+        }
+
         layout_.evalOnBox(troubled, [&](auto&... args) mutable {
             MeshIndex<dimension> const index{args...};
             auto flag = sensed(index);
@@ -200,14 +282,23 @@ public:
 private:
     void sense_(auto& sensed, auto const& sensor) const
     {
+        auto const& knobs = RippleKnobs::get();
         Point<std::uint32_t, dimension> oneLayer;
         for (std::size_t i = 0; i < dimension; ++i)
-            oneLayer[i] = 1;
+            oneLayer[i] = static_cast<std::uint32_t>(1 + knobs.dilate);
 
-        layout_.evalOnBiggerBox(sensed, oneLayer, [&](auto&... args) mutable {
-            MeshIndex<dimension> const index{args...};
-            sensed(index) = sensor(index) > info_.threshold ? 1. : 0.;
-        });
+        if (knobs.blend)
+            layout_.evalOnBiggerBox(sensed, oneLayer, [&](auto&... args) mutable {
+                MeshIndex<dimension> const index{args...};
+                sensed(index) = std::clamp((sensor(index) - knobs.blendLo)
+                                               / (info_.threshold - knobs.blendLo),
+                                           0., 1.);
+            });
+        else
+            layout_.evalOnBiggerBox(sensed, oneLayer, [&](auto&... args) mutable {
+                MeshIndex<dimension> const index{args...};
+                sensed(index) = sensor(index) > info_.threshold ? 1. : 0.;
+            });
     }
 
     static double jameson_(auto const& rho, auto const& P, MeshIndex<dimension> const& index)
@@ -273,6 +364,44 @@ bool faceIsTroubled(GridLayout const& layout, Field const& troubled,
         bool const upper    = index[dir] <= lastCell && troubled(index) > 0.;
         return lower || upper;
     }
+}
+
+
+// STUDY ONLY: largest troubled weight of the cells the face touches (1 = fully limited)
+template<auto direction, typename GridLayout, typename Field>
+double faceTroubleWeight(GridLayout const& layout, Field const& troubled,
+                         MeshIndex<GridLayout::dimension> const& index)
+{
+    constexpr auto dir = static_cast<std::size_t>(direction);
+
+    if constexpr (dir >= GridLayout::dimension)
+        return troubled(index);
+    else
+    {
+        auto const lastCell = layout.ghostEndIndex(QtyCentering::dual, direction);
+        double w            = 0.;
+        if (index[dir] > 0)
+            w = std::max(w, static_cast<double>(detail::shifted<dir>(troubled, index, -1)));
+        if (index[dir] <= lastCell)
+            w = std::max(w, static_cast<double>(troubled(index)));
+        return w;
+    }
+}
+
+// STUDY ONLY, 2D: largest troubled weight of the two cells an in-plane edge touches. An edge
+// along X sits between the cells (i, j-1) and (i, j), one along Y between (i-1, j) and (i, j).
+template<auto direction, typename GridLayout, typename Field>
+double edgeTroubleWeight(GridLayout const& /*layout*/, Field const& troubled,
+                         MeshIndex<GridLayout::dimension> const& index)
+{
+    if constexpr (GridLayout::dimension == 2)
+    {
+        constexpr std::size_t other = (direction == Direction::X) ? 1 : 0;
+        return std::max(static_cast<double>(detail::shifted<other>(troubled, index, -1)),
+                        static_cast<double>(troubled(index)));
+    }
+    else
+        throw std::runtime_error("edgeTroubleWeight: 2D only");
 }
 
 } // namespace PHARE::core
