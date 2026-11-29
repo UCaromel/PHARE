@@ -35,7 +35,8 @@ struct RippleKnobs
     bool flagAll = false, noConv = false, skipAll = false, eNoAvg = false, eMask = false;
     bool avgRecAll = false; // PHARE_RIP_AVGREC_ALL=1: average coefficients in every WENOZ call
     bool avgRec  = false; // =2: a side switches when ANY cell of its 5-cell stencil is troubled
-    bool avgRecStencil = false; // PHARE_RIP_AVGREC=1: cell-average WENO coefficients in troubled cells
+    bool avgRecStencil = false;
+    bool minmodFallback = false; // PHARE_RIP_MINMOD=1: gPLUTO-like minmod states on the flagged cell's own sides (=2: any flag in the stencil) // PHARE_RIP_AVGREC=1: cell-average WENO coefficients in troubled cells
     int dilate   = 0;
     bool blend   = false;
     double blendLo = 0.;
@@ -58,7 +59,9 @@ struct RippleKnobs
             k.eNoAvg  = on("PHARE_RIP_E_NOAVG");
             k.eMask   = on("PHARE_RIP_E_MASK");
             k.avgRec  = on("PHARE_RIP_AVGREC") || on2("PHARE_RIP_AVGREC");
-            k.avgRecStencil = on2("PHARE_RIP_AVGREC");
+            k.avgRecStencil = on2("PHARE_RIP_AVGREC") || on2("PHARE_RIP_MINMOD");
+            k.minmodFallback = on("PHARE_RIP_MINMOD") || on2("PHARE_RIP_MINMOD");
+            if (k.minmodFallback) k.avgRec = true;
             k.avgRecAll = on("PHARE_RIP_AVGREC_ALL");
             if (auto const* v = std::getenv("PHARE_RIP_DILATE"))
                 k.dilate = std::atoi(v);
