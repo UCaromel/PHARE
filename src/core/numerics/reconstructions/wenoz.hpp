@@ -79,6 +79,8 @@ public:
         {
             // same fourth-order projection of the face field, average coefficients along the sweep
             auto const P = [&](auto const& idx) {
+                if (RippleKnobs::get().proj2)
+                    return GridLayout::template project<src, dst, 2>(U, idx);
                 return GridLayout::template project<src, dst, projectionOrder>(U, idx);
             };
             auto const p1 = GridLayout::template previous<direction>(index);

@@ -113,6 +113,39 @@ public:
 
         typename Dispatchers_t::ToPrimitiveConverter_t{level, model}.pointValuesOnShrinkedGhostBox(
             pointValues_, gamma, core::point_value_conversion_shrink);
+
+        // STUDY ONLY (exp/o4-ripples): troubled cells take P from the 2-point projection of B
+        if (limiter_.enabled() && core::RippleKnobs::get().proj2)
+        {
+            using GridLayout = typename MHDModel::gridlayout_type;
+            using Scalar     = typename GridLayout::Scalar;
+            constexpr auto dim = GridLayout::dimension;
+            auto& rm           = *model.resourcesManager;
+            for (auto& patch : rm.enumerate(level, pointValues_))
+            {
+                auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+                auto& pv          = pointValues_;
+                core::Point<std::uint32_t, dim> amount;
+                for (std::size_t i = 0; i < dim; ++i)
+                    amount[i] = core::point_value_conversion_shrink;
+                layout.evalOnShrinkedGhostBox(pv.rho, amount, [&](auto&... args) mutable {
+                    core::MeshIndex<dim> const index{args...};
+                    if (!(pv.troubled(index) > 0.))
+                        return;
+                    auto const r  = pv.rho(index);
+                    auto const bx = GridLayout::template project<Scalar::Bx, Scalar::rho, 2>(
+                        pv.B(core::Component::X), index);
+                    auto const by = GridLayout::template project<Scalar::By, Scalar::rho, 2>(
+                        pv.B(core::Component::Y), index);
+                    auto const bz = GridLayout::template project<Scalar::Bz, Scalar::rho, 2>(
+                        pv.B(core::Component::Z), index);
+                    pv.P(index) = core::eosEtotToP(
+                        gamma, r, pv.rhoV(core::Component::X)(index) / r,
+                        pv.rhoV(core::Component::Y)(index) / r,
+                        pv.rhoV(core::Component::Z)(index) / r, bx, by, bz, pv.Etot(index));
+                });
+            }
+        }
         TimeSetter{level, model, time}(pointValues_.V, pointValues_.P);
         return pointValues_;
     }
