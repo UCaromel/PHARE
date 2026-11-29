@@ -54,7 +54,9 @@ public:
                 auto [VxL, VxR]   = R(S.V(Component::X));
                 auto [VyL, VyR]   = R(S.V(Component::Y));
                 auto [VzL, VzR]   = R(S.V(Component::Z));
-                auto [PL, PR]     = R(S.P);
+                auto [PL, PR] = RippleKnobs::get().avgRecNoP
+                                    ? Reconstruction::template reconstruct<direction>(S.P, index)
+                                    : R(S.P);
                 auto [BL, BR]     = transverse_reconstruct<direction>(S.B, index, aL, aR);
                 PerIndex uL{rhoL, {VxL, VyL, VzL}, BL, PL};
                 PerIndex uR{rhoR, {VxR, VyR, VzR}, BR, PR};
