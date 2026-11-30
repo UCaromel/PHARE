@@ -75,7 +75,7 @@ struct FallbackKnobs
 struct FallbackCounters
 {
     static inline std::atomic<long> faceRung1{0}, faceRung2{0}, faceRung3{0}, romCells{0},
-        cellPos{0};
+        cellPos{0}, flagged{0}, cells{0};
 };
 
 inline double vanLeerHalfSlope(double const um, double const u, double const up)
