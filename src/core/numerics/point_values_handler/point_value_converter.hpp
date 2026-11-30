@@ -3,6 +3,7 @@
 
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/numerics/point_values_handler/troubled_cell_detector.hpp"
+#include "core/numerics/reconstructions/fallback_study.hpp"
 #include "core/utilities/index/index.hpp"
 #include "core/utilities/point/point.hpp"
 
@@ -39,6 +40,12 @@ public:
         bool const hydroOnly = limiter_.limitsHydroOnly();
         bool const blend     = limited && knobs.blend;
         auto const& troubled = pv.troubled;
+
+        if (FallbackKnobs::get().rom()) // STUDY ONLY (exp/o4-fallback)
+        {
+            toPointValuesROM_(pv, state, limited, hydroOnly);
+            return;
+        }
 
         auto convert_cell = [&](auto const& src, auto& dst) {
             Point<std::uint32_t, dimension> amount;
@@ -126,6 +133,19 @@ public:
                                                       auto& src_etot_f, auto& dst_rho_f,
                                                       auto& dst_rhov_f, auto& dst_etot_f) {
             auto convert = [&](auto const& src, auto& dst) {
+                if (FallbackKnobs::get().rom()) // STUDY ONLY: transverse term per direction
+                {
+                    layout_.evalOnBox(dst, [&](auto&... args) mutable {
+                        MeshIndex<dimension> const index{args...};
+                        if (skipping && faceIsTroubled<dir_tag>(layout_, troubled, index))
+                        {
+                            dst(index) = src(index);
+                            return;
+                        }
+                        dst(index) = src(index) + transverseRom_<dir_tag>(pv, src, index) / 24.;
+                    });
+                    return;
+                }
                 if (knobs.skipAll)
                     layout_.evalOnBox(dst,
                                       [&](auto&... args) mutable { dst(args...) = src(args...); });
@@ -197,6 +217,126 @@ public:
     }
 
 private:
+    // ---------------- STUDY ONLY (exp/o4-fallback): reconstruction order map ----------------
+    auto romField_(auto const& pv, std::size_t const d) const -> auto const&
+    {
+        return d == 0 ? pv.romX : (d == 1 ? pv.romY : pv.romZ);
+    }
+
+    // sum over the mesh directions d of w_d * second difference along d, w_d = ROM_d of the cell
+    // (0 in a troubled cell of a limited conversion)
+    double cellRom_(auto const& pv, auto const& f, MeshIndex<dimension> const& index,
+                    bool const limited) const
+    {
+        if (limited && pv.troubled(index) > 0.)
+            return 0.;
+        double sum = 0.;
+        for_N<dimension>([&](auto d) {
+            constexpr auto dir = static_cast<Direction>(decltype(d)::value);
+            sum += romField_(pv, decltype(d)::value)(index)
+                   * layout_.template directionalLapl<dir>(f, index);
+        });
+        return sum;
+    }
+
+    // sum over the mesh directions t != normal of w_t * second difference along t on the face,
+    // w_t = min ROM_t of the two cells of the face (the one cell at the ghost box ends; in a
+    // direction the mesh lacks the quantity is the cell's own)
+    template<auto normal>
+    double transverseRom_(auto const& pv, auto const& f, MeshIndex<dimension> const& index) const
+    {
+        constexpr auto n = static_cast<std::size_t>(normal);
+        double sum       = 0.;
+        for_N<dimension>([&](auto d) {
+            constexpr auto t = decltype(d)::value;
+            if constexpr (t != n)
+            {
+                constexpr auto dir = static_cast<Direction>(t);
+                auto const& rom    = romField_(pv, t);
+                double w           = 1.;
+                if constexpr (n < dimension)
+                {
+                    auto const lastCell = layout_.ghostEndIndex(QtyCentering::dual, normal);
+                    if (index[n] > 0)
+                        w = std::min(w, static_cast<double>(detail::shifted<n>(rom, index, -1)));
+                    if (index[n] <= lastCell)
+                        w = std::min(w, static_cast<double>(rom(index)));
+                }
+                else
+                    w = rom(index);
+                sum += w * layout_.template directionalLapl<dir>(f, index);
+            }
+        });
+        return sum;
+    }
+
+    void toPointValuesROM_(auto& pv, auto const& state, bool const limited, bool const hydroOnly)
+    {
+        auto const shrinkBy = [](std::uint32_t const n, int const keep = -1) {
+            Point<std::uint32_t, dimension> amount;
+            for (std::size_t i = 0; i < dimension; ++i)
+                amount[i] = (static_cast<int>(i) == keep) ? 0u : n;
+            return amount;
+        };
+        auto const& troubled = pv.troubled;
+        auto convert_cell    = [&](auto const& src, auto& dst) {
+            layout_.evalOnShrinkedGhostBox(src, shrinkBy(1), [&](auto&... args) mutable {
+                MeshIndex<dimension> const index{args...};
+                dst(index) = src(index) - cellRom_(pv, src, index, limited) / 24.;
+            });
+        };
+        convert_cell(state.rho, pv.rho);
+        if (!hydroOnly)
+            convert_cell(state.Etot, pv.Etot);
+        for (int i = 0; i < 3; ++i)
+            convert_cell(state.rhoV(static_cast<Component>(i)), pv.rhoV(static_cast<Component>(i)));
+
+        auto convert_face = [&]<auto dir_tag>(auto const& src, auto& dst) {
+            constexpr auto n = static_cast<int>(dir_tag);
+            layout_.evalOnShrinkedGhostBox(
+                src, shrinkBy(1, n < static_cast<int>(dimension) ? n : -1),
+                [&](auto&... args) mutable {
+                    MeshIndex<dimension> const index{args...};
+                    if (limited && !hydroOnly
+                        && faceIsTroubled<dir_tag>(layout_, troubled, index))
+                        dst(index) = src(index);
+                    else
+                        dst(index) = src(index) - transverseRom_<dir_tag>(pv, src, index) / 24.;
+                });
+        };
+        convert_face.template operator()<Direction::X>(state.B(Component::X), pv.B(Component::X));
+        convert_face.template operator()<Direction::Y>(state.B(Component::Y), pv.B(Component::Y));
+        convert_face.template operator()<Direction::Z>(state.B(Component::Z), pv.B(Component::Z));
+
+        if (hydroOnly)
+        {
+            using Scalar = GridLayout::Scalar;
+            auto& m      = pv.magneticEnergy;
+            auto& eh     = pv.hydroEnergy;
+            layout_.evalOnShrinkedGhostBox(m, shrinkBy(1), [&](auto&... args) mutable {
+                MeshIndex<dimension> const index{args...};
+                auto const bx = GridLayout::template project<Scalar::Bx, Scalar::rho, 4>(
+                    pv.B(Component::X), index);
+                auto const by = GridLayout::template project<Scalar::By, Scalar::rho, 4>(
+                    pv.B(Component::Y), index);
+                auto const bz = GridLayout::template project<Scalar::Bz, Scalar::rho, 4>(
+                    pv.B(Component::Z), index);
+                m(index) = 0.5 * (bx * bx + by * by + bz * bz);
+            });
+            layout_.evalOnShrinkedGhostBox(eh, shrinkBy(2), [&](auto&... args) mutable {
+                MeshIndex<dimension> const index{args...};
+                eh(index) = state.Etot(index) - m(index) - layout_.lapl(m, index) / 24.;
+            });
+            layout_.evalOnShrinkedGhostBox(
+                pv.Etot, shrinkBy(ConversionLimiterInfo::hydroEnergyShrink),
+                [&](auto&... args) mutable {
+                    MeshIndex<dimension> const index{args...};
+                    pv.Etot(index) = eh(index) - cellRom_(pv, eh, index, true) / 24. + m(index);
+                });
+        }
+    }
+    // ---------------- end STUDY ONLY ----------------
+
     // Point-value Etot through the hydrodynamic energy, from the point values of B just made:
     //   m = |B|^2 / 2 at the cell centre, e_h = Etot - (m + lapl(m)/24)  (the average of m),
     //   Etot_pv = (e_h - lapl(e_h)/24) + m, or e_h + m in a troubled cell.

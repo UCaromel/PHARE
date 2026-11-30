@@ -22,13 +22,15 @@ public:
     NO_DISCARD auto getCompileTimeResourcesViewList()
     {
         return std::forward_as_tuple(rho, V, B, P, rhoV, Etot, J, tmpFluxes, tmpE, troubled, sensed,
-                                     magneticEnergy, hydroEnergy);
+                                     magneticEnergy, hydroEnergy, avgRho, avgV, avgP, avgB, romX,
+                                     romY, romZ);
     }
 
     NO_DISCARD auto getCompileTimeResourcesViewList() const
     {
         return std::forward_as_tuple(rho, V, B, P, rhoV, Etot, J, tmpFluxes, tmpE, troubled, sensed,
-                                     magneticEnergy, hydroEnergy);
+                                     magneticEnergy, hydroEnergy, avgRho, avgV, avgP, avgB, romX,
+                                     romY, romZ);
     }
 
     Field rho{"point_value_rho", MHDQuantity::Scalar::rho};
@@ -65,6 +67,17 @@ public:
     // scratch of the limiter's Hydro form: |B|^2 / 2 at the cell centre and Etot minus its average
     Field magneticEnergy{"point_value_magnetic_energy", MHDQuantity::Scalar::rho};
     Field hydroEnergy{"point_value_hydro_energy", MHDQuantity::Scalar::rho};
+
+    // STUDY ONLY (exp/o4-fallback): primitives of the cell averages and the averaged B for the
+    // face-average rung of the a posteriori ladder, and the reconstruction order map per direction
+    // (1 = high order, 0 = reduced), cell-centred
+    Field avgRho{"point_value_avg_rho", MHDQuantity::Scalar::rho};
+    VecField avgV{"point_value_avg_V", MHDQuantity::Vector::V};
+    Field avgP{"point_value_avg_P", MHDQuantity::Scalar::P};
+    VecField avgB{"point_value_avg_B", MHDQuantity::Vector::B};
+    Field romX{"point_value_rom_x", MHDQuantity::Scalar::rho};
+    Field romY{"point_value_rom_y", MHDQuantity::Scalar::rho};
+    Field romZ{"point_value_rom_z", MHDQuantity::Scalar::rho};
 };
 
 } // namespace PHARE::core

@@ -1,0 +1,92 @@
+#ifndef PHARE_CORE_NUMERICS_RECONSTRUCTIONS_FALLBACK_STUDY_HPP
+#define PHARE_CORE_NUMERICS_RECONSTRUCTIONS_FALLBACK_STUDY_HPP
+
+// STUDY ONLY (exp/o4-fallback): environment knobs for the oscillation / robustness fallbacks of the
+// fourth-order scheme. All off by default: the code paths below are then never taken.
+//
+//  PHARE_FB_SSI=1        shared smoothness indicators on the Godunov face reconstruction (WENOZ
+//                        only): per cell, betas of rho, P, Bx, By, Bz (B projected to the centre),
+//                        each divided by an energy scale summed over the stencil (rho^2, p^2,
+//                        |B|^2 + 2p), shared beta = max, floored at 1e-28, Z weights p = 1
+//                        (feat/mhd-ssi design, on point values here)
+//  PHARE_FB_SSI_UCT=1    the same betas for the 2D Ez edge reconstructions (face quantities: mean
+//  of
+//                        the betas of the two cells sharing the face)
+//  PHARE_FB_POS=1        a posteriori face ladder (Verma et al. 2019, 5.2.1), per cell and
+//  direction:
+//                        if rho or P <= 0 on either face of the cell, its two face states are
+//                        recomputed by van Leer on the point values, then first order
+//  PHARE_FB_POS=2        the same ladder with a first rung "face average as point value"
+//  (Verma 5.2.2
+//                        at the face, user idea d): average-coefficient WENOZ on the cell AVERAGES,
+//                        then van Leer on the averages, then the averages (first order)
+//  PHARE_FB_CELLPOS=1    a posteriori cell check: a cell whose point-value rho or P <= 0 is flagged
+//                        troubled for this stage and converted again (point value := average)
+//  PHARE_FB_NODETECT=1   the detector flags nothing (machinery of the limiter on, no a priori flag)
+//  PHARE_FB_ROM=<eta>    a priori reconstruction order map (Verma 5.3), per cell and direction n:
+//                        s_n = |p_{+1} - p_{-1}| / p from the averages; s_n > eta -> ROM_n = 0:
+//                        the second difference along n is dropped from the cell conversion, the
+//                        cell's face states along n are van Leer, the face B conversion and the
+//                        face flux averaging drop the transverse term t where min ROM_t of the two
+//                        cells is 0, the 2D Ez reconstruction along t uses van Leer there
+//  PHARE_FB_REPORT=1     per-stage count of the cells a fallback acted on (stderr, rank 0)
+
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <string>
+
+namespace PHARE::core
+{
+struct FallbackKnobs
+{
+    bool ssi = false, ssiUct = false, nodetect = false, cellPos = false, report = false;
+    int pos       = 0;
+    double romEta = 0.; // 0 = off
+    bool any      = false;
+
+    bool rom() const { return romEta > 0.; }
+
+    static FallbackKnobs const& get()
+    {
+        static FallbackKnobs const knobs = [] {
+            auto const val = [](char const* name) -> std::string {
+                auto const* v = std::getenv(name);
+                return v ? std::string{v} : std::string{};
+            };
+            FallbackKnobs k;
+            k.ssi      = val("PHARE_FB_SSI") == "1";
+            k.ssiUct   = val("PHARE_FB_SSI_UCT") == "1";
+            k.nodetect = val("PHARE_FB_NODETECT") == "1";
+            k.cellPos  = val("PHARE_FB_CELLPOS") == "1";
+            k.report   = val("PHARE_FB_REPORT") == "1";
+            if (auto const p = val("PHARE_FB_POS"); !p.empty())
+                k.pos = std::stoi(p);
+            if (auto const r = val("PHARE_FB_ROM"); !r.empty())
+                k.romEta = std::stod(r);
+            k.any = k.ssi || k.pos > 0 || k.rom();
+            return k;
+        }();
+        return knobs;
+    }
+};
+
+// counters of the a posteriori / a priori fallbacks (study report only)
+struct FallbackCounters
+{
+    static inline std::atomic<long> faceRung1{0}, faceRung2{0}, faceRung3{0}, romCells{0},
+        cellPos{0};
+};
+
+inline double vanLeerHalfSlope(double const um, double const u, double const up)
+{
+    // Verma et al. 2019 eq 55: max((up - u)(u - um), 0) / (up - um), the half van Leer slope
+    auto const dl = u - um;
+    auto const dr = up - u;
+    auto const pr = dl * dr;
+    return pr > 0. ? pr / (dr + dl) : 0.;
+}
+
+} // namespace PHARE::core
+
+#endif

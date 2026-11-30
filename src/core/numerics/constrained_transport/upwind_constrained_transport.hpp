@@ -7,6 +7,8 @@
 #include "core/numerics/ohm/ohm.hpp"
 #include "core/numerics/constrained_transport/dissipative_electric_field.hpp"
 #include "core/utilities/index/index.hpp"
+#include "core/numerics/reconstructions/reconstructor.hpp"
+#include "core/numerics/reconstructions/fallback_study.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -71,7 +73,7 @@ public:
 
         eval(Component::X, Ex, [&](auto&... args) { ExEq_(ct_state, Ex, B, {args...}); });
         eval(Component::Y, Ey, [&](auto&... args) { EyEq_(ct_state, Ey, B, {args...}); });
-        eval(Component::Z, Ez, [&](auto&... args) { EzEq_(ct_state, Ez, B, {args...}); });
+        eval(Component::Z, Ez, [&](auto&... args) { EzEq_(ct_state, Ez, B, {args...}, mhd_state); });
 
         if (is_dissipative_)
         {
@@ -261,7 +263,44 @@ private:
         }
     }
 
-    void EzEq_(auto& ct_state, auto& Ez, auto const& B, MeshIndex<dimension> idx) const
+    // STUDY ONLY (exp/o4-fallback): reconstruction along dir, to the edge, of a quantity on the
+    // faces normal to faceDir; SSI betas = mean of the two cells of the face, van Leer where the
+    // min ROM_dir of those cells is 0
+    template<auto dir, auto faceDir>
+    static auto fbRec_(auto const& S, auto const& F, MeshIndex<dimension> const& idx)
+    {
+        using Rc        = Reconstructor<Reconstruction_t>;
+        auto const& fk  = FallbackKnobs::get();
+        auto const side = [&](MeshIndex<dimension> const& f, bool const left) {
+            auto const c0 = GridLayout::template previous<faceDir>(f);
+            auto const st = Rc::template st5_<dir>([&](auto const& i) { return F(i); }, f);
+            if (fk.rom()
+                && std::min(Rc::template romOf_<dir>(S, c0), Rc::template romOf_<dir>(S, f)) < 0.5)
+            {
+                auto const h = vanLeerHalfSlope(st[1], st[2], st[3]);
+                return left ? st[2] + h : st[2] - h;
+            }
+            if constexpr (requires { Reconstruction_t::leftFaceShared(0., 0., 0., 0., 0., {}); })
+                if (fk.ssiUct)
+                {
+                    auto const b0 = Rc::template ssiBetas_<dir>(S, c0);
+                    auto const b1 = Rc::template ssiBetas_<dir>(S, f);
+                    std::array<double, 3> const b{0.5 * (b0[0] + b1[0]), 0.5 * (b0[1] + b1[1]),
+                                                  0.5 * (b0[2] + b1[2])};
+                    return left ? Reconstruction_t::rightFaceShared(st[0], st[1], st[2], st[3],
+                                                                    st[4], b)
+                                : Reconstruction_t::leftFaceShared(st[0], st[1], st[2], st[3],
+                                                                   st[4], b);
+                }
+            auto const r = Reconstruction_t::template reconstruct<dir>(F, idx);
+            return left ? r.first : r.second;
+        };
+        return std::make_pair(side(GridLayout::template previous<dir>(idx), true),
+                              side(idx, false));
+    }
+
+    void EzEq_(auto& ct_state, auto& Ez, auto const& B, MeshIndex<dimension> idx,
+               auto const& S) const
     {
         if constexpr (dimension == 1)
         {
@@ -296,6 +335,13 @@ private:
         }
         else if constexpr (dimension >= 2)
         {
+            // STUDY ONLY: fallback path when a knob asks for it, plain reconstruction otherwise
+            auto const rec_ = [&]<auto dir, auto faceDir>(auto const& F, auto const& i) {
+                if constexpr (dimension == 2 && requires { S.romX; })
+                    if (FallbackKnobs::get().ssiUct || FallbackKnobs::get().rom())
+                        return fbRec_<dir, faceDir>(S, F, i);
+                return Reconstruction_t::template reconstruct<dir>(F, i);
+            };
             auto aW = 0.5
                       * (ct_state.aL_x(idx)
                          + ct_state.aL_x(layout_.template previous<Direction::Y>(idx)));
@@ -321,30 +367,24 @@ private:
                       * (ct_state.dR_y(idx)
                          + ct_state.dR_y(layout_.template previous<Direction::X>(idx)));
 
-            auto [vyS, vyN] = Reconstruction_t::template reconstruct<Direction::Y>(
-                ct_state.vt_x(Component::Y), idx);
-            auto [vxW, vxE] = Reconstruction_t::template reconstruct<Direction::X>(
-                ct_state.vt_y(Component::X), idx);
+            auto [vyS, vyN] = rec_.template operator()<Direction::Y, Direction::X>(ct_state.vt_x(Component::Y), idx);
+            auto [vxW, vxE] = rec_.template operator()<Direction::X, Direction::Y>(ct_state.vt_y(Component::X), idx);
 
             auto [BxS, BxN]
-                = Reconstruction_t::template reconstruct<Direction::Y>(B(Component::X), idx);
+                = rec_.template operator()<Direction::Y, Direction::X>(B(Component::X), idx);
             auto [ByW, ByE]
-                = Reconstruction_t::template reconstruct<Direction::X>(B(Component::Y), idx);
+                = rec_.template operator()<Direction::X, Direction::Y>(B(Component::Y), idx);
 
             Ez(idx) = -(aW * vxW * ByW + aE * vxE * ByE) + (aS * vyS * BxS + aN * vyN * BxN)
                       + (dE * ByE - dW * ByW) - (dN * BxN - dS * BxS);
 
             if constexpr (Hall)
             {
-                auto [jyS, jyN] = Reconstruction_t::template reconstruct<Direction::Y>(
-                    ct_state.template getJt<Direction::X>()(Component::Y), idx);
-                auto [jxW, jxE] = Reconstruction_t::template reconstruct<Direction::X>(
-                    ct_state.template getJt<Direction::Y>()(Component::X), idx);
+                auto [jyS, jyN] = rec_.template operator()<Direction::Y, Direction::X>(ct_state.template getJt<Direction::X>()(Component::Y), idx);
+                auto [jxW, jxE] = rec_.template operator()<Direction::X, Direction::Y>(ct_state.template getJt<Direction::Y>()(Component::X), idx);
 
-                auto [rhoS, rhoN] = Reconstruction_t::template reconstruct<Direction::Y>(
-                    ct_state.template getRhot<Direction::X>(), idx);
-                auto [rhoW, rhoE] = Reconstruction_t::template reconstruct<Direction::X>(
-                    ct_state.template getRhot<Direction::Y>(), idx);
+                auto [rhoS, rhoN] = rec_.template operator()<Direction::Y, Direction::X>(ct_state.template getRhot<Direction::X>(), idx);
+                auto [rhoW, rhoE] = rec_.template operator()<Direction::X, Direction::Y>(ct_state.template getRhot<Direction::Y>(), idx);
 
                 Ez(idx) += (aW * jxW * ByW / rhoW + aE * jxE * ByE / rhoE)
                            - (aS * jyS * BxS / rhoS + aN * jyN * BxN / rhoN);

@@ -5,6 +5,10 @@
 #include "core/utilities/index/index.hpp"
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
 #include "core/numerics/point_values_handler/troubled_cell_detector.hpp"
+#include "core/numerics/reconstructions/fallback_study.hpp"
+#include "core/numerics/reconstructions/wenoz.hpp"
+#include <array>
+#include <stdexcept>
 #include <utility>
 
 namespace PHARE::core
@@ -23,6 +27,11 @@ public:
     template<auto direction, typename State>
     static auto reconstruct(State const& S, MeshIndex<GridLayout::dimension> index)
     {
+        // STUDY ONLY (exp/o4-fallback): SSI, a posteriori ladders, reconstruction order map
+        if constexpr (Reconstruction::pointValues && requires { S.romX; })
+            if (FallbackKnobs::get().any)
+                return fbReconstruct_<direction>(S, index);
+
         // STUDY ONLY (exp/o4-ripples), PHARE_RIP_AVGREC=1: the face state of a troubled cell is
         // reconstructed with the cell-average coefficients (its point values are averages).
         if constexpr (Reconstruction::pointValues && requires { S.troubled; }
@@ -105,6 +114,245 @@ public:
         else if constexpr (direction == Direction::Z)
             return Scalar::Bz;
     }
+
+    // ---------------- STUDY ONLY (exp/o4-fallback) ----------------
+    using Index_t = MeshIndex<GridLayout::dimension>;
+    using Avg_t   = WENOZReconstruction<GridLayout, void, false>;
+    using St5     = std::array<double, 5>;
+    using Betas_t = std::array<double, 3>;
+
+    enum class Rung { Base, VanLeerPV, FirstPV, AvgWENO, VanLeerAvg, FirstAvg };
+
+    template<auto direction>
+    static auto transverseDirs_()
+    {
+        if constexpr (direction == Direction::X)
+            return std::array{Direction::Y, Direction::Z};
+        else if constexpr (direction == Direction::Y)
+            return std::array{Direction::X, Direction::Z};
+        else
+            return std::array{Direction::X, Direction::Y};
+    }
+
+    template<auto direction>
+    static St5 st5_(auto&& at, Index_t const& c)
+    {
+        auto const p1 = GridLayout::template previous<direction>(c);
+        auto const n1 = GridLayout::template next<direction>(c);
+        return {at(GridLayout::template previous<direction>(p1)), at(p1), at(c), at(n1),
+                at(GridLayout::template next<direction>(n1))};
+    }
+
+    template<auto direction>
+    static auto romOf_(auto const& S, Index_t const& c)
+    {
+        if constexpr (direction == Direction::X)
+            return S.romX(c);
+        else if constexpr (direction == Direction::Y)
+            return S.romY(c);
+        else
+            return S.romZ(c);
+    }
+
+    // shared betas of cell c along direction (feat/mhd-ssi design: rho, P, B; energy scales; max)
+    template<auto direction>
+    static Betas_t ssiBetas_(auto const& S, Index_t const& c)
+    {
+        static constexpr double eps = 1.e-40, floor_ = 1.e-28;
+        Betas_t ssi{floor_, floor_, floor_};
+        auto const add = [&](St5 const& u, double const norm2) {
+            auto const b = Avg_t::compute_IS(u[0], u[1], u[2], u[3], u[4]);
+            for (std::size_t m = 0; m < 3; ++m)
+                ssi[m] = std::max(ssi[m], b[m] / (norm2 + eps));
+        };
+        auto const sq = [](St5 const& u) {
+            double n = 0.;
+            for (auto v : u)
+                n += v * v;
+            return n;
+        };
+        auto const rho = st5_<direction>([&](auto const& i) { return S.rho(i); }, c);
+        auto const P   = st5_<direction>([&](auto const& i) { return S.P(i); }, c);
+        add(rho, sq(rho));
+        add(P, sq(P));
+        auto const Bc = [&]<auto comp, auto src>() {
+            auto const& F = S.B(comp);
+            return st5_<direction>(
+                [&](auto const& i) {
+                    return GridLayout::template project<src, Scalar::rho,
+                                                        Reconstruction::projectionOrder>(F, i);
+                },
+                c);
+        };
+        std::array<St5, 3> const B{Bc.template operator()<Component::X, Scalar::Bx>(),
+                                   Bc.template operator()<Component::Y, Scalar::By>(),
+                                   Bc.template operator()<Component::Z, Scalar::Bz>()};
+        double e2 = 0.;
+        for (std::size_t k = 0; k < 5; ++k)
+            e2 += B[0][k] * B[0][k] + B[1][k] * B[1][k] + B[2][k] * B[2][k] + 2. * std::abs(P[k]);
+        for (auto const& Bi : B)
+            add(Bi, e2);
+        return ssi;
+    }
+
+    // (left face, right face) values of cell c for one variable at the given rung
+    template<auto direction>
+    static std::pair<double, double> faces_(Rung const r, St5 const& pv, St5 const& av,
+                                            Betas_t const* betas, auto&& baseFn)
+    {
+        switch (r)
+        {
+            case Rung::Base:
+                if (betas)
+                {
+                    if constexpr (requires {
+                                      Reconstruction::leftFaceShared(0., 0., 0., 0., 0., *betas);
+                                  })
+                        return {Reconstruction::leftFaceShared(pv[0], pv[1], pv[2], pv[3], pv[4],
+                                                               *betas),
+                                Reconstruction::rightFaceShared(pv[0], pv[1], pv[2], pv[3], pv[4],
+                                                                *betas)};
+                    else
+                        throw std::runtime_error("PHARE_FB_SSI: WENOZ only");
+                }
+                return baseFn();
+            case Rung::VanLeerPV: {
+                auto const h = vanLeerHalfSlope(pv[1], pv[2], pv[3]);
+                return {pv[2] - h, pv[2] + h};
+            }
+            case Rung::FirstPV: return {pv[2], pv[2]};
+            case Rung::AvgWENO: {
+                auto const b = Avg_t::compute_IS(av[0], av[1], av[2], av[3], av[4]);
+                return {Avg_t::leftFaceShared(av[0], av[1], av[2], av[3], av[4], b),
+                        Avg_t::rightFaceShared(av[0], av[1], av[2], av[3], av[4], b)};
+            }
+            case Rung::VanLeerAvg: {
+                auto const h = vanLeerHalfSlope(av[1], av[2], av[3]);
+                return {av[2] - h, av[2] + h};
+            }
+            case Rung::FirstAvg: return {av[2], av[2]};
+        }
+        return {pv[2], pv[2]};
+    }
+
+    // both face states of cell c along direction at rung r
+    template<auto direction>
+    static auto cellFaceStates_(auto const& S, Index_t const& c, Rung const r,
+                                Betas_t const* betas)
+    {
+        using Float     = double;
+        auto const next = GridLayout::template next<direction>(c);
+        bool const avg  = r == Rung::AvgWENO || r == Rung::VanLeerAvg || r == Rung::FirstAvg;
+
+        auto const scalar = [&](auto const& Fpv, auto const& Favg) {
+            auto const pv = st5_<direction>([&](auto const& i) { return Fpv(i); }, c);
+            St5 av{};
+            if (avg)
+                av = st5_<direction>([&](auto const& i) { return Favg(i); }, c);
+            return faces_<direction>(r, pv, av, betas, [&]() {
+                return std::pair<double, double>{
+                    Reconstruction::template reconstruct<direction>(Fpv, c).second,
+                    Reconstruction::template reconstruct<direction>(Fpv, next).first};
+            });
+        };
+        auto const rho = scalar(S.rho, S.avgRho);
+        auto const vx  = scalar(S.V(Component::X), S.avgV(Component::X));
+        auto const vy  = scalar(S.V(Component::Y), S.avgV(Component::Y));
+        auto const vz  = scalar(S.V(Component::Z), S.avgV(Component::Z));
+        auto const P   = scalar(S.P, S.avgP);
+
+        constexpr auto tr = transverseDirs_<direction>();
+        auto const bt     = [&]<auto t>() {
+            constexpr auto comp = static_cast<Component>(t);
+            constexpr auto src  = faceQuantity<t>();
+            auto const& Fpv     = S.B(comp);
+            auto const& Favg    = S.avgB(comp);
+            auto const pv       = st5_<direction>(
+                [&](auto const& i) {
+                    return GridLayout::template project<src, Scalar::rho,
+                                                              Reconstruction::projectionOrder>(Fpv, i);
+                },
+                c);
+            St5 av{};
+            if (avg)
+                av = st5_<direction>(
+                    [&](auto const& i) {
+                        return GridLayout::template project<src, Scalar::rho, 2>(Favg, i);
+                    },
+                    c);
+            return faces_<direction>(r, pv, av, betas, [&]() {
+                return std::pair<double, double>{
+                    Reconstruction::template center_reconstruct<direction, src, Scalar::rho>(Fpv, c)
+                        .second,
+                    Reconstruction::template center_reconstruct<direction, src, Scalar::rho>(Fpv,
+                                                                                             next)
+                        .first};
+            });
+        };
+        auto const bt0 = bt.template operator()<tr[0]>();
+        auto const bt1 = bt.template operator()<tr[1]>();
+
+        auto const& Bn = S.B(static_cast<Component>(direction));
+        PerIndexVector<Float> BL, BR;
+        BL(direction) = Bn(c);
+        BR(direction) = Bn(next);
+        BL(tr[0])     = bt0.first;
+        BR(tr[0])     = bt0.second;
+        BL(tr[1])     = bt1.first;
+        BR(tr[1])     = bt1.second;
+
+        PerIndex<Float> uL{rho.first, {vx.first, vy.first, vz.first}, BL, P.first};
+        PerIndex<Float> uR{rho.second, {vx.second, vy.second, vz.second}, BR, P.second};
+        return std::make_pair(uL, uR);
+    }
+
+    template<auto direction>
+    static auto ladder_(auto const& S, Index_t const& c)
+    {
+        auto const& fk = FallbackKnobs::get();
+        std::array<Rung, 5> rungs{};
+        std::size_t n = 0;
+        bool const rom = fk.rom() && romOf_<direction>(S, c) < 0.5;
+        rungs[n++]     = rom ? Rung::VanLeerPV : Rung::Base;
+        if (fk.pos == 1)
+        {
+            if (!rom)
+                rungs[n++] = Rung::VanLeerPV;
+            rungs[n++] = Rung::FirstPV;
+        }
+        else if (fk.pos == 2)
+        {
+            rungs[n++] = Rung::AvgWENO;
+            rungs[n++] = Rung::VanLeerAvg;
+            rungs[n++] = Rung::FirstAvg;
+        }
+        Betas_t betas;
+        if (fk.ssi && !rom)
+            betas = ssiBetas_<direction>(S, c);
+        Betas_t const* bp = (fk.ssi && !rom) ? &betas : nullptr;
+
+        auto const ok = [](auto const& st) {
+            return st.first.rho > 0. && st.first.P > 0. && st.second.rho > 0. && st.second.P > 0.;
+        };
+        auto st      = cellFaceStates_<direction>(S, c, rungs[0], bp);
+        std::size_t i = 1;
+        for (; i < n && !ok(st); ++i)
+            st = cellFaceStates_<direction>(S, c, rungs[i], bp);
+        if (fk.report && i > 1) // rung i-1 was used (counted once per face side)
+            (i == 2 ? FallbackCounters::faceRung1
+                    : (i == 3 ? FallbackCounters::faceRung2 : FallbackCounters::faceRung3))++;
+        return st;
+    }
+
+    template<auto direction, typename State>
+    static auto fbReconstruct_(State const& S, Index_t const& index)
+    {
+        auto const m1 = GridLayout::template previous<direction>(index);
+        auto const L  = ladder_<direction>(S, m1);
+        auto const R  = ladder_<direction>(S, index);
+        return std::make_pair(L.second, R.first);
+    }
+    // ---------------- end STUDY ONLY ----------------
 
     // The normal direction for B is already face centered, so we only reconstruct the transverse
     template<auto direction, typename VecField>
