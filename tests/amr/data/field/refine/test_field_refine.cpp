@@ -126,7 +126,8 @@ TEST(aRefinementConfig, parsesEveryName)
              {"mc", FieldRefinementLimiter::MC},
              {"mc_gate", FieldRefinementLimiter::MCGate},
              {"ao5z", FieldRefinementLimiter::AO5Z},
-             {"mp", FieldRefinementLimiter::MP}})
+             {"mp", FieldRefinementLimiter::MP},
+             {"w3z_h", FieldRefinementLimiter::W3ZH}})
     {
         EXPECT_EQ(limiterFromName(name), limiter);
         PHARE::initializer::PHAREDict dict;
@@ -229,9 +230,9 @@ TEST(aLimiterSettings, isMasterTableOnlyForNoneInProductMode)
     sweeps.tensor = RefinementTensorMode::Sweeps;
     EXPECT_FALSE(sweeps.isMasterTable());
 
-    for (auto const limiter :
-         {FieldRefinementLimiter::VanLeer, FieldRefinementLimiter::MC,
-          FieldRefinementLimiter::MCGate, FieldRefinementLimiter::AO5Z, FieldRefinementLimiter::MP})
+    for (auto const limiter : {FieldRefinementLimiter::VanLeer, FieldRefinementLimiter::MC,
+                               FieldRefinementLimiter::MCGate, FieldRefinementLimiter::AO5Z,
+                               FieldRefinementLimiter::MP, FieldRefinementLimiter::W3ZH})
     {
         LimiterSettings settings{};
         settings.limiter = limiter;
@@ -311,7 +312,7 @@ TEST(compositeRefiner1D, dualChildrenConserveCoarseAverage)
             src(i) = coarse[i];
 
         refiner.refineBox(src, dst, boxOf<1>({4}, {11}), centering, boxOf<1>({0}, {15}),
-                          boxOf<1>({0}, {7}), ratio2(1));
+                          boxOf<1>({0}, {7}), ratio2(1), {1.});
 
         for (int ix = 2; ix <= 5; ++ix)
             EXPECT_NEAR(0.5 * (dst(2 * ix) + dst(2 * ix + 1)), coarse[ix], 1e-12);
@@ -334,7 +335,7 @@ TEST(compositeRefiner1D, dualRowSumsToOne)
         for (std::size_t i = 0; i < src.shape()[0]; ++i)
             src(i) = konst;
         refiner.refineBox(src, dst, boxOf<1>({4}, {11}), centering, boxOf<1>({0}, {15}),
-                          boxOf<1>({0}, {7}), ratio2(1));
+                          boxOf<1>({0}, {7}), ratio2(1), {1.});
         for (int f = 4; f <= 11; ++f)
             EXPECT_NEAR(dst(f), konst, 1e-14);
     };
@@ -390,7 +391,7 @@ TEST(magneticCompositeRefiner2D, sharedFaceTangentialChildrenAreDivBNeutral)
     MagneticRefiner<GridYee2D, Grid2D> refiner{
         std::make_unique<CompositeFieldRefiner<GridYee2D, Grid2D, 2>>()};
     refiner.refineBox(src, dst, boxOf<2>({4, 4}, {5, 7}), centering, boxOf<2>({0, 0}, {11, 11}),
-                      boxOf<2>({0, 0}, {5, 5}), ratio2(2));
+                      boxOf<2>({0, 0}, {5, 5}), ratio2(2), {1., 1.});
 
     // fine x=4 is a shared (even) face, coarse anchor Ix=2
     for (int iy = 2; iy <= 3; ++iy)
@@ -588,7 +589,8 @@ TEST(magneticProlongation2D, misalignedFillBoxReconstructsFiniteDivBFreeInterior
         auto const overlapBox  = FieldGeom2D::toFieldBox(fill, bQties[c], fineLayout);
 
         refiner.refineBox(coarse, fields[c], dstFieldBox * overlapBox,
-                          fineLayout.centering(bQties[c]), dstFieldBox, srcFieldBox, ratio2(2));
+                          fineLayout.centering(bQties[c]), dstFieldBox, srcFieldBox, ratio2(2),
+                          {1., 1.});
     }
 
     // ---- reconstruct the interior faces, exactly as postprocessRefine does
@@ -725,8 +727,10 @@ void fillFaces2D(Grid2D& bxCoarse, Grid2D& byCoarse, Grid2D& bxFine, Grid2D& byF
     auto const srcGhost  = boxOf<2>({0, 0}, {coarseN_ - 1, coarseN_ - 1});
 
     CompositeFieldRefiner<GridYee2D, Grid2D, order> refiner{};
-    refiner.refineBox(bxCoarse, bxFine, destBox, bxCentering, destGhost, srcGhost, ratio2(2));
-    refiner.refineBox(byCoarse, byFine, destBox, byCentering, destGhost, srcGhost, ratio2(2));
+    refiner.refineBox(bxCoarse, bxFine, destBox, bxCentering, destGhost, srcGhost, ratio2(2),
+                      {1., 1.});
+    refiner.refineBox(byCoarse, byFine, destBox, byCentering, destGhost, srcGhost, ratio2(2),
+                      {1., 1.});
 }
 
 // applies the stage-2 touch-up over the same fine box used to fill the faces (matches

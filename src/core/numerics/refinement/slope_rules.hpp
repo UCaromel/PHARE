@@ -17,12 +17,34 @@ namespace PHARE::core::refinement
 // u holds the coarse values at offsets -width..+width along one direction (u[width] is the anchor).
 // `unlimited` is the slope of the unlimited rule of the kernel's order (order 2: (u[+1] - u[-1]) /
 // 2), so the same rule serves another order. `param` is the rule's runtime parameter.
+//
+// A rule whose result depends on the coarse mesh size along the row (a dimensional threshold)
+// declares usesMeshSize = true and takes it as a fourth argument; the others never see it.
 template<typename Rule>
-concept SlopeRule = requires(std::array<double, 2 * Rule::width + 1> const& u, double s, double p) {
-    { Rule::width } -> std::convertible_to<int>;
-    { Rule::defaultParam } -> std::convertible_to<double>;
-    { Rule::slope(u, s, p) } -> std::same_as<double>;
-};
+concept SlopeRule
+    = requires(std::array<double, 2 * Rule::width + 1> const& u, double s, double p, double h) {
+          { Rule::width } -> std::convertible_to<int>;
+          { Rule::defaultParam } -> std::convertible_to<double>;
+          { Rule::usesMeshSize } -> std::convertible_to<bool>;
+          requires(Rule::usesMeshSize ? requires {
+              { Rule::slope(u, s, p, h) } -> std::same_as<double>;
+          } : requires {
+              { Rule::slope(u, s, p) } -> std::same_as<double>;
+          });
+      };
+
+
+// The slope of `Rule` for a row along a direction of coarse mesh size `meshSize`: the one call
+// the refinement kernels make, so that only the rules asking for the mesh size receive it.
+template<SlopeRule Rule>
+double slopeOf(std::array<double, 2 * Rule::width + 1> const& u, double const unlimited,
+               double const param, [[maybe_unused]] double const meshSize) noexcept
+{
+    if constexpr (Rule::usesMeshSize)
+        return Rule::slope(u, unlimited, param, meshSize);
+    else
+        return Rule::slope(u, unlimited, param);
+}
 
 
 // Suresh & Huynh's d^M4: minmod of a, b, 4a - b and 4b - a.
@@ -42,6 +64,7 @@ struct CentralRule
 {
     static constexpr int width           = 1;
     static constexpr double defaultParam = 0.;
+    static constexpr bool usesMeshSize   = false;
 
     static double slope(std::array<double, 3> const& /*u*/, double unlimited,
                         double /*param*/) noexcept
@@ -56,6 +79,7 @@ struct VanLeerRule
 {
     static constexpr int width           = 1;
     static constexpr double defaultParam = 0.;
+    static constexpr bool usesMeshSize   = false;
 
     static double slope(std::array<double, 3> const& u, double /*unlimited*/,
                         double /*param*/) noexcept
@@ -70,6 +94,7 @@ struct MCRule
 {
     static constexpr int width           = 1;
     static constexpr double defaultParam = 0.;
+    static constexpr bool usesMeshSize   = false;
 
     static double slope(std::array<double, 3> const& u, double unlimited, double /*param*/) noexcept
     {
@@ -84,6 +109,7 @@ struct MCGateRule
 {
     static constexpr int width           = 1;
     static constexpr double defaultParam = 0.05;
+    static constexpr bool usesMeshSize   = false;
 
     static double slope(std::array<double, 3> const& u, double unlimited, double param) noexcept
     {
@@ -94,12 +120,52 @@ struct MCGateRule
 };
 
 
+// WENO3-Z weights of the two one-sided slopes L = u0 - u-1 and R = u+1 - u0, with a threshold set
+// by the mesh: beta_k = k^2, tau = |beta_L - beta_R|, eps = (h / param)^2,
+//   alpha_k = (1 + (tau / (beta_k + eps))^2) / 2,
+//   s = (alpha_L L + alpha_R R) / (alpha_L + alpha_R)
+// h is the coarse mesh size along the row and `param` a length l in code units: a jump across one
+// cell is limited when it exceeds h / l, i.e. when the gradient of the data exceeds 1 / l, whatever
+// the resolution. Jumps far below h / l give the unlimited slope, far above it the smaller-jump
+// side's slope.
+struct W3ZHRule
+{
+    static constexpr int width           = 1;
+    static constexpr double defaultParam = 1.;
+    static constexpr bool usesMeshSize   = true;
+
+    static double slope(std::array<double, 3> const& u, double unlimited, double param,
+                        double meshSize) noexcept
+    {
+        double const L = u[1] - u[0], R = u[2] - u[1];
+        double const betaL = L * L, betaR = R * R;
+        double const tau = std::abs(betaL - betaR);
+
+        double const hOverL = meshSize / param;
+        double const eps    = std::max(hOverL * hOverL, DBL_MIN);
+
+        double const rL = tau / (betaL + eps), rR = tau / (betaR + eps);
+        double const aL = 0.5 * (1. + rL * rL), aR = 0.5 * (1. + rR * rR);
+
+        // a weight that overflows (a flat side with eps at its floor) takes the whole slope
+        if (std::isinf(aL) and std::isinf(aR))
+            return unlimited;
+        if (std::isinf(aL))
+            return L;
+        if (std::isinf(aR))
+            return R;
+        return (aL * L + aR * R) / (aL + aR);
+    }
+};
+
+
 // WENO-AO(5,3)-Z weights: the unlimited slope (5-point quartic indicator) and the slopes of the
 // three 3-point quadratics, epsilon at round-off level only.
 struct AO5ZRule
 {
     static constexpr int width           = 2;
     static constexpr double defaultParam = 0.;
+    static constexpr bool usesMeshSize   = false;
 
     static double slope(std::array<double, 5> const& u, double unlimited, double /*param*/) noexcept
     {
@@ -157,6 +223,7 @@ struct MPRule
 {
     static constexpr int width           = 2;
     static constexpr double defaultParam = 3. / 8.;
+    static constexpr bool usesMeshSize   = false;
 
     static double slope(std::array<double, 5> const& u, double unlimited, double param) noexcept
     {
@@ -187,6 +254,7 @@ static_assert(SlopeRule<VanLeerRule>);
 static_assert(SlopeRule<MCRule>);
 static_assert(SlopeRule<MCGateRule>);
 static_assert(SlopeRule<AO5ZRule>);
+static_assert(SlopeRule<W3ZHRule>);
 static_assert(SlopeRule<MPRule>);
 
 } // namespace PHARE::core::refinement

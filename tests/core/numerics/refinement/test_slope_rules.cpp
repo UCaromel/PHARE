@@ -24,12 +24,26 @@ double unlimitedSlope(std::array<double, 5> const& u)
     return (u[3] - u[1]) / 2.;
 }
 
+// the rule's slope as the kernels ask for it, on a row of coarse mesh size `meshSize`
 template<SlopeRule Rule>
-double slopeOf(std::array<double, 5> const& u, double param = Rule::defaultParam)
+double slopeOf(std::array<double, 5> const& u, double param = Rule::defaultParam,
+               double meshSize = 1.)
 {
     std::array<double, 2 * Rule::width + 1> line{};
     std::copy_n(u.begin() + 2 - Rule::width, line.size(), line.begin());
-    return Rule::slope(line, unlimitedSlope(u), param);
+    return PHARE::core::refinement::slopeOf<Rule>(line, unlimitedSlope(u), param, meshSize);
+}
+
+// w3z_h written out: L, R the one-sided slopes, eps = (h / l)^2
+double w3zh(std::array<double, 5> const& u, double h, double l)
+{
+    double const L = u[2] - u[1], R = u[3] - u[2];
+    double const betaL = L * L, betaR = R * R;
+    double const tau    = std::abs(betaL - betaR);
+    double const eps    = (h / l) * (h / l);
+    double const alphaL = 0.5 * (1. + std::pow(tau / (betaL + eps), 2));
+    double const alphaR = 0.5 * (1. + std::pow(tau / (betaR + eps), 2));
+    return (alphaL * L + alphaR * R) / (alphaL + alphaR);
 }
 
 double scaleOf(std::array<double, 5> const& u)
@@ -74,6 +88,8 @@ TEST(SlopeRules, LinearDataGivesTheUnlimitedSlope)
         EXPECT_NEAR(slopeOf<MCGateRule>(u, 0.), s, tol);
         EXPECT_NEAR(slopeOf<AO5ZRule>(u), s, tol);
         EXPECT_NEAR(slopeOf<MPRule>(u), s, tol);
+        for (double const h : {1e-200, 0.3, 1., 1e6})
+            EXPECT_NEAR(slopeOf<W3ZHRule>(u, 1., h), s, tol);
     }
 }
 
@@ -283,6 +299,118 @@ TEST(SlopeRules, MPMatchesTheOfflineScripts)
             {{3.5, 3.8999999999999999, 4, 4.4000000000000004, 4.5999999999999996}, 0.25},
         },
         3. / 32.);
+}
+
+
+TEST(SlopeRules, W3ZHMatchesTheFormula)
+{
+    // L = 1, R = 2: beta = 1, 4, tau = 3.
+    // h = 0.5, l = 1: eps = 0.25, alphaL = (1 + 2.4^2) / 2 = 3.38, alphaR = (1 + (3 / 4.25)^2) / 2,
+    // s = (3.38 + 2 alphaR) / (3.38 + alphaR)
+    std::array<double, 5> const u{-7., 0., 1., 3., 11.};
+    EXPECT_NEAR(slopeOf<W3ZHRule>(u, 1., 0.5), 1.1814266081185263, 1e-15);
+    // only h / l counts
+    EXPECT_NEAR(slopeOf<W3ZHRule>(u, 4., 2.), 1.1814266081185263, 1e-15);
+    // l = 0.25: eps = 4, alphaL = 0.68, alphaR = 0.5703125, s = 1.820625 / 1.2503125
+    EXPECT_NEAR(slopeOf<W3ZHRule>(u, 0.25, 0.5), 1.820625 / 1.2503125, 1e-15);
+    // the default length is 1
+    EXPECT_EQ(W3ZHRule::defaultParam, 1.);
+    EXPECT_EQ(slopeOf<W3ZHRule>(u, W3ZHRule::defaultParam, 0.5), slopeOf<W3ZHRule>(u, 1., 0.5));
+
+    // L = -2, R = -0.5, h = 0.3
+    EXPECT_NEAR(slopeOf<W3ZHRule>({0., 3., 1., 0.5, 0.}, 1., 0.3), -0.5221785576181124, 1e-15);
+
+    // generic rows, mesh sizes and lengths against the formula; the outer values are not read
+    for (auto const& row : std::vector<std::array<double, 5>>{{9., 1., 1.25, 2., 9.},
+                                                              {9., 1.7, 1., 0.9, -9.},
+                                                              {0., 1.1, 1.5, 1.4, 0.},
+                                                              {0., 0.2, 0.4, 1.5, 0.},
+                                                              {0., -0.5, 0.25, 0.3, 0.},
+                                                              {0., -0.3, 0.7, 0.75, 0.},
+                                                              {0., 1e3, 1e3 + 1., 1e3 + 5., 0.}})
+        for (double const h : {0.01, 0.3, 0.7, 1.9})
+            for (double const l : {0.1, 1., 7.})
+            {
+                double const expected = w3zh(row, h, l);
+                EXPECT_NEAR(slopeOf<W3ZHRule>(row, l, h), expected, 1e-14 * std::abs(expected))
+                    << "h " << h << " l " << l;
+                // a convex combination of the one-sided slopes
+                double const L = row[2] - row[1], R = row[3] - row[2];
+                EXPECT_GE(slopeOf<W3ZHRule>(row, l, h), std::min(L, R));
+                EXPECT_LE(slopeOf<W3ZHRule>(row, l, h), std::max(L, R));
+            }
+}
+
+
+TEST(SlopeRules, W3ZHIsCentralWhenTheJumpsAreFarBelowTheThreshold)
+{
+    // eps = (h / l)^2 = 1e12 against beta <= 4: both weights are 1/2 to 1e-23
+    for (auto const& u : std::vector<std::array<double, 5>>{
+             {0., 0., 1., 3., 0.}, {0., 1.1, 1.5, 1.4, 0.}, {0., 1., 1., 3., 0.}})
+    {
+        EXPECT_NEAR(slopeOf<W3ZHRule>(u, 1., 1e6), unlimitedSlope(u), 1e-15);
+        EXPECT_NEAR(slopeOf<W3ZHRule>(u, 1e-6, 1.), unlimitedSlope(u), 1e-15);
+    }
+}
+
+
+TEST(SlopeRules, W3ZHWithoutThresholdTakesTheSmallerJumpSide)
+{
+    // h = 0: eps is at its floor, DBL_MIN
+    // a flat side: its weight overflows and the slope is that side's, 0, exactly
+    EXPECT_EQ(slopeOf<W3ZHRule>({0., 1., 1., 3., 0.}, 1., 0.), 0.);
+    EXPECT_EQ(slopeOf<W3ZHRule>({0., -4., 1., 1., 0.}, 1., 0.), 0.);
+    // a step between the anchor and a neighbour of 5 cells: no slope
+    EXPECT_EQ(slopeOf<W3ZHRule>({0., 0., 0., 1., 1.}, 1., 0.), 0.);
+    EXPECT_EQ(slopeOf<W3ZHRule>({0., 0., 1., 1., 1.}, 1., 0.), 0.);
+    // flat data
+    EXPECT_EQ(slopeOf<W3ZHRule>({2., 2., 2., 2., 2.}, 1., 0.), 0.);
+    EXPECT_EQ(slopeOf<W3ZHRule>({0., 0., 0., 0., 0.}, 1., 0.), 0.);
+    // equal jumps: tau = 0, the common slope
+    EXPECT_EQ(slopeOf<W3ZHRule>({0., 1., 1.5, 2., 0.}, 1., 0.), 0.5);
+
+    // one-sided data, L = 1e-3 against R = 1: alphaL ~ 5e11, alphaR ~ 1, the slope is L to
+    // (R - L) alphaR / alphaL = 2e-12, and the formula with eps = 0 gives the same number
+    std::array<double, 5> const oneSided{0., 1., 1.001, 2.001, 0.};
+    EXPECT_NEAR(slopeOf<W3ZHRule>(oneSided, 1., 0.), 0.0010000000019978919, 1e-17);
+    EXPECT_NEAR(slopeOf<W3ZHRule>(oneSided, 1., 0.), w3zh(oneSided, 0., 1.), 1e-17);
+    // a mesh size so small that (h / l)^2 underflows is the same limit
+    EXPECT_EQ(slopeOf<W3ZHRule>(oneSided, 1., 1e-170), slopeOf<W3ZHRule>(oneSided, 1., 0.));
+    EXPECT_EQ(slopeOf<W3ZHRule>({0., 1., 1., 3., 0.}, 1., 1e-170), 0.);
+}
+
+
+TEST(SlopeRules, OnlyW3ZHDependsOnTheMeshSize)
+{
+    static_assert(W3ZHRule::usesMeshSize);
+    static_assert(!CentralRule::usesMeshSize and !VanLeerRule::usesMeshSize
+                  and !MCRule::usesMeshSize and !MCGateRule::usesMeshSize
+                  and !AO5ZRule::usesMeshSize and !MPRule::usesMeshSize);
+
+    auto const sameForEveryMeshSize = [](auto rule, std::array<double, 5> const& u) {
+        using Rule = decltype(rule);
+        for (double const param : {Rule::defaultParam, 0.3})
+            for (double const h : {0., 1e-300, 0.3, 1.9, 1e9, std::nan("")})
+                EXPECT_EQ(slopeOf<Rule>(u, param, h), slopeOf<Rule>(u, param, 1.));
+    };
+
+    for (auto const& u : std::vector<std::array<double, 5>>{{0.3, 1., 1.25, 2., 2.2},
+                                                            {2., 1.7, 1., 0.9, 0.2},
+                                                            {1., 1.1, 1.5, 1.4, 1.2},
+                                                            {0.1, 0.2, 0.4, 1.5, 3.},
+                                                            {-1., -0.5, 0.25, 0.3, 2.},
+                                                            {1., 1., 1., 2., 2.}})
+    {
+        sameForEveryMeshSize(CentralRule{}, u);
+        sameForEveryMeshSize(VanLeerRule{}, u);
+        sameForEveryMeshSize(MCRule{}, u);
+        sameForEveryMeshSize(MCGateRule{}, u);
+        sameForEveryMeshSize(AO5ZRule{}, u);
+        sameForEveryMeshSize(MPRule{}, u);
+    }
+
+    std::array<double, 5> const u{0., 0., 1., 3., 0.};
+    EXPECT_GT(std::abs(slopeOf<W3ZHRule>(u, 1., 0.3) - slopeOf<W3ZHRule>(u, 1., 1.9)), 0.1);
 }
 
 

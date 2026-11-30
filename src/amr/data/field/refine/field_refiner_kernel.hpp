@@ -11,9 +11,12 @@
 #include <SAMRAI/hier/IntVector.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <string>
 
 
 namespace PHARE::amr
@@ -30,7 +33,7 @@ enum class FieldRefinementOrder { Linear = 2 };
 
 
 //! Slope rule of the dual (cell-centred) rows, see core/numerics/refinement/slope_rules.hpp.
-enum class FieldRefinementLimiter { None, VanLeer, MC, MCGate, AO5Z, MP };
+enum class FieldRefinementLimiter { None, VanLeer, MC, MCGate, AO5Z, MP, W3ZH };
 
 //! How the 1D rows combine in several dimensions: master's tensor product of per-direction rows,
 //! or sequential 1D sweeps averaged over direction orders.
@@ -64,6 +67,30 @@ struct LimiterSettings
 
 struct RefineProbe;
 
+
+/**
+ * @brief Mesh size of the coarse patch a refine operator reads, checked against the fine one.
+ *
+ * SAMRAI hands the operators a temporary coarse patch as source; its layout must report the
+ * coarse level's mesh size, `ratio` times the destination's, or a mesh-dependent slope rule
+ * would silently use another threshold.
+ */
+template<typename GridLayoutT>
+std::array<double, GridLayoutT::dimension> coarseMeshSizeOf(GridLayoutT const& sourceLayout,
+                                                            GridLayoutT const& destinationLayout,
+                                                            SAMRAI::hier::IntVector const& ratio)
+{
+    auto const& coarse = sourceLayout.meshSize();
+    auto const& fine   = destinationLayout.meshSize();
+    for (std::size_t d = 0; d < GridLayoutT::dimension; ++d)
+        if (std::abs(coarse[d] - ratio(d) * fine[d]) > 1e-12 * std::abs(coarse[d]))
+            throw std::runtime_error("field refinement: the source patch mesh size "
+                                     + std::to_string(coarse[d]) + " along direction "
+                                     + std::to_string(d) + " is not the refinement ratio times "
+                                     + "the destination's " + std::to_string(fine[d]));
+    return coarse;
+}
+
 /**
  * @brief Runtime-dispatched field-refinement seam.
  *
@@ -73,7 +100,8 @@ struct RefineProbe;
  * on the interface, never on the stencil tables.
  *
  * refineBox() takes one overlap box and loops over its fine indices internally, so the virtual
- * call is paid once per box rather than once per index.
+ * call is paid once per box rather than once per index. coarseMeshSize is the mesh size of the
+ * source (coarse) patch, for the slope rules whose threshold scales with it.
  */
 template<typename GridLayoutT, typename FieldT>
 struct IFieldRefineKernel
@@ -85,7 +113,8 @@ struct IFieldRefineKernel
                            std::array<core::QtyCentering, dimension> const& centering,
                            SAMRAI::hier::Box const& destFieldBox,
                            SAMRAI::hier::Box const& sourceFieldBox,
-                           SAMRAI::hier::IntVector const& ratio) const
+                           SAMRAI::hier::IntVector const& ratio,
+                           std::array<double, dimension> const& coarseMeshSize) const
         = 0;
 
     /**

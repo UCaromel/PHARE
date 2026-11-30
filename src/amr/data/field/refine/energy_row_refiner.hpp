@@ -48,7 +48,8 @@ struct IEnergyRowKernel
     refineBox(FieldT const& coarseRho, std::array<FieldT const*, 3> const& coarseRhoV,
               FieldT const& coarseEtot, FieldT& fineEtot, SAMRAI::hier::Box const& intersectionBox,
               SAMRAI::hier::Box const& destFieldBox, SAMRAI::hier::Box const& sourceFieldBox,
-              SAMRAI::hier::IntVector const& ratio) const
+              SAMRAI::hier::IntVector const& ratio,
+              std::array<double, dimension> const& coarseMeshSize) const
         = 0;
 
     virtual int coarseStencilWidth() const = 0;
@@ -99,8 +100,8 @@ public:
     void refineBox(FieldT const& coarseRho, std::array<FieldT const*, 3> const& coarseRhoV,
                    FieldT const& coarseEtot, FieldT& fineEtot,
                    SAMRAI::hier::Box const& intersectionBox, SAMRAI::hier::Box const& destFieldBox,
-                   SAMRAI::hier::Box const& sourceFieldBox,
-                   SAMRAI::hier::IntVector const& ratio) const override
+                   SAMRAI::hier::Box const& sourceFieldBox, SAMRAI::hier::IntVector const& ratio,
+                   std::array<double, dimension> const& coarseMeshSize) const override
     {
         for (std::size_t d = 0; d < dimension; ++d)
             if (ratio(d) != 2)
@@ -141,12 +142,16 @@ public:
             roundFieldBoxOutToCoarseCells<dimension>(intersectionBox, centering));
         auto const overlap = phare_box_from<dimension>(intersectionBox);
 
-        // the density and momentum rows are those of their own operators, counted there
-        auto const rhoF = Fill::refineRegion(rho, region, centering, options_, nullptr);
-        auto const mxF  = Fill::refineRegion(mx, region, centering, options_, nullptr);
-        auto const myF  = Fill::refineRegion(my, region, centering, options_, nullptr);
-        auto const mzF  = Fill::refineRegion(mz, region, centering, options_, nullptr);
-        auto const qF   = Fill::refineRegion(q, region, centering, options_, probe_.get());
+        // the density and momentum rows are those of their own operators (same rule, parameter
+        // and mesh size), counted there
+        auto options           = options_;
+        options.coarseMeshSize = coarseMeshSize;
+
+        auto const rhoF = Fill::refineRegion(rho, region, centering, options, nullptr);
+        auto const mxF  = Fill::refineRegion(mx, region, centering, options, nullptr);
+        auto const myF  = Fill::refineRegion(my, region, centering, options, nullptr);
+        auto const mzF  = Fill::refineRegion(mz, region, centering, options, nullptr);
+        auto const qF   = Fill::refineRegion(q, region, centering, options, probe_.get());
 
         auto const isUnset = [&](Point_t const& f) {
             return core::isIn(f, overlap) and std::isnan(fineEtot(AMRToLocal(f, destFieldBox)));

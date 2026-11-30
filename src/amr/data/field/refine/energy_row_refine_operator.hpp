@@ -117,9 +117,11 @@ public:
                                                 std::addressof(coarseRhoV[1]),
                                                 std::addressof(coarseRhoV[2])};
 
+        auto const coarseMeshSize = coarseMeshSizeOf(srcLayout, destLayout, ratio);
+
         for (auto const& box : overlapBoxes)
             kernel_->refineBox(coarseRho, rhoV, coarseEtot, fineEtot, destFieldBox * box,
-                               destFieldBox, sourceFieldBox, ratio);
+                               destFieldBox, sourceFieldBox, ratio, coarseMeshSize);
     }
 
 private:

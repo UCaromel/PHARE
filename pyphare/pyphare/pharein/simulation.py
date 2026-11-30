@@ -682,7 +682,7 @@ def check_refinement_operator(**kwargs):
     return order
 
 
-_REFINEMENT_LIMITERS = ("none", "vanleer", "mc", "mc_gate", "ao5z", "mp")
+_REFINEMENT_LIMITERS = ("none", "vanleer", "mc", "mc_gate", "ao5z", "mp", "w3z_h")
 _REFINEMENT_TENSOR_MODES = ("product", "sweeps")
 _REFINEMENT_SWEEP_ORDERS = ("all", "cyclic", "single")
 
@@ -691,8 +691,8 @@ def check_refinement_limiting(**kwargs):
     """Selects how the field refinement (prolongation) limits its dual rows.
 
     refinement_limiting = {
-        "limiter": "none|vanleer|mc|mc_gate|ao5z|mp",  # default "none"
-        "limiter_param": float,  # mc_gate: d, mp: c; rule default when absent
+        "limiter": "none|vanleer|mc|mc_gate|ao5z|mp|w3z_h",  # default "none"
+        "limiter_param": float,  # mc_gate: d, mp: c, w3z_h: l; rule default when absent
         "tensor": "product|sweeps",  # default "product"
         "sweep_orders": "all|cyclic|single",  # sweeps only, default "all"
         "energy_row": bool,  # total energy refined through q = Etot - KE, default False

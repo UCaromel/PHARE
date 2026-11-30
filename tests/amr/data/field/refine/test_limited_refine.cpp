@@ -11,7 +11,10 @@
 #include "core/utilities/box/box_spans.hpp"
 
 #include "amr/data/field/refine/limited_field_refiner.hpp"
+#include "amr/data/field/refine/magnetic_composite_refiner.hpp"
 #include "amr/data/field/refine/refine_probe.hpp"
+
+#include "test_w3zh_reference.hpp"
 
 #include <SAMRAI/tbox/SAMRAI_MPI.h>
 #include <SAMRAI/tbox/SAMRAIManager.h>
@@ -56,7 +59,15 @@ template<std::size_t dim, typename Rule>
 using Fill_t = PHARE::amr::detail::LimitedFill<dim, 2, Rule>;
 
 using AllRules = std::tuple<refinement::CentralRule, refinement::VanLeerRule, refinement::MCRule,
-                            refinement::MCGateRule, refinement::AO5ZRule, refinement::MPRule>;
+                            refinement::MCGateRule, refinement::AO5ZRule, refinement::MPRule,
+                            refinement::W3ZHRule>;
+
+// mesh size 1 in every direction: what the fill uses when its options do not set one
+template<std::size_t dim>
+std::array<double, dim> unitMesh()
+{
+    return ConstArray<double, dim>(1.);
+}
 
 template<typename Fn>
 void forEachRule(Fn&& fn)
@@ -283,7 +294,7 @@ TEST(limitedFillProduct, childrenAreTheRuleSlopeLadder1D)
             for (int k = -w; k <= w; ++k)
                 line[k + w] = coarse(I + k);
             double const c = (line[w + 1] - line[w - 1]) / 2.;
-            double const s = Rule::slope(line, c, Rule::defaultParam);
+            double const s = refinement::slopeOf<Rule>(line, c, Rule::defaultParam, 1.);
             limited += s != c;
 
             EXPECT_NEAR(block(Point_t<1>{2 * I}), coarse(I) - s / 4., 1e-14 * scale);
@@ -370,7 +381,7 @@ TEST(limitedFieldRefiner2D, vanLeerWritesUnsetChildrenOnlyAndConserves)
     EXPECT_EQ(kernel->coarseStencilWidth(), 1);
 
     kernel->refineBox(coarse, fine, samraiBox(region), allDual<dim>(), samraiBox(destFieldBox),
-                      samraiBox(sourceFieldBox), ratio2(dim));
+                      samraiBox(sourceFieldBox), ratio2(dim), unitMesh<dim>());
 
     // the same children from refineRegion on the AMR coarse reader
     auto const coarseAMR = [&](Point_t<dim> const& I) { return coarse(I - sourceFieldBox.lower); };
@@ -659,7 +670,7 @@ double expectedProductChild(CoarseFn const& u, Point_t<dim> const& f,
                 line[k + w] = u(at);
             }
             double const c = (line[w + 1] - line[w - 1]) / 2.;
-            excess += Rule::slope(line, c, Rule::defaultParam) - c;
+            excess += refinement::slopeOf<Rule>(line, c, Rule::defaultParam, 1.) - c;
         }
         correction += sigmaOf(d) * excess / static_cast<double>(std::size_t{1} << m) / 4.;
     }
@@ -904,12 +915,13 @@ TEST(limitedFieldRefiner, factoryMapsEverySettingToItsKernel)
     auto const master = makeRefineKernel<Layout, G>(FieldRefinementOrder::Linear);
     EXPECT_TRUE(isA<Master>(master));
 
-    for (auto const [limiter, width] : std::array<std::pair<FieldRefinementLimiter, int>, 5>{
+    for (auto const [limiter, width] : std::array<std::pair<FieldRefinementLimiter, int>, 6>{
              {{FieldRefinementLimiter::VanLeer, 1},
               {FieldRefinementLimiter::MC, 1},
               {FieldRefinementLimiter::MCGate, 1},
               {FieldRefinementLimiter::AO5Z, 2},
-              {FieldRefinementLimiter::MP, 2}}})
+              {FieldRefinementLimiter::MP, 2},
+              {FieldRefinementLimiter::W3ZH, 1}}})
     {
         LimiterSettings settings{};
         settings.limiter = limiter;
@@ -925,6 +937,121 @@ TEST(limitedFieldRefiner, factoryMapsEverySettingToItsKernel)
     sweeps.tensor     = RefinementTensorMode::Sweeps;
     auto const kernel = makeRefineKernel<Layout, G>(FieldRefinementOrder::Linear, sweeps);
     EXPECT_FALSE(isA<Master>(kernel));
+}
+
+
+
+// the coarse mesh size given to the kernel reaches the rule, each direction's rows with their
+// own: w3z_h children on an anisotropic mesh against the formula written out
+// (test_w3zh_reference.hpp), product and sweeps, through the field and the magnetic kernels.
+// The data jumps by O(1) between cells, the scale of the thresholds h / l, so the children
+// computed with the mesh sizes of other directions, or with a unit mesh, are far from these.
+template<std::size_t dim>
+void meshSizeReachesW3ZH(std::array<QtyCentering, dim> const& centering, bool const magnetic)
+{
+    namespace reference = PHARE::test::w3zh;
+    constexpr int n     = nCoarse<dim>;
+    constexpr double l  = 0.8;
+    std::array<double, 3> constexpr h3{0.3, 0.7, 1.9};
+    std::array<double, dim> h{};
+    std::copy_n(h3.begin(), dim, h.begin());
+
+    auto const coarse = coarseData<dim>(61 + dim);
+    auto const scale  = maxAbs(coarse);
+    auto const region = interiorFineRegion<dim>();
+    auto const u      = reader(coarse);
+
+    for (auto const tensor : {RefinementTensorMode::Product, RefinementTensorMode::Sweeps})
+    {
+        LimiterSettings settings{};
+        settings.limiter = FieldRefinementLimiter::W3ZH;
+        settings.param   = l;
+        settings.tensor  = tensor;
+
+        using Layout = GridLayout_t<dim>;
+        using G      = Grid_t<dim>;
+        auto const kernel
+            = magnetic ? makeMagneticRefineKernel<Layout, G>(FieldRefinementOrder::Linear, settings)
+                       : makeRefineKernel<Layout, G>(FieldRefinementOrder::Linear, settings);
+        ASSERT_EQ(kernel->coarseStencilWidth(), 1);
+
+        G fine{"fine", HybridQuantity::Scalar::rho, cubeShape<dim>(2 * n), NaN};
+        kernel->refineBox(coarse, fine, samraiBox(region), centering,
+                          samraiBox(cube<dim>(0, 2 * n - 1)), samraiBox(cube<dim>(0, n - 1)),
+                          ratio2(dim), h);
+
+        auto const expected = [&](Point_t<dim> const& f, std::array<double, dim> const& mesh) {
+            return tensor == RefinementTensorMode::Product
+                       ? reference::productChild(u, f, centering, mesh, l)
+                       : reference::sweepsChild(u, f, centering, mesh, l);
+        };
+
+        double offRotated = 0., offUnit = 0.;
+        for_each_point(region, [&](auto const& p) {
+            Point_t<dim> const f{p};
+            EXPECT_NEAR(fine(f), expected(f, h), 1e-13 * scale)
+                << "dim " << dim << (magnetic ? " magnetic" : "")
+                << (tensor == RefinementTensorMode::Product ? " product" : " sweeps");
+            offRotated
+                = std::max(offRotated, std::abs(fine(f) - expected(f, reference::rotated(h))));
+            offUnit = std::max(offUnit, std::abs(fine(f) - expected(f, unitMesh<dim>())));
+        });
+        EXPECT_GT(offRotated, 1e-3 * scale);
+        EXPECT_GT(offUnit, 1e-3 * scale);
+    }
+}
+
+TEST(limitedFieldRefinerMeshSize, reachesW3ZHInProductAndSweeps2D)
+{
+    meshSizeReachesW3ZH<2>(allDual<2>(), false);
+}
+TEST(limitedFieldRefinerMeshSize, reachesW3ZHInProductAndSweeps3D)
+{
+    meshSizeReachesW3ZH<3>(allDual<3>(), false);
+}
+// B components: primal along their normal, the rule on the transverse (dual) rows
+TEST(limitedFieldRefinerMeshSize, reachesW3ZHOnMagneticTransverseRows2D)
+{
+    for (unsigned const normal : {0u, 1u})
+        meshSizeReachesW3ZH<2>(centeringOf<2>(1u << normal), true);
+}
+TEST(limitedFieldRefinerMeshSize, reachesW3ZHOnMagneticTransverseRows3D)
+{
+    for (unsigned const normal : {0u, 1u, 2u})
+        meshSizeReachesW3ZH<3>(centeringOf<3>(1u << normal), true);
+}
+
+
+// the other rules give the same children whatever mesh size the kernel is given
+TEST(limitedFieldRefinerMeshSize, isIgnoredByTheOtherRules2D)
+{
+    constexpr std::size_t dim = 2;
+    constexpr int n           = nCoarse<dim>;
+    auto const coarse         = coarseData<dim>(67);
+    auto const region         = interiorFineRegion<dim>();
+
+    for (auto const limiter :
+         {FieldRefinementLimiter::None, FieldRefinementLimiter::VanLeer, FieldRefinementLimiter::MC,
+          FieldRefinementLimiter::MCGate, FieldRefinementLimiter::AO5Z, FieldRefinementLimiter::MP})
+        for (auto const tensor : {RefinementTensorMode::Product, RefinementTensorMode::Sweeps})
+        {
+            LimiterSettings settings{};
+            settings.limiter  = limiter;
+            settings.tensor   = tensor;
+            auto const kernel = makeRefineKernel<GridLayout_t<dim>, Grid_t<dim>>(
+                FieldRefinementOrder::Linear, settings);
+
+            auto const refined = [&](std::array<double, dim> const& h) {
+                Grid_t<dim> fine{"fine", HybridQuantity::Scalar::rho, cubeShape<dim>(2 * n), NaN};
+                kernel->refineBox(coarse, fine, samraiBox(region), allDual<dim>(),
+                                  samraiBox(cube<dim>(0, 2 * n - 1)),
+                                  samraiBox(cube<dim>(0, n - 1)), ratio2(dim), h);
+                return fine;
+            };
+            auto const unit  = refined({1., 1.});
+            auto const other = refined({0.3, 1.9});
+            for_each_point(region, [&](auto const& f) { EXPECT_EQ(other(f), unit(f)); });
+        }
 }
 
 

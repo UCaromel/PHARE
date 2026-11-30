@@ -55,11 +55,12 @@ public:
                    SAMRAI::hier::Box const& intersectionBox,
                    std::array<core::QtyCentering, dimension> const& centering,
                    SAMRAI::hier::Box const& destFieldBox, SAMRAI::hier::Box const& sourceFieldBox,
-                   SAMRAI::hier::IntVector const& ratio) const override
+                   SAMRAI::hier::IntVector const& ratio,
+                   std::array<double, dimension> const& coarseMeshSize) const override
     {
         stage1_->refineBox(sourceField, destinationField,
                            gatherRegion_(intersectionBox, centering, destFieldBox), centering,
-                           destFieldBox, sourceFieldBox, ratio);
+                           destFieldBox, sourceFieldBox, ratio, coarseMeshSize);
     }
 
     int coarseStencilWidth() const override { return stage1_->coarseStencilWidth(); }

@@ -80,13 +80,14 @@ public:
         auto const sourceFieldBox
             = FieldGeometry::toFieldBox(srcData->getGhostBox(), qty, srcLayout);
 
-        auto const centering = destLayout.centering(qty);
+        auto const centering      = destLayout.centering(qty);
+        auto const coarseMeshSize = coarseMeshSizeOf(srcLayout, destLayout, ratio);
 
         for (auto const& box : overlapBoxes)
         {
             auto const intersectionBox = destFieldBox * box;
             kernel_->refineBox(sourceField, destinationField, intersectionBox, centering,
-                               destFieldBox, sourceFieldBox, ratio);
+                               destFieldBox, sourceFieldBox, ratio, coarseMeshSize);
         }
     }
 
@@ -143,6 +144,8 @@ public:
         auto const& sourceFields = TensorFieldDataT::getFields(source, sourceId);
         auto const& srcLayout    = TensorFieldDataT::getLayout(source, sourceId);
 
+        auto const coarseMeshSize = coarseMeshSizeOf(srcLayout, destLayout, ratio);
+
         for (std::uint16_t c = 0; c < N; ++c)
         {
             auto const& overlapBoxes
@@ -161,7 +164,7 @@ public:
             {
                 auto const intersectionBox = destFieldBox * box;
                 kernel_->refineBox(sourceFields[c], destinationFields[c], intersectionBox,
-                                   centering, destFieldBox, sourceFieldBox, ratio);
+                                   centering, destFieldBox, sourceFieldBox, ratio, coarseMeshSize);
             }
         }
     }

@@ -26,8 +26,10 @@ inline FieldRefinementLimiter limiterFromName(std::string const& name)
         return FieldRefinementLimiter::AO5Z;
     if (name == "mp")
         return FieldRefinementLimiter::MP;
+    if (name == "w3z_h")
+        return FieldRefinementLimiter::W3ZH;
     throw std::runtime_error("unknown refinement limiter: " + name
-                             + " (none, vanleer, mc, mc_gate, ao5z, mp)");
+                             + " (none, vanleer, mc, mc_gate, ao5z, mp, w3z_h)");
 }
 
 inline RefinementTensorMode tensorModeFromName(std::string const& name)

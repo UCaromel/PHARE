@@ -12,6 +12,8 @@
 #include "amr/data/field/refine/energy_row_refiner.hpp"
 #include "amr/data/field/refine/limited_field_refiner.hpp"
 
+#include "test_w3zh_reference.hpp"
+
 #include <SAMRAI/tbox/SAMRAI_MPI.h>
 #include <SAMRAI/tbox/SAMRAIManager.h>
 
@@ -25,6 +27,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -54,7 +57,8 @@ using IBox = PHARE::core::Box<int, dim>;
 
 constexpr std::array allLimiters{FieldRefinementLimiter::None, FieldRefinementLimiter::VanLeer,
                                  FieldRefinementLimiter::MC,   FieldRefinementLimiter::MCGate,
-                                 FieldRefinementLimiter::AO5Z, FieldRefinementLimiter::MP};
+                                 FieldRefinementLimiter::AO5Z, FieldRefinementLimiter::MP,
+                                 FieldRefinementLimiter::W3ZH};
 
 std::string nameOf(FieldRefinementLimiter const limiter)
 {
@@ -67,6 +71,7 @@ std::string nameOf(FieldRefinementLimiter const limiter)
         case MCGate: return "mc_gate";
         case AO5Z: return "ao5z";
         case MP: return "mp";
+        case W3ZH: return "w3z_h";
     }
     return "?";
 }
@@ -161,10 +166,13 @@ struct CoarseState
     // at `origin` (the fine grid's at 2 origin), `region` is in AMR fine indices
     void energyRow(FieldRefinementLimiter limiter, IBox<dim> const& region, Grid_t<dim>& fine,
                    RefinementTensorMode tensor = RefinementTensorMode::Product, int origin = 0,
-                   std::shared_ptr<RefineProbe> probe = nullptr) const
+                   std::shared_ptr<RefineProbe> probe            = nullptr,
+                   std::array<double, dim> const& coarseMeshSize = ConstArray<double, dim>(1.),
+                   std::optional<double> param                   = std::nullopt) const
     {
         LimiterSettings settings{};
         settings.limiter   = limiter;
+        settings.param     = param;
         settings.tensor    = tensor;
         settings.energyRow = true;
         auto const kernel  = makeEnergyRowKernel<GridLayout_t<dim>, Grid_t<dim>>(
@@ -174,7 +182,8 @@ struct CoarseState
                                                             std::addressof(mz)},
                           E, fine, samraiBox(region),
                           samraiBox(cube<dim>(2 * origin, 2 * origin + 2 * nCoarse<dim> - 1)),
-                          samraiBox(cube<dim>(origin, origin + nCoarse<dim> - 1)), ratio2(dim));
+                          samraiBox(cube<dim>(origin, origin + nCoarse<dim> - 1)), ratio2(dim),
+                          coarseMeshSize);
     }
 };
 
@@ -667,6 +676,90 @@ TEST(energyRow, negativeAMRIndicesSameChildren2D)
 TEST(energyRow, negativeAMRIndicesSameChildren3D)
 {
     shiftedOriginSameChildren<3>();
+}
+
+
+
+// (i) the coarse mesh size given to the kernel reaches the rule in the three refinements the
+// energy row is made of: w3z_h on an anisotropic mesh against E_I + (q_k - q_I) + KE_k - mean KE
+// with the children of rho, rhoV and q from the formula written out (test_w3zh_reference.hpp).
+// Giving any one of the three the mesh sizes of other directions moves the result far from the
+// kernel's.
+template<std::size_t dim>
+void energyRowUsesTheCoarseMeshSize()
+{
+    namespace reference = PHARE::test::w3zh;
+    using Mesh          = std::array<double, dim>;
+    constexpr int n     = nCoarse<dim>;
+    constexpr double l  = 0.8;
+    std::array<double, 3> constexpr h3{0.3, 0.7, 1.9};
+    Mesh h{};
+    std::copy_n(h3.begin(), dim, h.begin());
+    auto const wrong = reference::rotated(h);
+
+    CoarseState<dim> s;
+    std::mt19937 gen{71 + dim};
+    std::uniform_real_distribution<double> pos{0.5, 2.}, sgn{-3., 3.};
+    double scale = 0.;
+    for_each_point(cube<dim>(0, n - 1), [&](auto const& p) {
+        s.rho(p) = pos(gen) + (p[0] >= n / 2 ? 4. : 0.);
+        s.mx(p)  = sgn(gen);
+        s.my(p)  = sgn(gen);
+        s.mz(p)  = sgn(gen);
+        s.E(p)   = pos(gen) + kinetic(s.rho(p), s.mx(p), s.my(p), s.mz(p));
+        scale    = std::max(scale, std::abs(s.E(p)));
+    });
+    auto const q = [&](Point_t<dim> const& I) { return s.q(I); };
+
+    auto const region = interiorFineRegion<dim>();
+
+    for (auto const tensor : {RefinementTensorMode::Product, RefinementTensorMode::Sweeps})
+    {
+        auto fine = fineGrid<dim>();
+        s.energyRow(FieldRefinementLimiter::W3ZH, region, fine, tensor, 0, nullptr, h, l);
+
+        auto const child = [&](auto const& coarse, Point_t<dim> const& f, Mesh const& mesh) {
+            return tensor == RefinementTensorMode::Product
+                       ? reference::productChild(coarse, f, allDual<dim>(), mesh, l)
+                       : reference::sweepsChild(coarse, f, allDual<dim>(), mesh, l);
+        };
+        auto const expected
+            = [&](Point_t<dim> const& f, Mesh const& hRho, Mesh const& hRhoV, Mesh const& hQ) {
+                  auto const ke = [&](Point_t<dim> const& k) {
+                      return kinetic(child(reader(s.rho), k, hRho), child(reader(s.mx), k, hRhoV),
+                                     child(reader(s.my), k, hRhoV), child(reader(s.mz), k, hRhoV));
+                  };
+                  auto const I  = toCoarseIndex<dim>(f);
+                  double meanKE = 0.;
+                  for_each_point(childrenOf<dim>(I),
+                                 [&](auto const& k) { meanKE += ke(Point_t<dim>{k}); });
+                  meanKE /= static_cast<double>(1 << dim);
+                  return s.E(I) + (child(q, f, hQ) - q(I)) + ke(f) - meanKE;
+              };
+
+        double offRho = 0., offRhoV = 0., offQ = 0.;
+        for_each_point(region, [&](auto const& p) {
+            Point_t<dim> const f{p};
+            EXPECT_NEAR(fine(f), expected(f, h, h, h), 1e-12 * scale)
+                << "dim " << dim
+                << (tensor == RefinementTensorMode::Product ? " product" : " sweeps");
+            offRho  = std::max(offRho, std::abs(fine(f) - expected(f, wrong, h, h)));
+            offRhoV = std::max(offRhoV, std::abs(fine(f) - expected(f, h, wrong, h)));
+            offQ    = std::max(offQ, std::abs(fine(f) - expected(f, h, h, wrong)));
+        });
+        EXPECT_GT(offRho, 1e-3 * scale);
+        EXPECT_GT(offRhoV, 1e-3 * scale);
+        EXPECT_GT(offQ, 1e-3 * scale);
+    }
+}
+
+TEST(energyRow, usesTheCoarseMeshSize2D)
+{
+    energyRowUsesTheCoarseMeshSize<2>();
+}
+TEST(energyRow, usesTheCoarseMeshSize3D)
+{
+    energyRowUsesTheCoarseMeshSize<3>();
 }
 
 

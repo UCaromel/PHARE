@@ -10,6 +10,7 @@
 #include "core/utilities/box/box.hpp"
 #include "core/utilities/box/box_spans.hpp"
 #include "core/utilities/point/point.hpp"
+#include "core/utilities/types.hpp"
 
 #include "amr/resources_manager/amr_utils.hpp"
 #include "amr/utilities/box/amr_box.hpp"
@@ -60,6 +61,7 @@ decltype(auto) withRule(FieldRefinementLimiter const limiter, Fn&& fn)
         case MCGate: return fn(std::type_identity<MCGateRule>{});
         case AO5Z: return fn(std::type_identity<AO5ZRule>{});
         case MP: return fn(std::type_identity<MPRule>{});
+        case W3ZH: return fn(std::type_identity<W3ZHRule>{});
     }
     throw std::logic_error("unknown FieldRefinementLimiter");
 }
@@ -132,7 +134,9 @@ namespace detail
      *
      * Along a dual direction d, at the coarse anchor I of a fine index, the rule reads the line
      * u(I + k e_d), k = -width..width, and returns a slope s_d from it and the unlimited slope
-     * c_d = (u(I + e_d) - u(I - e_d)) / 2.
+     * c_d = (u(I + e_d) - u(I - e_d)) / 2. A rule with usesMeshSize also gets the coarse mesh size
+     * of d, in both modes: a sweep along d differences values one coarse cell of d apart, whether
+     * or not the other directions are already refined.
      *
      * Product mode adds the rule's correction of each dual direction to master's unlimited
      * tensor-product value (all cross terms):
@@ -168,6 +172,9 @@ namespace detail
             RefinementTensorMode tensor       = RefinementTensorMode::Product;
             RefinementSweepOrders sweepOrders = RefinementSweepOrders::All;
             double param                      = Rule::defaultParam;
+            //! coarse mesh size per direction, read only by rules with usesMeshSize; a kernel
+            //! sets it on every call from the coarse patch it refines
+            std::array<double, dim> coarseMeshSize = core::ConstArray<double, dim>(1.);
         };
 
         /**
@@ -189,7 +196,7 @@ namespace detail
             if (options.tensor == RefinementTensorMode::Sweeps)
                 return sweeps_(coarse, fineRegion, centering, options, probe);
 
-            return product_(coarse, fineRegion, centering, options.param, probe);
+            return product_(coarse, fineRegion, centering, options, probe);
         }
 
         /**
@@ -311,7 +318,7 @@ namespace detail
         static FineBlock<dim> product_(CoarseFn const& coarse,
                                        core::Box<int, dim> const& fineRegion,
                                        std::array<core::QtyCentering, dim> const& centering,
-                                       double const param, RefineProbe* probe)
+                                       Options const& options, RefineProbe* probe)
         {
             FineBlock<dim> block{fineRegion};
             if (block.empty())
@@ -342,7 +349,8 @@ namespace detail
                     }
 
                     double const c = (line[width + 1] - line[width - 1]) / 2.;
-                    double const s = Rule::slope(line, c, param);
+                    double const s = core::refinement::slopeOf<Rule>(line, c, options.param,
+                                                                     options.coarseMeshSize[d]);
                     if (probe)
                         probe->row(s, c);
 
@@ -501,8 +509,7 @@ namespace detail
                 FineBlock<dim> block = coarseBlock;
                 for (std::size_t const dir : sequence)
                 {
-                    block = sweepAlong_(block, dir, fineRegion, centering, refined, options.param,
-                                        probe);
+                    block = sweepAlong_(block, dir, fineRegion, centering, refined, options, probe);
                     refined[dir] = true;
                 }
                 core::for_each_point(
@@ -519,13 +526,14 @@ namespace detail
         /**
          * @brief One 1D refinement along `dir` of every line of `in`, whose indices are fine in
          * the directions `refined` and coarse in the others. The output spans the fine region
-         * along `dir`.
+         * along `dir`. The lines are coarse along `dir`, so a rule gets the coarse mesh size of
+         * `dir`.
          */
         static FineBlock<dim> sweepAlong_(BoxValues<dim> const& in, std::size_t const dir,
                                           core::Box<int, dim> const& fineRegion,
                                           std::array<core::QtyCentering, dim> const& centering,
-                                          std::array<bool, dim> const& refined, double const param,
-                                          RefineProbe* probe)
+                                          std::array<bool, dim> const& refined,
+                                          Options const& options, RefineProbe* probe)
         {
             core::Box<int, dim> outBox{in.box};
             outBox.lower[dir] = fineRegion.lower[dir];
@@ -575,8 +583,10 @@ namespace detail
                 bool const finiteNeighbours
                     = std::isfinite(line[width - 1]) and std::isfinite(line[width + 1]);
                 double const c = (line[width + 1] - line[width - 1]) / 2.;
-                double const s = finiteNeighbours ? Rule::slope(line, c, param)
-                                                  : std::numeric_limits<double>::quiet_NaN();
+                double const s = finiteNeighbours
+                                     ? core::refinement::slopeOf<Rule>(line, c, options.param,
+                                                                       options.coarseMeshSize[dir])
+                                     : std::numeric_limits<double>::quiet_NaN();
                 if (probe)
                     probe->row(s, c);
 
@@ -694,10 +704,13 @@ public:
                    SAMRAI::hier::Box const& intersectionBox,
                    std::array<core::QtyCentering, dimension> const& centering,
                    SAMRAI::hier::Box const& destFieldBox, SAMRAI::hier::Box const& sourceFieldBox,
-                   SAMRAI::hier::IntVector const& ratio) const override
+                   SAMRAI::hier::IntVector const& ratio,
+                   std::array<double, dimension> const& coarseMeshSize) const override
     {
+        auto options           = options_;
+        options.coarseMeshSize = coarseMeshSize;
         Fill::fill(sourceField, destinationField, intersectionBox, centering, destFieldBox,
-                   sourceFieldBox, ratio, options_, probe_.get());
+                   sourceFieldBox, ratio, options, probe_.get());
     }
 
     int coarseStencilWidth() const override { return Fill::coarseStencilWidth(); }

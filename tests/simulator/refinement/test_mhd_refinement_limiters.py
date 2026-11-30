@@ -43,6 +43,7 @@ CASES = [
     ("mc_gate", {"limiter": "mc_gate", **ENERGY_SWEEPS}, True),
     ("ao5z", {"limiter": "ao5z", **ENERGY_SWEEPS}, True),
     ("mp", {"limiter": "mp", **ENERGY_SWEEPS}, True),
+    ("w3z_h", {"limiter": "w3z_h", **ENERGY_SWEEPS}, True),
     ("ghost_none", {"limiter": "vanleer", "ghost": {"limiter": "none"}}, True),
     ("probe", {"limiter": "vanleer", **ENERGY_SWEEPS, "probe": True}, True),
     ("blob_none", {"limiter": "none", **ENERGY_SWEEPS}, True),
