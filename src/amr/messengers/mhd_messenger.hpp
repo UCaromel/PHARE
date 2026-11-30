@@ -575,9 +575,8 @@ namespace amr
             auto const& fine = *hierarchy_->getPatchLevel(fineNumber);
             auto const ratio = fine.getRatioToCoarserLevel();
             // a finer level is aligned on the cells of its coarser one
-            auto const floorDiv = [](int const a, int const b) {
-                return a >= 0 ? a / b : -((-a + b - 1) / b);
-            };
+            auto const floorDiv
+                = [](int const a, int const b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
             for (auto const& [box, id] : periodicImagesOfLevelBoxes<dimension>(*hierarchy_, fine))
             {
                 core::Box<int, dimension> coarse;
