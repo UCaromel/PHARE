@@ -23,14 +23,14 @@ public:
     {
         return std::forward_as_tuple(rho, V, B, P, rhoV, Etot, J, tmpFluxes, tmpE, troubled, sensed,
                                      magneticEnergy, hydroEnergy, avgRho, avgV, avgP, avgB, romX,
-                                     romY, romZ);
+                                     romY, romZ, rungX, rungY, rungZ);
     }
 
     NO_DISCARD auto getCompileTimeResourcesViewList() const
     {
         return std::forward_as_tuple(rho, V, B, P, rhoV, Etot, J, tmpFluxes, tmpE, troubled, sensed,
                                      magneticEnergy, hydroEnergy, avgRho, avgV, avgP, avgB, romX,
-                                     romY, romZ);
+                                     romY, romZ, rungX, rungY, rungZ);
     }
 
     Field rho{"point_value_rho", MHDQuantity::Scalar::rho};
@@ -78,6 +78,10 @@ public:
     Field romX{"point_value_rom_x", MHDQuantity::Scalar::rho};
     Field romY{"point_value_rom_y", MHDQuantity::Scalar::rho};
     Field romZ{"point_value_rom_z", MHDQuantity::Scalar::rho};
+    // rung of the Godunov ladder per cell and direction for the EMF (0 high order, 1 van Leer, 2 first)
+    Field rungX{"point_value_rung_x", MHDQuantity::Scalar::rho};
+    Field rungY{"point_value_rung_y", MHDQuantity::Scalar::rho};
+    Field rungZ{"point_value_rung_z", MHDQuantity::Scalar::rho};
 };
 
 } // namespace PHARE::core

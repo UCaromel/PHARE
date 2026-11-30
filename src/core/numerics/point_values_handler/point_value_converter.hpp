@@ -301,6 +301,9 @@ private:
                     if (limited && !hydroOnly
                         && faceIsTroubled<dir_tag>(layout_, troubled, index))
                         dst(index) = src(index);
+                    else if (FallbackKnobs::get().hydroMode) // version (2): B conversion untouched
+                        dst(index) = getFaceCentered<dir_tag, PointValueConversionMode::ToPointValue>(
+                            src, index);
                     else
                         dst(index) = src(index) - transverseRom_<dir_tag>(pv, src, index) / 24.;
                 });

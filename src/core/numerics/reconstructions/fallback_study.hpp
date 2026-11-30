@@ -25,6 +25,12 @@
 //                        rung (average-coefficient WENOZ on the averages, P from e_h), then van Leer and
 //                        first order on the averages; use with PHARE_RIP_NOCONV=1 (point values unlimited)
 //  PHARE_FB_FACEAVG=2    the same, starting at van Leer on the averages
+//  PHARE_FB_HYDRO=1      version (2): every fallback (ladders, FACEAVG, ROM) replaces rho, V, P face states
+//                        only; transverse B face states stay at the base reconstruction, the B face
+//                        conversion and the EMF are never lowered
+//  PHARE_FB_EMF=1        version (1), with the paper: the 2D Ez edge reconstruction of face quantities
+//                        along t is van Leer (first order) where either cell of the face used a van Leer
+//                        (first-order) rung along t in the Godunov sweep
 //  PHARE_FB_CELLPOS=1    a posteriori cell check: a cell whose point-value rho or P <= 0 is flagged
 //                        troubled for this stage and converted again (point value := average)
 //  PHARE_FB_NODETECT=1   the detector flags nothing (machinery of the limiter on, no a priori flag)
@@ -46,6 +52,8 @@ namespace PHARE::core
 struct FallbackKnobs
 {
     bool ssi = false, ssiUct = false, nodetect = false, cellPos = false, report = false;
+    bool hydroMode = false; // PHARE_FB_HYDRO=1: fallbacks act on rho, V, P only (B face states, EMF untouched)
+    bool emf       = false; // PHARE_FB_EMF=1: lower the face->edge EMF reconstruction where the cells fell back
     int faceAvg    = 0;     // PHARE_FB_FACEAVG=1|2: see below
     bool romNoSkip = false; // PHARE_FB_ROM_NOSKIP=1: the ROM leaves the face flux averaging alone
     int pos       = 0;
@@ -68,6 +76,8 @@ struct FallbackKnobs
             k.cellPos  = val("PHARE_FB_CELLPOS") == "1";
             k.report   = val("PHARE_FB_REPORT") == "1";
             k.romNoSkip = val("PHARE_FB_ROM_NOSKIP") == "1";
+            k.hydroMode = val("PHARE_FB_HYDRO") == "1";
+            k.emf       = val("PHARE_FB_EMF") == "1";
             if (auto const f = val("PHARE_FB_FACEAVG"); !f.empty())
                 k.faceAvg = std::stoi(f);
             if (auto const p = val("PHARE_FB_POS"); !p.empty())

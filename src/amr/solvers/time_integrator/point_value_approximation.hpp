@@ -222,8 +222,10 @@ private:
                     pv.avgB(c).copyData(state.B(c));
                 }
             }
-            for (auto* f : {&pv.romX, &pv.romY, &pv.romZ})
-                layout.evalOnGhostBox(*f, [&](auto&... args) mutable { (*f)(args...) = 1.; });
+            for (auto* f : {&pv.romX, &pv.romY, &pv.romZ, &pv.rungX, &pv.rungY, &pv.rungZ})
+                layout.evalOnGhostBox(*f, [&](auto&... args) mutable {
+                    (*f)(args...) = (f == &pv.rungX || f == &pv.rungY || f == &pv.rungZ) ? 0. : 1.;
+                });
             if (fk.rom())
             {
                 core::Point<std::uint32_t, dim> one;

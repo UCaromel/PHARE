@@ -262,6 +262,8 @@ public:
         auto const P   = scalar(S.P, S.avgP);
 
         constexpr auto tr = transverseDirs_<direction>();
+        auto const rB     = FallbackKnobs::get().hydroMode ? Rung::Base : r;
+        bool const avgB   = rB == Rung::AvgWENO || rB == Rung::VanLeerAvg || rB == Rung::FirstAvg;
         auto const bt     = [&]<auto t>() {
             constexpr auto comp = static_cast<Component>(t);
             constexpr auto src  = faceQuantity<t>();
@@ -274,13 +276,13 @@ public:
                 },
                 c);
             St5 av{};
-            if (avg)
+            if (avgB)
                 av = st5_<direction>(
                     [&](auto const& i) {
                         return GridLayout::template project<src, Scalar::rho, 2>(Favg, i);
                     },
                     c);
-            return faces_<direction>(r, pv, av, betas, [&]() {
+            return faces_<direction>(rB, pv, av, betas, [&]() {
                 return std::pair<double, double>{
                     Reconstruction::template center_reconstruct<direction, src, Scalar::rho>(Fpv, c)
                         .second,
@@ -342,6 +344,14 @@ public:
             betas = ssiBetas_<direction>(S, c);
         Betas_t const* bp = (fk.ssi && !rom) ? &betas : nullptr;
 
+        auto rungField = [&]() -> auto& {
+            if constexpr (direction == Direction::X)
+                return const_cast<std::decay_t<decltype(S.rungX)>&>(S.rungX);
+            else if constexpr (direction == Direction::Y)
+                return const_cast<std::decay_t<decltype(S.rungY)>&>(S.rungY);
+            else
+                return const_cast<std::decay_t<decltype(S.rungZ)>&>(S.rungZ);
+        };
         auto const ok = [](auto const& st) {
             return st.first.rho > 0. && st.first.P > 0. && st.second.rho > 0. && st.second.P > 0.;
         };
@@ -349,6 +359,13 @@ public:
         std::size_t i = 1;
         for (; i < n && !ok(st); ++i)
             st = cellFaceStates_<direction>(S, c, rungs[i], bp);
+        if (fk.emf) // STUDY ONLY: what the EMF reconstruction along this direction must follow
+        {
+            auto const used = rungs[i - 1];
+            rungField()(c)  = (used == Rung::FirstPV || used == Rung::FirstAvg) ? 2.
+                              : (used == Rung::VanLeerPV || used == Rung::VanLeerAvg) ? 1.
+                                                                                       : 0.;
+        }
         if (fk.report && i > 1) // rung i-1 was used (counted once per face side)
             (i == 2 ? FallbackCounters::faceRung1
                     : (i == 3 ? FallbackCounters::faceRung2 : FallbackCounters::faceRung3))++;
