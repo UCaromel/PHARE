@@ -20,6 +20,11 @@
 //  (Verma 5.2.2
 //                        at the face, user idea d): average-coefficient WENOZ on the cell AVERAGES,
 //                        then van Leer on the averages, then the averages (first order)
+//  PHARE_FB_POS=3        as 2, the average P of the rungs from the hydrodynamic energy e_h (hydro form)
+//  PHARE_FB_FACEAVG=1    user idea (d), a priori: a troubled cell's face states start at the face-average
+//                        rung (average-coefficient WENOZ on the averages, P from e_h), then van Leer and
+//                        first order on the averages; use with PHARE_RIP_NOCONV=1 (point values unlimited)
+//  PHARE_FB_FACEAVG=2    the same, starting at van Leer on the averages
 //  PHARE_FB_CELLPOS=1    a posteriori cell check: a cell whose point-value rho or P <= 0 is flagged
 //                        troubled for this stage and converted again (point value := average)
 //  PHARE_FB_NODETECT=1   the detector flags nothing (machinery of the limiter on, no a priori flag)
@@ -41,6 +46,8 @@ namespace PHARE::core
 struct FallbackKnobs
 {
     bool ssi = false, ssiUct = false, nodetect = false, cellPos = false, report = false;
+    int faceAvg    = 0;     // PHARE_FB_FACEAVG=1|2: see below
+    bool romNoSkip = false; // PHARE_FB_ROM_NOSKIP=1: the ROM leaves the face flux averaging alone
     int pos       = 0;
     double romEta = 0.; // 0 = off
     bool any      = false;
@@ -60,11 +67,14 @@ struct FallbackKnobs
             k.nodetect = val("PHARE_FB_NODETECT") == "1";
             k.cellPos  = val("PHARE_FB_CELLPOS") == "1";
             k.report   = val("PHARE_FB_REPORT") == "1";
+            k.romNoSkip = val("PHARE_FB_ROM_NOSKIP") == "1";
+            if (auto const f = val("PHARE_FB_FACEAVG"); !f.empty())
+                k.faceAvg = std::stoi(f);
             if (auto const p = val("PHARE_FB_POS"); !p.empty())
                 k.pos = std::stoi(p);
             if (auto const r = val("PHARE_FB_ROM"); !r.empty())
                 k.romEta = std::stod(r);
-            k.any = k.ssi || k.pos > 0 || k.rom();
+            k.any = k.ssi || k.pos > 0 || k.rom() || k.faceAvg > 0;
             return k;
         }();
         return knobs;
