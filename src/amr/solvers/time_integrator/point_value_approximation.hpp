@@ -7,6 +7,9 @@
 
 #include "initializer/data_provider.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -114,6 +117,7 @@ public:
         typename Dispatchers_t::ToPrimitiveConverter_t{level, model}.pointValuesOnShrinkedGhostBox(
             pointValues_, gamma, core::point_value_conversion_shrink);
         TimeSetter{level, model, time}(pointValues_.V, pointValues_.P);
+        drProbe_(model, level, time); // STUDY ONLY (exp/o4-amr-dr07), PHARE_DR_PROBE=1
         return pointValues_;
     }
 
@@ -126,6 +130,70 @@ public:
     }
 
 private:
+    // STUDY ONLY (exp/o4-amr-dr07): per level and stage, on the patch interiors: cells, troubled cells,
+    // min point-value rho and P (the solver's own, limited conversion), and on level 0 the flags at
+    // the cells where the unlimited AMR rotor first went bad (report_rotorfig part 2: AMR (57,57),
+    // (53,59) and their mirrors (42,42), (46,40)) and the number of flags in the 5x5 box around each.
+    void drProbe_(MHDModel& model, typename MHDModel::level_t& level, double const time)
+    {
+        static bool const on = [] {
+            auto const* e = std::getenv("PHARE_DR_PROBE");
+            return e && std::string{e} == "1";
+        }();
+        if (!on)
+            return;
+        using GridLayout   = typename MHDModel::gridlayout_type;
+        constexpr auto dim = GridLayout::dimension;
+        if constexpr (dim == 2)
+        {
+            static constexpr int watch[4][2] = {{57, 57}, {53, 59}, {42, 42}, {46, 40}};
+            long cells = 0, flagged = 0;
+            double minP = 1e300, minRho = 1e300;
+            int wFlag[4] = {-1, -1, -1, -1}, wBox[4] = {-1, -1, -1, -1};
+            int const ln = level.getLevelNumber();
+            auto& rm     = *model.resourcesManager;
+            auto& pv     = pointValues_;
+            for (auto& patch : rm.enumerate(level, pointValues_))
+            {
+                auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+                auto const lo0 = layout.physicalStartIndex(pv.rho, core::Direction::X);
+                auto const lo1 = layout.physicalStartIndex(pv.rho, core::Direction::Y);
+                auto const amr = layout.AMRBox();
+                layout.evalOnBox(pv.rho, [&](auto&... args) mutable {
+                    core::MeshIndex<dim> const idx{args...};
+                    ++cells;
+                    flagged += limiter_.enabled() && pv.troubled(idx) > 0.;
+                    minP   = std::min(minP, static_cast<double>(pv.P(idx)));
+                    minRho = std::min(minRho, static_cast<double>(pv.rho(idx)));
+                    if (ln != 0)
+                        return;
+                    int const a0 = static_cast<int>(idx[0]) - static_cast<int>(lo0) + amr.lower[0];
+                    int const a1 = static_cast<int>(idx[1]) - static_cast<int>(lo1) + amr.lower[1];
+                    for (int w = 0; w < 4; ++w)
+                        if (a0 == watch[w][0] && a1 == watch[w][1])
+                        {
+                            wFlag[w] = limiter_.enabled() ? (pv.troubled(idx) > 0. ? 1 : 0) : 0;
+                            int n    = 0;
+                            for (int di = -2; di <= 2; ++di)
+                                for (int dj = -2; dj <= 2; ++dj)
+                                    n += limiter_.enabled()
+                                         && pv.troubled(static_cast<std::uint32_t>(
+                                                            static_cast<int>(idx[0]) + di),
+                                                        static_cast<std::uint32_t>(
+                                                            static_cast<int>(idx[1]) + dj))
+                                                > 0.;
+                            wBox[w] = n;
+                        }
+                });
+            }
+            std::fprintf(stderr,
+                         "DRPROBE t=%.8e L=%d cells=%ld flagged=%ld minPpv=%.6e minRhopv=%.6e "
+                         "w=%d,%d,%d,%d box=%d,%d,%d,%d\n",
+                         time, ln, cells, flagged, minP, minRho, wFlag[0], wFlag[1], wFlag[2],
+                         wFlag[3], wBox[0], wBox[1], wBox[2], wBox[3]);
+        }
+    }
+
     core::PointValueState<VecField> pointValues_{};
     core::ConversionLimiterInfo limiter_;
 };
