@@ -124,7 +124,7 @@ public:
     enum class Rung { Base, VanLeerPV, FirstPV, AvgWENO, VanLeerAvg, FirstAvg };
 
     template<auto direction>
-    static auto transverseDirs_()
+    static constexpr auto transverseDirs_()
     {
         if constexpr (direction == Direction::X)
             return std::array{Direction::Y, Direction::Z};

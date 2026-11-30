@@ -103,7 +103,8 @@ public:
         if (fk.report) // counts of the previous stage (face rungs) and of this one (ROM, cells)
         {
             using C = core::FallbackCounters;
-            std::fprintf(stderr, "FBREPORT t=%.6e rom=%ld cellpos=%ld r1=%ld r2=%ld r3=%ld\n", time,
+            std::fprintf(stderr, "FBREPORT t=%.6e cells=%ld flagged=%ld rom=%ld cellpos=%ld r1=%ld r2=%ld r3=%ld\n", time,
+                         C::cells.exchange(0), C::flagged.exchange(0),
                          C::romCells.exchange(0), C::cellPos.exchange(0), C::faceRung1.exchange(0),
                          C::faceRung2.exchange(0), C::faceRung3.exchange(0));
         }
@@ -198,6 +199,16 @@ private:
             if (fk.nodetect)
                 layout.evalOnGhostBox(pv.troubled,
                                       [&](auto&... args) mutable { pv.troubled(args...) = 0.; });
+            if (fk.report)
+            {
+                long nf = 0, nc = 0;
+                layout.evalOnBox(pv.troubled, [&](auto&... args) mutable {
+                    nf += pv.troubled(args...) > 0.;
+                    ++nc;
+                });
+                core::FallbackCounters::flagged += nf;
+                core::FallbackCounters::cells += nc;
+            }
             if (fk.pos == 2)
             {
                 pv.avgRho.copyData(state.rho);
