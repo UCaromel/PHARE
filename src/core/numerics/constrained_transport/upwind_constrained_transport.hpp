@@ -274,7 +274,24 @@ private:
         auto const side = [&](MeshIndex<dimension> const& f, bool const left) {
             auto const c0 = GridLayout::template previous<faceDir>(f);
             auto const st = Rc::template st5_<dir>([&](auto const& i) { return F(i); }, f);
-            if (fk.rom()
+            if (fk.emf)
+            {
+                auto const& rf = [&]() -> auto const& {
+                    if constexpr (dir == Direction::X)
+                        return S.rungX;
+                    else
+                        return S.rungY;
+                }();
+                auto const rung = std::max(rf(c0), rf(f));
+                if (rung > 1.5)
+                    return st[2];
+                if (rung > 0.5)
+                {
+                    auto const h = vanLeerHalfSlope(st[1], st[2], st[3]);
+                    return left ? st[2] + h : st[2] - h;
+                }
+            }
+            if (fk.rom() && !fk.hydroMode
                 && std::min(Rc::template romOf_<dir>(S, c0), Rc::template romOf_<dir>(S, f)) < 0.5)
             {
                 auto const h = vanLeerHalfSlope(st[1], st[2], st[3]);
@@ -338,7 +355,8 @@ private:
             // STUDY ONLY: fallback path when a knob asks for it, plain reconstruction otherwise
             auto const rec_ = [&]<auto dir, auto faceDir>(auto const& F, auto const& i) {
                 if constexpr (dimension == 2 && requires { S.romX; })
-                    if (FallbackKnobs::get().ssiUct || FallbackKnobs::get().rom())
+                    if (FallbackKnobs::get().ssiUct || FallbackKnobs::get().rom()
+                        || FallbackKnobs::get().emf)
                         return fbRec_<dir, faceDir>(S, F, i);
                 return Reconstruction_t::template reconstruct<dir>(F, i);
             };
