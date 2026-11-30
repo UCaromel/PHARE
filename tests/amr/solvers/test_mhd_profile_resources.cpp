@@ -61,12 +61,16 @@ struct MHDTestTypes
 
 inline PHARE::initializer::PHAREDict
 makeSolverDict(PHARE::MHDOpts::TimeIntegratorType const integrator,
-               std::string const& troubledCellDetector = "none")
+               std::string const& troubledCellDetector = "none",
+               std::string const& limitedVariables     = "all")
 {
     auto dict                    = makeHall3DComputeFluxDict();
     dict["time_integrator_type"] = static_cast<int>(integrator);
     if (troubledCellDetector != "none")
-        dict["conversion_limiter"]["detector"] = troubledCellDetector;
+    {
+        dict["conversion_limiter"]["detector"]  = troubledCellDetector;
+        dict["conversion_limiter"]["variables"] = limitedVariables;
+    }
     return dict;
 }
 
@@ -82,12 +86,13 @@ struct SolverFixture
     using Solver    = PHARE::solver::SolverMHD<Model, PHARE::amr::SAMRAI_Types, Stepper>;
 
     SolverFixture(int const nCells, PHARE::MHDOpts::TimeIntegratorType const integrator,
-                  std::string const& troubledCellDetector = "none")
+                  std::string const& troubledCellDetector = "none",
+                  std::string const& limitedVariables     = "all")
         : hierarchy{makePeriodicHierarchy3D(nCells)}
         , level{hierarchy->getPatchLevel(0)}
         , rm{std::make_shared<typename Types::ResourcesManager>()}
         , model{makeHall3DMHDModelDict(), rm}
-        , solver{makeSolverDict(integrator, troubledCellDetector)}
+        , solver{makeSolverDict(integrator, troubledCellDetector, limitedVariables)}
         , messenger{rm, model.boundaryManager, 0}
     {
         rm->registerResources(model.state);
@@ -166,7 +171,8 @@ TEST(MHDProfileResources, O4AllocatesPointValueResources)
         std::string{"point_value_rho"}, std::string{"point_value_V"}, std::string{"point_value_B"},
         std::string{"point_value_P"}, std::string{"point_value_J"}, std::string{"point_value_rhoV"},
         std::string{"point_value_Etot"}, std::string{"point_value_troubled"},
-        std::string{"point_value_sensed"});
+        std::string{"point_value_sensed"}, std::string{"point_value_magnetic_energy"},
+        std::string{"point_value_hydro_energy"});
     EXPECT_EQ(std::set<int>(pointIDs.begin(), pointIDs.end()).size(), pointIDs.size());
     for (auto& patch : *level)
         for (auto const id : pointIDs)
@@ -417,6 +423,45 @@ TEST(ConversionLimiter, IsSilentOnASmoothState)
         ASSERT_TRUE(std::isfinite(v));
     EXPECT_EQ(rhoAfterOneStep("jameson"), unlimited);
     EXPECT_EQ(rhoAfterOneStep("derivative_ratio"), unlimited);
+}
+
+// Limiting through the hydrodynamic energy converts Etot differently in every cell: a smooth
+// step is no longer the unlimited one bitwise, but stays close to it, and finite.
+TEST(ConversionLimiter, HydroFormRunsOnTheFourthOrderGhostWidth)
+{
+    using Types    = MHDTestTypes<O4Opts>;
+    using Transfer = PHARE::amr::MC2011TemporalTransfer<Types::Model>;
+
+    auto const rhoAfterOneStep = [](std::string const& detector, std::string const& variables) {
+        auto const integrator = PHARE::MHDOpts::TimeIntegratorType::SSPRK4_5;
+        using Fixture         = SolverFixture<O4Opts, Transfer>;
+        Fixture f{8, integrator, detector, variables};
+        f.model.initialize(*f.level);
+        f.messenger.fillRootGhosts(f.model, *f.level, 0.0);
+        f.solver.prepareStep(f.model, *f.level, 0.0);
+        f.solver.advanceLevel(*f.hierarchy, 0, f.model, f.messenger, 0.0, 1.e-4);
+
+        std::vector<double> rho;
+        for (auto& patch : *f.level)
+        {
+            auto guard        = f.rm->setOnPatch(*patch, f.model.state);
+            auto const layout = PHARE::amr::layoutFromPatch<Types::Layout>(*patch);
+            layout.evalOnBox(f.model.state.rho,
+                             [&](auto&... args) { rho.push_back(f.model.state.rho(args...)); });
+        }
+        return rho;
+    };
+
+    auto const unlimited = rhoAfterOneStep("none", "all");
+    auto const hydro     = rhoAfterOneStep("jameson", "hydro");
+    ASSERT_EQ(hydro.size(), unlimited.size());
+    double farthest = 0.;
+    for (std::size_t i = 0; i < hydro.size(); ++i)
+    {
+        ASSERT_TRUE(std::isfinite(hydro[i]));
+        farthest = std::max(farthest, std::abs(hydro[i] - unlimited[i]));
+    }
+    EXPECT_LT(farthest, 1.e-8);
 }
 
 TEST(MC2011TemporalTransfer, RequiresPublishedOwnersAndOnlyAllocatesAssembledScratch)

@@ -7,6 +7,8 @@
 
 #include "initializer/data_provider.hpp"
 
+#include <stdexcept>
+#include <string>
 #include <tuple>
 
 namespace PHARE::solver
@@ -56,6 +58,16 @@ public:
     explicit FourthOrderPointValueApproximation(PHARE::initializer::PHAREDict const& dict)
         : limiter_{core::ConversionLimiterInfo::FROM(dict)}
     {
+        // The point-value Etot of the Hydro form is known on the ghost box shrunk by
+        // hydroEnergyShrink. The reconstruction is its only reader, and reads that far.
+        auto const& options = MHDModel::gridlayout_type::options;
+        auto const needed   = options.field_options.reconstruction_nghosts
+                            + core::ConversionLimiterInfo::hydroEnergyShrink;
+        if (limiter_.limitsHydroOnly() && options.field_ghost_width < needed)
+            throw std::runtime_error(
+                "conversion limiter on the hydrodynamic variables: this build has "
+                + std::to_string(options.field_ghost_width) + " ghost layers, it needs "
+                + std::to_string(needed));
     }
 
     NO_DISCARD auto getCompileTimeResourcesViewList()
