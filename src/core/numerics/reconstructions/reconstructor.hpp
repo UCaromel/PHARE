@@ -313,14 +313,25 @@ public:
         std::array<Rung, 5> rungs{};
         std::size_t n = 0;
         bool const rom = fk.rom() && romOf_<direction>(S, c) < 0.5;
-        rungs[n++]     = rom ? Rung::VanLeerPV : Rung::Base;
-        if (fk.pos == 1)
+        if (fk.faceAvg > 0 && S.troubled(c) > 0.) // user idea (d), a priori
+        {
+            if (fk.faceAvg == 1)
+                rungs[n++] = Rung::AvgWENO;
+            rungs[n++] = Rung::VanLeerAvg;
+            rungs[n++] = Rung::FirstAvg;
+        }
+        else
+            rungs[n++] = rom ? Rung::VanLeerPV : Rung::Base;
+        if (rungs[0] == Rung::AvgWENO || rungs[0] == Rung::VanLeerAvg)
+        {
+        }
+        else if (fk.pos == 1)
         {
             if (!rom)
                 rungs[n++] = Rung::VanLeerPV;
             rungs[n++] = Rung::FirstPV;
         }
-        else if (fk.pos == 2)
+        else if (fk.pos >= 2)
         {
             rungs[n++] = Rung::AvgWENO;
             rungs[n++] = Rung::VanLeerAvg;

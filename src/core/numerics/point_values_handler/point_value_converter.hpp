@@ -133,7 +133,8 @@ public:
                                                       auto& src_etot_f, auto& dst_rho_f,
                                                       auto& dst_rhov_f, auto& dst_etot_f) {
             auto convert = [&](auto const& src, auto& dst) {
-                if (FallbackKnobs::get().rom()) // STUDY ONLY: transverse term per direction
+                if (FallbackKnobs::get().rom()
+                    && !FallbackKnobs::get().romNoSkip) // STUDY ONLY: transverse term per direction
                 {
                     layout_.evalOnBox(dst, [&](auto&... args) mutable {
                         MeshIndex<dimension> const index{args...};
@@ -382,7 +383,7 @@ private:
                                      - (1. - troubled(index)) * layout_.lapl(eh, index) / 24.
                                      + m(index);
                 else
-                    pv.Etot(index) = troubled(index) > 0.
+                    pv.Etot(index) = (troubled(index) > 0. && !RippleKnobs::get().noConv)
                                          ? eh(index) + m(index)
                                          : eh(index) - layout_.lapl(eh, index) / 24. + m(index);
             });

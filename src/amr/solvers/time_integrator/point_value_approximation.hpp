@@ -132,6 +132,9 @@ public:
             pointValue.toPointValues(pointValues_, state, time);
         }
 
+        if (fk.pos == 3 || fk.faceAvg > 0) // STUDY ONLY: average P from the hydrodynamic energy, not from averaged B
+            fallbackAvgPressure_(model, state, level, gamma);
+
         if (computeCurrent)
         {
             typename Dispatchers_t::AmperePV_t{level, model}(state.B, pointValues_.B,
@@ -277,7 +280,7 @@ private:
                 core::FallbackCounters::flagged += nf;
                 core::FallbackCounters::cells += nc;
             }
-            if (fk.pos == 2)
+            if (fk.pos >= 2 || fk.faceAvg > 0)
             {
                 pv.avgRho.copyData(state.rho);
                 pv.avgP.copyData(pv.P);
@@ -312,6 +315,33 @@ private:
                 });
                 core::FallbackCounters::romCells += n;
             }
+        }
+    }
+
+    void fallbackAvgPressure_(MHDModel& model, auto& state, typename MHDModel::level_t& level,
+                              double const gamma)
+    {
+        using GridLayout   = typename MHDModel::gridlayout_type;
+        constexpr auto dim = GridLayout::dimension;
+        if (!limiter_.limitsHydroOnly())
+            throw std::runtime_error("PHARE_FB_POS=3: needs the hydro form (variables=hydro)");
+        auto& rm = *model.resourcesManager;
+        auto& pv = pointValues_;
+        for (auto& patch : rm.enumerate(level, pointValues_, state))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            core::Point<std::uint32_t, dim> two;
+            for (std::size_t i = 0; i < dim; ++i)
+                two[i] = 2;
+            layout.evalOnShrinkedGhostBox(pv.avgP, two, [&](auto&... args) mutable {
+                core::MeshIndex<dim> const index{args...};
+                auto const r  = state.rho(index);
+                auto const mx = state.rhoV(core::Component::X)(index);
+                auto const my = state.rhoV(core::Component::Y)(index);
+                auto const mz = state.rhoV(core::Component::Z)(index);
+                pv.avgP(index)
+                    = (gamma - 1.) * (pv.hydroEnergy(index) - 0.5 * (mx * mx + my * my + mz * mz) / r);
+            });
         }
     }
 
