@@ -268,6 +268,33 @@ public:
         }
     }
 
+    // Flags of the patch cells when no detector runs: none troubled
+    void clearTroubledCells(auto& pointValues)
+    {
+        auto& rm = *model.resourcesManager;
+        for (auto& patch : rm.enumerate(level, pointValues))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            layout.evalOnBox(pointValues.troubled,
+                             [&](auto&... args) mutable { pointValues.troubled(args...) = 0.; });
+        }
+    }
+
+    // Adds core::coveredFlag to the patch cells under coveredBoxes (the next finer level's
+    // boxes coarsened to this level, periodic images included). pointValues.sensed is scratch.
+    void markCoveredCells(auto& pointValues, auto const& coveredBoxes, std::uint32_t const margin)
+    {
+        if (coveredBoxes.empty())
+            return;
+        auto& rm = *model.resourcesManager;
+        for (auto& patch : rm.enumerate(level, pointValues))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            core::markCoveredCells(layout, coveredBoxes, pointValues.sensed, pointValues.troubled,
+                                   margin);
+        }
+    }
+
     void toPointValues(auto& pointValues, auto& state, double const newTime)
     {
         auto& rm = *model.resourcesManager;

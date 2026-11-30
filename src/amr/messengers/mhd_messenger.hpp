@@ -25,6 +25,7 @@
 #include "amr/data/field/refine/field_refine_patch_strategy.hpp"
 #include "amr/messengers/mhd_messenger_fwd.hpp"
 #include "amr/messengers/mhd_temporal_transfer.hpp"
+#include "amr/resources_manager/amr_utils.hpp"
 #include "amr/data/field/refine/magnetic_refine_patch_strategy.hpp"
 #include "core/numerics/rk_stage_context.hpp"
 #include "amr/data/field/field_variable_fill_pattern.hpp"
@@ -559,6 +560,35 @@ namespace amr
         {
             setNaNsOnFieldGhosts(troubled, level);
             troubledCellGhostsRefiners_.fill(troubled, level.getLevelNumber(), fillTime);
+        }
+
+        // The boxes of the next finer level, coarsened to the index space of `level`, with their
+        // periodic images; none if `level` is the finest. Collective the first time a finer level
+        // is seen (its boxes are globalised): every rank asks at the same stage.
+        auto coveredBoxes(level_t const& level) const
+        {
+            std::vector<core::Box<int, dimension>> boxes;
+            auto const fineNumber = level.getLevelNumber() + 1;
+            if (!hierarchy_ || fineNumber >= hierarchy_->getNumberOfLevels())
+                return boxes;
+
+            auto const& fine = *hierarchy_->getPatchLevel(fineNumber);
+            auto const ratio = fine.getRatioToCoarserLevel();
+            // a finer level is aligned on the cells of its coarser one
+            auto const floorDiv = [](int const a, int const b) {
+                return a >= 0 ? a / b : -((-a + b - 1) / b);
+            };
+            for (auto const& [box, id] : periodicImagesOfLevelBoxes<dimension>(*hierarchy_, fine))
+            {
+                core::Box<int, dimension> coarse;
+                for (std::size_t d = 0; d < dimension; ++d)
+                {
+                    coarse.lower[d] = floorDiv(box.lower[d], ratio[d]);
+                    coarse.upper[d] = floorDiv(box.upper[d], ratio[d]);
+                }
+                boxes.push_back(coarse);
+            }
+            return boxes;
         }
 
         std::string name() override { return stratName; }

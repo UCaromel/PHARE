@@ -104,7 +104,7 @@ public:
             auto convert = [&](auto const& src, auto& dst) {
                 if (skipping)
                     layout_.evalOnBox(dst, [&](auto&... args) mutable {
-                        dst(args...) = faceIsTroubled<dir_tag>(layout_, troubled, {args...})
+                        dst(args...) = faceIsDetected<dir_tag>(layout_, troubled, {args...})
                                            ? src(args...)
                                            : getFaceCentered<dir_tag, toAverage>(src, {args...});
                     });

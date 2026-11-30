@@ -3,6 +3,7 @@
 
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/numerics/differential_operators.hpp"
+#include "core/utilities/box/box.hpp"
 #include "core/utilities/index/index.hpp"
 #include "core/utilities/point/point.hpp"
 #include "core/utilities/types.hpp"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace PHARE::core
 {
@@ -34,9 +36,13 @@ struct ConversionLimiterInfo
     TroubledCellDetectorType detector = TroubledCellDetectorType::None;
     double threshold                  = 0.;
     bool fluxAveragingSkip            = true;
+    // cells covered by a finer level convert as troubled cells (no flux-averaging skip): their
+    // content is the restricted fine solution, replaced again at the next synchronisation
+    bool coveredCells = false;
 
-    bool enabled() const { return detector != TroubledCellDetectorType::None; }
-    bool skipsFluxAveraging() const { return enabled() && fluxAveragingSkip; }
+    bool detects() const { return detector != TroubledCellDetectorType::None; }
+    bool enabled() const { return detects() || coveredCells; }
+    bool skipsFluxAveraging() const { return detects() && fluxAveragingSkip; }
 
     // default thresholds: Jameson's is the one of the pressure switch it comes from; the
     // derivative ratio has no published value, 0.3 flags as many cells as Jameson on Orszag-Tang
@@ -66,9 +72,20 @@ struct ConversionLimiterInfo
         auto const detector
             = detectorFromName(cppdict::get_value(limiter, "detector", std::string{"none"}));
         return {detector, cppdict::get_value(limiter, "threshold", defaultThreshold(detector)),
-                cppdict::get_value(limiter, "flux_averaging_skip", true)};
+                cppdict::get_value(limiter, "flux_averaging_skip", true),
+                cppdict::get_value(limiter, "covered_cells", false)};
     }
 };
+
+
+/**
+ * Values of the flag field: a troubled cell (detector) is 1, a cell that is only covered by a
+ * finer level is coveredFlag. Both convert as averages; only a troubled cell skips the flux
+ * averaging of its faces, and a face converts as an average when one of its cells is troubled or
+ * both are flagged.
+ */
+inline constexpr double troubledFlag = 1.;
+inline constexpr double coveredFlag  = 0.5;
 
 
 /**
@@ -242,10 +259,117 @@ bool faceIsTroubled(GridLayout const& layout, Field const& troubled,
     else
     {
         auto const lastCell = layout.ghostEndIndex(QtyCentering::dual, direction);
-        bool const lower    = index[dir] > 0 && detail::shifted<dir>(troubled, index, -1) > 0.;
-        bool const upper    = index[dir] <= lastCell && troubled(index) > 0.;
+        bool const hasLower = index[dir] > 0;
+        bool const hasUpper = index[dir] <= lastCell;
+        auto const lower    = hasLower ? detail::shifted<dir>(troubled, index, -1) : 0.;
+        auto const upper    = hasUpper ? troubled(index) : 0.;
+
+        // a troubled cell limits its faces; a covered cell only the faces it shares with another
+        // flagged cell, so that the faces of the uncovered cells next to it keep their conversion
+        if (lower >= troubledFlag || upper >= troubledFlag)
+            return true;
+        if (hasLower && hasUpper)
+            return lower > 0. && upper > 0.;
+        return lower > 0. || upper > 0.;
+    }
+}
+
+
+/**
+ * @brief Whether the face `index` of direction `direction` touches a cell the detector flagged
+ * (covered cells excluded): the faces that keep their point-value flux under the flux-averaging
+ * skip.
+ */
+template<auto direction, typename GridLayout, typename Field>
+bool faceIsDetected(GridLayout const& layout, Field const& troubled,
+                    MeshIndex<GridLayout::dimension> const& index)
+{
+    constexpr auto dir = static_cast<std::size_t>(direction);
+
+    if constexpr (dir >= GridLayout::dimension)
+        return troubled(index) >= troubledFlag;
+    else
+    {
+        auto const lastCell = layout.ghostEndIndex(QtyCentering::dual, direction);
+        bool const lower
+            = index[dir] > 0 && detail::shifted<dir>(troubled, index, -1) >= troubledFlag;
+        bool const upper = index[dir] <= lastCell && troubled(index) >= troubledFlag;
         return lower || upper;
     }
+}
+
+
+/**
+ * @brief Adds coveredFlag to the cells of the patch that a finer level covers.
+ *
+ * @param coveredBoxes the boxes of the next finer level, coarsened to this level's index space,
+ * with their periodic images (AMR indexes)
+ * @param scratch receives 1 / 0 (covered or not) on the ghost box
+ * @param margin a patch cell is flagged only if every cell within `margin` of it (box
+ * neighbourhood) is covered: margin > 0 leaves the covered cells next to the uncovered ones
+ * converted. margin <= ghost width.
+ */
+template<typename GridLayout, typename Boxes, typename Field>
+void markCoveredCells(GridLayout const& layout, Boxes const& coveredBoxes, Field& scratch,
+                      Field& troubled, std::uint32_t const margin = 0)
+{
+    constexpr auto dimension = GridLayout::dimension;
+
+    // the boxes that reach the ghost box of this patch
+    auto const ghostBox = layout.localToAMR(layout.ghostBoxFor(scratch));
+    std::vector<Box<int, dimension>> near;
+    for (auto const& box : coveredBoxes)
+    {
+        bool overlaps = true;
+        for (std::size_t d = 0; d < dimension; ++d)
+            overlaps = overlaps && box.lower[d] <= ghostBox.upper[d]
+                       && box.upper[d] >= ghostBox.lower[d];
+        if (overlaps)
+            near.push_back(box);
+    }
+
+    layout.evalOnGhostBox(scratch, [&](auto&... args) mutable {
+        MeshIndex<dimension> const index{args...};
+        auto const amr = layout.localToAMR(Point<int, dimension>{static_cast<int>(args)...});
+        bool covered   = false;
+        for (auto const& box : near)
+            if (isIn(amr, box))
+            {
+                covered = true;
+                break;
+            }
+        scratch(index) = covered ? 1. : 0.;
+    });
+
+    layout.evalOnBox(troubled, [&](auto&... args) mutable {
+        MeshIndex<dimension> const index{args...};
+        Point<int, dimension> const cell{static_cast<int>(args)...};
+        bool deep = scratch(index) > 0.;
+        if (deep && margin > 0)
+        {
+            auto const m = static_cast<int>(margin);
+            if constexpr (dimension == 1)
+            {
+                for (int i = -m; i <= m && deep; ++i)
+                    deep = scratch(cell[0] + i) > 0.;
+            }
+            else if constexpr (dimension == 2)
+            {
+                for (int i = -m; i <= m && deep; ++i)
+                    for (int j = -m; j <= m && deep; ++j)
+                        deep = scratch(cell[0] + i, cell[1] + j) > 0.;
+            }
+            else
+            {
+                for (int i = -m; i <= m && deep; ++i)
+                    for (int j = -m; j <= m && deep; ++j)
+                        for (int k = -m; k <= m && deep; ++k)
+                            deep = scratch(cell[0] + i, cell[1] + j, cell[2] + k) > 0.;
+            }
+        }
+        if (deep)
+            troubled(index) = std::max(troubled(index), coveredFlag);
+    });
 }
 
 } // namespace PHARE::core

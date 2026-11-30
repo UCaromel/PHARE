@@ -7,6 +7,9 @@
 
 #include "initializer/data_provider.hpp"
 
+#include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <tuple>
 
 namespace PHARE::solver
@@ -86,7 +89,16 @@ public:
 
         if (limiter_.enabled())
         {
-            pointValue.detectTroubledCells(pointValues_, state, gamma);
+            if (limiter_.detects())
+                pointValue.detectTroubledCells(pointValues_, state, gamma);
+            else
+                pointValue.clearTroubledCells(pointValues_);
+
+            // the finer level in the hierarchy now is the one restricted onto this level at the
+            // end of its step: SAMRAI regrids the finer levels after that synchronisation
+            if (limiter_.coveredCells)
+                pointValue.markCoveredCells(pointValues_, bc.coveredBoxes(level), coveredMargin_);
+
             bc.fillTroubledCellGhosts(pointValues_.troubled, level, time);
         }
 
@@ -114,8 +126,17 @@ public:
     }
 
 private:
+    // EXP study knob: covered cells within this many cells of an uncovered one stay converted
+    static std::uint32_t coveredMarginFromEnv_()
+    {
+        if (auto const* v = std::getenv("PHARE_COVERED_MARGIN"))
+            return static_cast<std::uint32_t>(std::stoul(v));
+        return 0;
+    }
+
     core::PointValueState<VecField> pointValues_{};
     core::ConversionLimiterInfo limiter_;
+    std::uint32_t coveredMargin_ = coveredMarginFromEnv_();
 };
 
 } // namespace PHARE::solver
