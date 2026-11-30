@@ -4,6 +4,8 @@
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/utilities/index/index.hpp"
 #include "core/numerics/point_values_handler/troubled_cell_detector.hpp"
+#include <array>
+#include <cmath>
 #include <utility>
 
 namespace PHARE::core
@@ -102,6 +104,71 @@ public:
                 pv.second = Avg::right(P(p2), P(p1), P(index), P(n1), P(n2));
         }
         return pv;
+    }
+
+    // STUDY ONLY (exp/o4-fallback): shared smoothness indicators (PHARE_FB_SSI)
+    using Betas = std::array<double, 3>;
+
+    static Betas compute_IS(double const ull, double const ul, double const u, double const ur,
+                            double const urr)
+    {
+        return {(13. / 12.) * (ull - 2. * ul + u) * (ull - 2. * ul + u)
+                    + (1. / 4.) * (ull - 4. * ul + 3. * u) * (ull - 4. * ul + 3. * u),
+                (13. / 12.) * (ul - 2. * u + ur) * (ul - 2. * u + ur)
+                    + (1. / 4.) * (ul - ur) * (ul - ur),
+                (13. / 12.) * (u - 2. * ur + urr) * (u - 2. * ur + urr)
+                    + (1. / 4.) * (3. * u - 4. * ur + urr) * (3. * u - 4. * ur + urr)};
+    }
+
+    // value at the left (resp. right) face of the cell whose 5-cell stencil is given, with the
+    // given betas in place of the stencil's own
+    static double leftFaceShared(double const ull, double const ul, double const u, double const ur,
+                                 double const urr, Betas const& b)
+    {
+        if constexpr (PointValues)
+        {
+            auto const [w0, w1, w2] = weights_(b, 5. / 16., 5. / 8., 1. / 16.);
+            return w0 * ((3. / 8.) * u + (6. / 8.) * ul - (1. / 8.) * ull)
+                   + w1 * (-(1. / 8.) * ur + (6. / 8.) * u + (3. / 8.) * ul)
+                   + w2 * ((3. / 8.) * urr - (10. / 8.) * ur + (15. / 8.) * u);
+        }
+        else
+        {
+            auto const [w0, w1, w2] = weights_(b, 3. / 10., 3. / 5., 1. / 10.);
+            return w0 * ((1. / 3.) * u + (5. / 6.) * ul - (1. / 6.) * ull)
+                   + w1 * (-(1. / 6.) * ur + (5. / 6.) * u + (1. / 3.) * ul)
+                   + w2 * ((1. / 3.) * urr - (7. / 6.) * ur + (11. / 6.) * u);
+        }
+    }
+
+    static double rightFaceShared(double const ull, double const ul, double const u,
+                                  double const ur, double const urr, Betas const& b)
+    {
+        if constexpr (PointValues)
+        {
+            auto const [w0, w1, w2] = weights_(b, 1. / 16., 5. / 8., 5. / 16.);
+            return w0 * ((3. / 8.) * ull - (10. / 8.) * ul + (15. / 8.) * u)
+                   + w1 * (-(1. / 8.) * ul + (6. / 8.) * u + (3. / 8.) * ur)
+                   + w2 * ((3. / 8.) * u + (6. / 8.) * ur - (1. / 8.) * urr);
+        }
+        else
+        {
+            auto const [w0, w1, w2] = weights_(b, 1. / 10., 3. / 5., 3. / 10.);
+            return w0 * ((1. / 3.) * ull - (7. / 6.) * ul + (11. / 6.) * u)
+                   + w1 * (-(1. / 6.) * ul + (5. / 6.) * u + (1. / 3.) * ur)
+                   + w2 * ((1. / 3.) * u + (5. / 6.) * ur - (1. / 6.) * urr);
+        }
+    }
+
+    static auto weights_(Betas const& b, double const d0, double const d1, double const d2)
+    {
+        static constexpr auto eps = 1.e-40;
+        auto const tau5           = std::abs(b[0] - b[2]);
+        auto const a0             = d0 * (1. + tau5 / (b[0] + eps));
+        auto const a1             = d1 * (1. + tau5 / (b[1] + eps));
+        auto const a2             = d2 * (1. + tau5 / (b[2] + eps));
+        auto const sum            = a0 + a1 + a2;
+        return std::array<double, 3>{a0 / sum, a1 / sum, a2 / sum};
     }
 
     static double minmod_(double const a, double const b)

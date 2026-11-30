@@ -4,6 +4,9 @@
 #include "amr/solvers/solver_mhd_field_evolvers.hpp"
 #include "core/numerics/point_values_handler/point_value_state.hpp"
 #include "core/numerics/point_values_handler/troubled_cell_detector.hpp"
+#include "core/numerics/reconstructions/fallback_study.hpp"
+
+#include <cstdio>
 
 #include "initializer/data_provider.hpp"
 
@@ -96,13 +99,34 @@ public:
     {
         typename Dispatchers_t::PointValue_t pointValue{level, model, limiter_};
 
+        auto const& fk = core::FallbackKnobs::get();
+        if (fk.report) // counts of the previous stage (face rungs) and of this one (ROM, cells)
+        {
+            using C = core::FallbackCounters;
+            std::fprintf(stderr, "FBREPORT t=%.6e rom=%ld cellpos=%ld r1=%ld r2=%ld r3=%ld\n", time,
+                         C::romCells.exchange(0), C::cellPos.exchange(0), C::faceRung1.exchange(0),
+                         C::faceRung2.exchange(0), C::faceRung3.exchange(0));
+        }
+        if ((fk.any || fk.cellPos || fk.nodetect) && !limiter_.enabled())
+            throw std::runtime_error("PHARE_FB_*: needs a conversion_limiter (use PHARE_FB_NODETECT=1)");
+
         if (limiter_.enabled())
         {
             pointValue.detectTroubledCells(pointValues_, state, gamma);
+            fallbackPrepare_(model, state, level); // STUDY ONLY
             bc.fillTroubledCellGhosts(pointValues_.troubled, level, time);
         }
 
         pointValue.toPointValues(pointValues_, state, time);
+
+        if (fk.cellPos) // STUDY ONLY: a posteriori cell check, one more conversion
+        {
+            typename Dispatchers_t::ToPrimitiveConverter_t{level, model}
+                .pointValuesOnShrinkedGhostBox(pointValues_, gamma,
+                                               core::point_value_conversion_shrink);
+            fallbackCellCheck_(model, level);
+            pointValue.toPointValues(pointValues_, state, time);
+        }
 
         if (computeCurrent)
         {
@@ -159,6 +183,88 @@ public:
     }
 
 private:
+    // STUDY ONLY (exp/o4-fallback): flags off (NODETECT), averages kept for the ladder,
+    // reconstruction order map from the pressure of the averages (held in pointValues_.P now)
+    void fallbackPrepare_(MHDModel& model, auto& state, typename MHDModel::level_t& level)
+    {
+        using GridLayout   = typename MHDModel::gridlayout_type;
+        constexpr auto dim = GridLayout::dimension;
+        auto const& fk     = core::FallbackKnobs::get();
+        auto& rm           = *model.resourcesManager;
+        auto& pv           = pointValues_;
+        for (auto& patch : rm.enumerate(level, pointValues_, state))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            if (fk.nodetect)
+                layout.evalOnGhostBox(pv.troubled,
+                                      [&](auto&... args) mutable { pv.troubled(args...) = 0.; });
+            if (fk.pos == 2)
+            {
+                pv.avgRho.copyData(state.rho);
+                pv.avgP.copyData(pv.P);
+                for (auto c : {core::Component::X, core::Component::Y, core::Component::Z})
+                {
+                    pv.avgV(c).copyData(pv.V(c));
+                    pv.avgB(c).copyData(state.B(c));
+                }
+            }
+            for (auto* f : {&pv.romX, &pv.romY, &pv.romZ})
+                layout.evalOnGhostBox(*f, [&](auto&... args) mutable { (*f)(args...) = 1.; });
+            if (fk.rom())
+            {
+                core::Point<std::uint32_t, dim> one;
+                for (std::size_t i = 0; i < dim; ++i)
+                    one[i] = 1;
+                long n = 0;
+                layout.evalOnShrinkedGhostBox(pv.P, one, [&](auto&... args) mutable {
+                    core::MeshIndex<dim> const index{args...};
+                    bool any = false;
+                    core::for_N<dim>([&](auto d) {
+                        constexpr auto dd = decltype(d)::value;
+                        auto const s
+                            = std::abs(core::detail::shifted<dd>(pv.P, index, +1)
+                                       - core::detail::shifted<dd>(pv.P, index, -1))
+                              / std::abs(pv.P(index));
+                        auto& rom = dd == 0 ? pv.romX : (dd == 1 ? pv.romY : pv.romZ);
+                        rom(index) = s > fk.romEta ? 0. : 1.;
+                        any |= s > fk.romEta;
+                    });
+                    n += any;
+                });
+                core::FallbackCounters::romCells += n;
+            }
+        }
+    }
+
+    // a cell whose point-value rho or P is not positive is converted as troubled
+    void fallbackCellCheck_(MHDModel& model, typename MHDModel::level_t& level)
+    {
+        using GridLayout   = typename MHDModel::gridlayout_type;
+        constexpr auto dim = GridLayout::dimension;
+        auto& rm           = *model.resourcesManager;
+        auto& pv           = pointValues_;
+        std::uint32_t const shrink = limiter_.limitsHydroOnly()
+                                         ? core::ConversionLimiterInfo::hydroEnergyShrink
+                                         : core::point_value_conversion_shrink;
+        for (auto& patch : rm.enumerate(level, pointValues_))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            core::Point<std::uint32_t, dim> amount;
+            for (std::size_t i = 0; i < dim; ++i)
+                amount[i] = shrink;
+            long n = 0;
+            layout.evalOnShrinkedGhostBox(pv.rho, amount, [&](auto&... args) mutable {
+                core::MeshIndex<dim> const index{args...};
+                if (!(pv.rho(index) > 0.) || !(pv.P(index) > 0.))
+                {
+                    n += pv.troubled(index) > 0. ? 0 : 1;
+                    pv.troubled(index) = 1.;
+                }
+            });
+            core::FallbackCounters::cellPos += n;
+        }
+    }
+
     core::PointValueState<VecField> pointValues_{};
     core::ConversionLimiterInfo limiter_;
 };
