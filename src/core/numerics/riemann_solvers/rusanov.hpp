@@ -26,7 +26,9 @@ public:
     template<auto direction>
     PHARE_ALWAYS_INLINE auto solve(auto& uL, auto& uR, auto const& fL, auto const& fR)
     {
-        auto const hydro_speed = rusanov_speeds_<direction>(uL, uR);
+        auto const hydro_speed = face_waves<direction>(gamma_, uL, uR).largest();
+
+        uct_coefs_(uL, uR, hydro_speed);
 
         uL.to_conservative(gamma_);
         uR.to_conservative(gamma_);
@@ -41,12 +43,20 @@ public:
     PHARE_ALWAYS_INLINE auto solve(auto& uL, auto& uR, auto const& fL, auto const& fR,
                                    auto const& jL, auto const& jR)
     {
-        auto const speeds = rusanov_speeds_<direction>(uL, uR, jL, jR);
+        auto const waves       = face_waves<direction>(gamma_, uL, uR);
+        auto const hydro_speed = waves.largest();
+
+        // no-whistler test
+        // might need to do something for the layout if we want to use this again
+        auto cwL = 0.; // compute_whistler_(layout_.inverseMeshSize(direction), uL.rho, BdotBL);
+        auto cwR = 0.; // compute_whistler_(layout_.inverseMeshSize(direction), uR.rho, BdotBR);
+        auto const mag_speed
+            = std::max(std::abs(waves.vL) + waves.cL + cwL, std::abs(waves.vR) + waves.cR + cwR);
+
+        uct_coefs_(uL, uR, jL, jR, mag_speed);
 
         uL.to_conservative(gamma_);
         uR.to_conservative(gamma_);
-
-        auto const [hydro_speed, mag_speed] = speeds;
 
         auto split = [](auto const& a) {
             auto hydro = std::make_tuple(a.rho, a.rhoV().x, a.rhoV().y, a.rhoV().z);
@@ -86,71 +96,6 @@ public:
 
 private:
     double const gamma_;
-
-    template<auto direction>
-    PHARE_ALWAYS_INLINE auto rusanov_speeds_(auto const& uL, auto const& uR)
-    {
-        auto const BdotBL = uL.B.x * uL.B.x + uL.B.y * uL.B.y + uL.B.z * uL.B.z;
-        auto const BdotBR = uR.B.x * uR.B.x + uR.B.y * uR.B.y + uR.B.z * uR.B.z;
-
-        auto compute_speeds = [&](auto rhoL, auto rhoR, auto PL, auto PR, auto BdotBL, auto BdotBR,
-                                  auto VcompL, auto VcompR, auto BcompL, auto BcompR) {
-            auto cfastL = compute_fast_magnetosonic_(gamma_, uL.rho, BcompL, BdotBL, uL.P);
-            auto cfastR = compute_fast_magnetosonic_(gamma_, uR.rho, BcompR, BdotBR, uR.P);
-            auto S      = std::max(std::abs(VcompL) + cfastL, std::abs(VcompR) + cfastR);
-
-            uct_coefs_(uL, uR, S);
-
-            return S;
-        };
-
-        if constexpr (direction == Direction::X)
-            return compute_speeds(uL.rho, uR.rho, uL.P, uR.P, BdotBL, BdotBR, uL.V.x, uR.V.x,
-                                  uL.B.x, uR.B.x);
-        else if constexpr (direction == Direction::Y)
-            return compute_speeds(uL.rho, uR.rho, uL.P, uR.P, BdotBL, BdotBR, uL.V.y, uR.V.y,
-                                  uL.B.y, uR.B.y);
-        else if constexpr (direction == Direction::Z)
-            return compute_speeds(uL.rho, uR.rho, uL.P, uR.P, BdotBL, BdotBR, uL.V.z, uR.V.z,
-                                  uL.B.z, uR.B.z);
-    }
-
-    template<auto direction>
-    PHARE_ALWAYS_INLINE auto rusanov_speeds_(auto const& uL, auto const& uR, auto const& jL,
-                                             auto const& jR)
-    {
-        auto const BdotBL = uL.B.x * uL.B.x + uL.B.y * uL.B.y + uL.B.z * uL.B.z;
-        auto const BdotBR = uR.B.x * uR.B.x + uR.B.y * uR.B.y + uR.B.z * uR.B.z;
-
-        auto compute_speeds = [&](auto rhoL, auto rhoR, auto PL, auto PR, auto BdotBL, auto BdotBR,
-                                  auto VcompL, auto VcompR, auto BcompL, auto BcompR) {
-            auto cfastL = compute_fast_magnetosonic_(gamma_, uL.rho, BcompL, BdotBL, uL.P);
-            auto cfastR = compute_fast_magnetosonic_(gamma_, uR.rho, BcompR, BdotBR, uR.P);
-
-            auto S = std::max(std::abs(VcompL) + cfastL, std::abs(VcompR) + cfastR);
-
-            // no-whistler test
-            // might need to do something for the layout if we want to use this again
-            auto cwL = 0.; // compute_whistler_(layout_.inverseMeshSize(direction), uL.rho, BdotBL);
-            auto cwR = 0.; // compute_whistler_(layout_.inverseMeshSize(direction), uR.rho, BdotBR);
-
-            auto Sb = std::max(std::abs(VcompL) + cfastL + cwL, std::abs(VcompR) + cfastR + cwR);
-
-            uct_coefs_(uL, uR, jL, jR, Sb);
-
-            return std::make_pair(S, Sb);
-        };
-
-        if constexpr (direction == Direction::X)
-            return compute_speeds(uL.rho, uR.rho, uL.P, uR.P, BdotBL, BdotBR, uL.V.x, uR.V.x,
-                                  uL.B.x, uR.B.x);
-        else if constexpr (direction == Direction::Y)
-            return compute_speeds(uL.rho, uR.rho, uL.P, uR.P, BdotBL, BdotBR, uL.V.y, uR.V.y,
-                                  uL.B.y, uR.B.y);
-        else if constexpr (direction == Direction::Z)
-            return compute_speeds(uL.rho, uR.rho, uL.P, uR.P, BdotBL, BdotBR, uL.V.z, uR.V.z,
-                                  uL.B.z, uR.B.z);
-    }
 
     PHARE_ALWAYS_INLINE auto rusanov_(auto const& uL, auto const& uR, auto const& fL,
                                       auto const& fR, auto const S) const
