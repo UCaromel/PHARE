@@ -98,8 +98,6 @@ public:
         , layout_{layout}
         , is_resistive_{info.isResistive()}
         , is_hyper_resistive_{info.isHyperResistive()}
-        , equations_{gamma}
-        , riemann_{gamma}
     {
     }
 
@@ -294,7 +292,9 @@ private:
             double* dLp                = &dL(f0);
             double* dRp                = &dR(f0);
 
-            auto riemann = riemann_;
+            double const g = gamma;
+            Equations const equations{g};
+            RiemannSolver_t riemann{g};
 
             auto state_at = [&](double const* p, int k) PHARE_LAMBDA_ALWAYS_INLINE {
                 auto const B = [&]() -> PerIndexVector<double> {
@@ -351,8 +351,8 @@ private:
                     PerIndexVector<double> jL{up[7 * n + k], up[8 * n + k], up[9 * n + k]};
                     PerIndexVector<double> jR{lw[7 * n + k], lw[8 * n + k], lw[9 * n + k]};
 
-                    auto const fL = equations_.template compute<direction>(uL, jL);
-                    auto const fR = equations_.template compute<direction>(uR, jR);
+                    auto const fL = equations.template compute<direction>(uL, jL);
+                    auto const fR = equations.template compute<direction>(uR, jR);
 
                     store(k, riemann.template solve<direction>(uL, uR, fL, fR, jL, jR));
                     if constexpr (storeX)
@@ -372,8 +372,8 @@ private:
                     auto uL = state_at(up, k);
                     auto uR = state_at(lw, k);
 
-                    auto const fL = equations_.template compute<direction>(uL);
-                    auto const fR = equations_.template compute<direction>(uR);
+                    auto const fL = equations.template compute<direction>(uL);
+                    auto const fR = equations.template compute<direction>(uR);
 
                     store(k, riemann.template solve<direction>(uL, uR, fL, fR));
                 }
@@ -455,8 +455,6 @@ private:
     GridLayout layout_;
     bool const is_resistive_;
     bool const is_hyper_resistive_;
-    Equations equations_;
-    RiemannSolver_t riemann_;
 };
 
 } // namespace PHARE::core
