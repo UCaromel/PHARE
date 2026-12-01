@@ -85,23 +85,6 @@ public:
         return f;
     }
 
-    template<auto direction>
-    void dissipative_contributions(auto const& Et, auto const& Bt, auto& F_Etot) const
-    {
-        if constexpr (direction == Direction::X)
-        {
-            F_Etot += Et.y * Bt.z - Et.z * Bt.y;
-        }
-        if constexpr (direction == Direction::Y)
-        {
-            F_Etot += Et.z * Bt.x - Et.x * Bt.z;
-        }
-        if constexpr (direction == Direction::Z)
-        {
-            F_Etot += Et.x * Bt.y - Et.y * Bt.x;
-        }
-    }
-
 private:
     double const gamma_;
 
