@@ -67,7 +67,6 @@ set( SOURCES_INC
    )
 
 set( SOURCES_CPP
-     utilities/scratch.cpp
      data/ions/particle_initializers/maxwellian_particle_initializer.cpp
     )
 

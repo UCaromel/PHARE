@@ -374,7 +374,7 @@ namespace solver
             for (auto ilvl = 0; ilvl <= hierarchy->getFinestLevelNumber(); ++ilvl)
                 getMessengerWithCoarser_(ilvl).onHierarchyChanged(hierarchy, ilvl);
 
-            core::clean_scratch();
+            core::clean_scratch<double>();
         }
 
 
