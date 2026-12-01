@@ -14,6 +14,7 @@
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
 #include "core/numerics/riemann_solvers/mhd_speeds.hpp"
 #include "core/utilities/index/index.hpp"
+#include "core/utilities/scratch.hpp"
 
 #include "initializer/data_provider.hpp"
 
@@ -408,13 +409,10 @@ double SolverMHD<MHDModel, AMR_Types, TimeIntegratorStrategy>::computeStableDt(
         auto const& Bz    = B(core::Component::Z);
 
         // wave cfl constraint: wave / invDtWave for the cells of a line, then their minimum
-        static thread_local std::vector<double> lineDt;
+        core::Scratch<double> lineDt{layout.domainBoxFor(rho).shape()[dimension - 1]};
+        double* const dtl = lineDt.data();
         layout.evalOnLines(rho, [&](core::MeshIndex<dimension> const& first,
                                     std::uint32_t const n) {
-            if (lineDt.size() < n)
-                lineDt.resize(n);
-            double* const dtl = lineDt.data();
-
             auto const at = [&](auto const& F) -> double const* { return &F(first); };
             auto const bxc   = GridLayout::template projectLine<Scalar::Bx, Scalar::rho>(Bx, first);
             auto const byc   = GridLayout::template projectLine<Scalar::By, Scalar::rho>(By, first);

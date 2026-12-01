@@ -10,13 +10,13 @@
 
 #include "core/data/ndarray/ndarray_vector.hpp"
 #include "core/utilities/types.hpp"
+#include "core/utilities/scratch.hpp"
 #include "core/numerics/reconstructions/stencil.hpp"
 #include "core/numerics/riemann_solvers/uct_coefficients.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <vector>
 
 namespace PHARE::core
 {
@@ -134,14 +134,6 @@ private:
         }
     }
 
-    static double* scratch_(std::size_t const size)
-    {
-        static thread_local std::vector<double> buffer;
-        if (buffer.size() < size)
-            buffer.resize(size);
-        return buffer.data();
-    }
-
     // Ec's physical box restricted to the slab's planes
     auto slab_box_(auto const& Ec, Slab const& slab) const
     {
@@ -172,8 +164,9 @@ private:
         if constexpr (dimension > 1)
             nx = std::clamp(static_cast<int>(slabBytes / (2 * nSlots * plane * sizeof(double))), 1,
                             nx);
-        std::size_t const Ns  = static_cast<std::size_t>(nx + 2) * plane; // per half slot
-        double* const scratch = scratch_(2 * nSlots * Ns);
+        std::size_t const Ns = static_cast<std::size_t>(nx + 2) * plane; // per half slot
+        Scratch<double> buffer{2 * nSlots * Ns};
+        double* const scratch = buffer.data();
 
         for (int x0 = start; x0 <= end; x0 += nx)
         {
