@@ -50,6 +50,9 @@
 //  PHARE_SSI_AVG=1       SSI betas from the cell AVERAGES (rho, P of the averages, face-average B)
 //  PHARE_SSI_VARS=<set>  variables entering the max: any of r p b v (default rpb)
 //  PHARE_SSI_ZP=<p>      WENO-Z exponent of the shared weights (default 1)
+//  PHARE_SSI_FIX=1       a posteriori: a cell whose shared-weight face states have rho or P <= 0 takes
+//                        its own (per-variable) weights for all its face states (shared -> own)
+//  PHARE_SSI_FIX=2       the same, only rho and P switch to their own weights (V, B stay shared)
 
 #include <atomic>
 #include <cmath>
@@ -70,7 +73,7 @@ struct FallbackKnobs
     bool any      = false;
 
     // STUDY ONLY (exp/o4-ssi100)
-    int probe = 0, ssiBproj = 4, ssiZp = 1;
+    int probe = 0, ssiBproj = 4, ssiZp = 1, ssiFix = 0;
     bool ssiAvg = false;
     bool ssiR = true, ssiP = true, ssiB = true, ssiV = false;
 
@@ -105,6 +108,8 @@ struct FallbackKnobs
             if (auto const v = val("PHARE_SSI_ZP"); !v.empty())
                 k.ssiZp = std::stoi(v);
             k.ssiAvg = val("PHARE_SSI_AVG") == "1";
+            if (auto const v = val("PHARE_SSI_FIX"); !v.empty())
+                k.ssiFix = std::stoi(v);
             if (auto const v = val("PHARE_SSI_VARS"); !v.empty())
             {
                 k.ssiR = v.find('r') != std::string::npos;
@@ -123,7 +128,7 @@ struct FallbackKnobs
 struct FallbackCounters
 {
     static inline std::atomic<long> faceRung1{0}, faceRung2{0}, faceRung3{0}, romCells{0},
-        cellPos{0}, flagged{0}, cells{0};
+        cellPos{0}, flagged{0}, cells{0}, ssiFix{0};
 };
 
 // STUDY ONLY (exp/o4-ssi100): where the probe is (stage time, AMR offset of the current patch)
@@ -132,6 +137,7 @@ struct SsiProbe
     static inline double time = -1.;
     static inline int amrLo[3]{0, 0, 0}, physLo[3]{0, 0, 0};
     static inline int printed = 0;
+    static inline long stage   = 0; // conversions so far on this rank (all levels)
 };
 
 inline double vanLeerHalfSlope(double const um, double const u, double const up)

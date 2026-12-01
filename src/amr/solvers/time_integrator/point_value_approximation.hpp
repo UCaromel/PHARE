@@ -104,13 +104,14 @@ public:
 
         auto const& fk = core::FallbackKnobs::get();
         core::SsiProbe::time = time; // STUDY ONLY (exp/o4-ssi100)
+        ++core::SsiProbe::stage;
         if (fk.report) // counts of the previous stage (face rungs) and of this one (ROM, cells)
         {
             using C = core::FallbackCounters;
-            std::fprintf(stderr, "FBREPORT t=%.6e cells=%ld flagged=%ld rom=%ld cellpos=%ld r1=%ld r2=%ld r3=%ld\n", time,
+            std::fprintf(stderr, "FBREPORT t=%.6e cells=%ld flagged=%ld rom=%ld cellpos=%ld r1=%ld r2=%ld r3=%ld ssifix=%ld\n", time,
                          C::cells.exchange(0), C::flagged.exchange(0),
                          C::romCells.exchange(0), C::cellPos.exchange(0), C::faceRung1.exchange(0),
-                         C::faceRung2.exchange(0), C::faceRung3.exchange(0));
+                         C::faceRung2.exchange(0), C::faceRung3.exchange(0), C::ssiFix.exchange(0));
         }
         if ((fk.any || fk.cellPos || fk.nodetect) && !limiter_.enabled())
             throw std::runtime_error("PHARE_FB_*: needs a conversion_limiter (use PHARE_FB_NODETECT=1)");

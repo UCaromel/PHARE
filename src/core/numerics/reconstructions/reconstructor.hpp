@@ -260,9 +260,10 @@ public:
         auto const wl = [&](Betas_t const& b) { return zw(b, 5. / 16., 5. / 8., 1. / 16.); };
         auto const wr = [&](Betas_t const& b) { return zw(b, 1. / 16., 5. / 8., 5. / 16.); };
         std::fprintf(stderr,
-                     "SSIPROBE t=%.8e dir=%d cell=%d,%d shared rhoL=%.5e rhoR=%.5e PL=%.5e "
+                     "SSIPROBE t=%.8e stage=%ld dir=%d cell=%d,%d shared rhoL=%.5e rhoR=%.5e PL=%.5e "
                      "PR=%.5e own rhoL=%.5e rhoR=%.5e PL=%.5e PR=%.5e\n",
-                     SsiProbe::time, static_cast<int>(direction), a[0], a[1], st.first.rho,
+                     SsiProbe::time, SsiProbe::stage, static_cast<int>(direction), a[0], a[1],
+                     st.first.rho,
                      st.second.rho, st.first.P, st.second.P, own.first.rho, own.second.rho,
                      own.first.P, own.second.P);
         auto const pr3 = [](char const* name, Betas_t const& b) {
@@ -466,6 +467,20 @@ public:
         auto st      = cellFaceStates_<direction>(S, c, rungs[0], bp);
         if (fk.probe > 0 && !ok(st))
             ssiProbe_<direction>(S, c, st, bp);
+        if (bp && fk.ssiFix > 0 && !ok(st)) // STUDY ONLY (exp/o4-ssi100): shared -> own weights
+        {
+            auto const own = cellFaceStates_<direction>(S, c, rungs[0], nullptr);
+            if (fk.ssiFix == 1)
+                st = own;
+            else
+            {
+                st.first.rho  = own.first.rho;
+                st.first.P    = own.first.P;
+                st.second.rho = own.second.rho;
+                st.second.P   = own.second.P;
+            }
+            ++FallbackCounters::ssiFix;
+        }
         std::size_t i = 1;
         for (; i < n && !ok(st); ++i)
             st = cellFaceStates_<direction>(S, c, rungs[i], bp);
