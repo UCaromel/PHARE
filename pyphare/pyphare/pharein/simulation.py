@@ -226,7 +226,9 @@ valid_refined_particle_nbr = {
     },
 }  # Default refined_particle_nbr per dim/interp is considered index 0 of list
 
-no_refined_particle_nbr = 0  # internal, C++-facing counterpart of no_hybrid_interp_order
+no_refined_particle_nbr = (
+    0  # internal, C++-facing counterpart of no_hybrid_interp_order
+)
 
 
 def check_refined_particle_nbr(ndim, **kwargs):
@@ -772,6 +774,13 @@ def check_mhd_parameters(**kwargs):
     return reconstruction, limiter, riemann, mhd_timestepper
 
 
+def check_positivity_floor(name, **kwargs):
+    value = float(kwargs.get(name, 0.0))
+    if not np.isfinite(value) or value < 0:
+        raise ValueError(f"Error: {name} must be finite and >= 0, got {value}")
+    return value
+
+
 def check_coupled_run(**kwargs):
     """A run with MHD on the coarse levels and hybrid on the finer ones."""
     from ..core.gridlayout import hybridFieldGhostNbr, mhdGhostNbrFromReconstruction
@@ -1021,6 +1030,8 @@ def checker(func):
             "limiter",
             "riemann",
             "mhd_timestepper",
+            "pressure_floor",
+            "mass_density_floor",
             "refinement_order",
             "coupled_boundary_flux",
             "refinement_limiter",
@@ -1080,6 +1091,9 @@ def checker(func):
             phare_utilities.listify(kwargs.get("model_options", "HybridModel")),
         )
         boundary.check_function_winds_enter(kwargs["domain_boundaries"], cells, dl)
+
+        for floor in ("pressure_floor", "mass_density_floor"):
+            kwargs[floor] = check_positivity_floor(floor, **kwargs)
 
         kwargs["refined_particle_nbr"] = check_refined_particle_nbr(ndim, **kwargs)
 
@@ -1491,6 +1505,7 @@ class Simulation:
         * **eta** (``float``), default=0.0, MHD resistivity.
         * **nu** (``float``), default=0.0, MHD hyper-resistivity.
         * **hall** (``bool``), default=False, whether the Hall term is included in the MHD Ohm's law.
+        * **mass_density_floor**, **pressure_floor** (``float``), default=0 (off), at each stage of the time integrator, cells below them are raised to them: this adds mass and energy. Not to be confused with `density_floor`, which changes the Hall term only.
         * **density_floor** (``float``), default: no floor, density below which the Hall term divides by this value instead of the local density. Must be > 0. Needs `hall=True`. In a run with both models, give it to :class:`~pyphare.pharein.ElectronModel`.
         * **hall_limiter** (``bool``), default=False. If True, the density that divides J x B in the Hall term is at least 4 dt B/dx^2, dx being the smallest cell size and B the local total magnetic field: the whistler waves are then slow enough for the time step, which must be constant. Needs `hall=True`. In a run with both models, give it to :class:`~pyphare.pharein.ElectronModel`.
         * **coupled_boundary_flux** (``str``), default="crossings", with both models, what the ion part of the mass, momentum and energy fluxes the first hybrid level hands back to the last MHD level is built from on its border: "crossings" (mass, ion momentum and ion energy carried by the particles crossing the border), "crossings_mass" (the mass flux from the crossing particles, momentum and energy from the moments) or "moments" (the deposited ion moments).

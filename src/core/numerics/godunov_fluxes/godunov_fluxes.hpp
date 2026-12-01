@@ -15,6 +15,7 @@
 #include "core/models/quantities/mhd_quantities.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
+#include "core/numerics/primite_conservative_converter/positivity_floors.hpp"
 #include "core/numerics/reconstructions/stencil.hpp"
 #include "core/numerics/riemann_solvers/uct_coefficients.hpp"
 
@@ -236,6 +237,12 @@ private:
         auto face_line = [&](MeshIndex<dimension> const& f0, double const* up, double const* lw) {
             double const* bn = &Bn(f0);
 
+            auto const below    = GridLayout::template previous<direction>(f0);
+            double const* rhoCL = &state.rho(below);
+            double const* rhoCR = &state.rho(f0);
+            double const* pCL   = &state.P(below);
+            double const* pCR   = &state.P(f0);
+
             auto const b0n = field_line(b0(static_cast<Component>(direction)), f0);
             auto const b0t0
                 = project_line<GridLayout, Bqty[t0], Bqty[d]>(b0(static_cast<Component>(t0)), f0);
@@ -320,6 +327,9 @@ private:
                 auto const B0 = b0_at(k);
                 auto uL       = state_at(up, k, B0);
                 auto uR       = state_at(lw, k, B0);
+
+                positive_or_first_order(uL.rho, uR.rho, rhoCL[k], rhoCR[k]);
+                positive_or_first_order(uL.P, uR.P, pCL[k], pCR[k]);
 
                 auto const fL = equations.template compute<direction>(uL);
                 auto const fR = equations.template compute<direction>(uR);

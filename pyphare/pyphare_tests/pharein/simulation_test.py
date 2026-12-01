@@ -1544,5 +1544,32 @@ class TestTaggingPopulateDict(unittest.TestCase):
 
 
 
+class TestPositivityFloors(unittest.TestCase):
+    def setUp(self):
+        global_vars.sim = None
+
+    def tearDown(self):
+        global_vars.sim = None
+
+    def simulation(self, **kwargs):
+        return simulation.Simulation(
+            time_step=0.001, time_step_nbr=10, cells=(20, 20), dl=(0.1, 0.1), **kwargs
+        )
+
+    def test_floors_default_to_zero(self):
+        sim = self.simulation()
+        self.assertEqual(sim.pressure_floor, 0.0)
+        self.assertEqual(sim.mass_density_floor, 0.0)
+
+    def test_floors_are_stored(self):
+        sim = self.simulation(pressure_floor=1e-6, mass_density_floor=1e-2)
+        self.assertEqual(sim.pressure_floor, 1e-6)
+        self.assertEqual(sim.mass_density_floor, 1e-2)
+
+    def test_negative_floor_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "pressure_floor must be"):
+            self.simulation(pressure_floor=-1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

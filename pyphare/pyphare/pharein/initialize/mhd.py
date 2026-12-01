@@ -37,6 +37,8 @@ def _populate_algo(dp, sim):
         dp.add_string(
             "simulation/algo/coupling/boundary_flux", sim.coupled_boundary_flux
         )
+    dp.add_double("simulation/algo/to_primitive/pressure_floor", sim.pressure_floor)
+    dp.add_double("simulation/algo/to_primitive/density_floor", sim.mass_density_floor)
     dp.add_double("simulation/algo/to_primitive/heat_capacity_ratio", sim.gamma)
     dp.add_double("simulation/algo/to_conservative/heat_capacity_ratio", sim.gamma)
     dp.add_double("simulation/algo/constrained_transport/resistivity", sim.eta)
