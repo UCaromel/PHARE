@@ -53,6 +53,8 @@
 //  PHARE_SSI_FIX=1       a posteriori: a cell whose shared-weight face states have rho or P <= 0 takes
 //                        its own (per-variable) weights for all its face states (shared -> own)
 //  PHARE_SSI_FIX=2       the same, only rho and P switch to their own weights (V, B stay shared)
+//  PHARE_SSI_OWN=p|rp    a priori: P (p) or rho and P (rp) always reconstructed with their own weights;
+//                        their betas still enter the shared max of the other variables
 
 #include <atomic>
 #include <cmath>
@@ -74,7 +76,7 @@ struct FallbackKnobs
 
     // STUDY ONLY (exp/o4-ssi100)
     int probe = 0, ssiBproj = 4, ssiZp = 1, ssiFix = 0;
-    bool ssiAvg = false;
+    bool ssiAvg = false, ownP = false, ownRho = false;
     bool ssiR = true, ssiP = true, ssiB = true, ssiV = false;
 
     bool rom() const { return romEta > 0.; }
@@ -108,6 +110,11 @@ struct FallbackKnobs
             if (auto const v = val("PHARE_SSI_ZP"); !v.empty())
                 k.ssiZp = std::stoi(v);
             k.ssiAvg = val("PHARE_SSI_AVG") == "1";
+            if (auto const v = val("PHARE_SSI_OWN"); !v.empty())
+            {
+                k.ownP   = v.find('p') != std::string::npos;
+                k.ownRho = v.find('r') != std::string::npos;
+            }
             if (auto const v = val("PHARE_SSI_FIX"); !v.empty())
                 k.ssiFix = std::stoi(v);
             if (auto const v = val("PHARE_SSI_VARS"); !v.empty())

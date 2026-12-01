@@ -359,22 +359,23 @@ public:
         auto const next = GridLayout::template next<direction>(c);
         bool const avg  = r == Rung::AvgWENO || r == Rung::VanLeerAvg || r == Rung::FirstAvg;
 
-        auto const scalar = [&](auto const& Fpv, auto const& Favg) {
+        auto const scalar = [&](auto const& Fpv, auto const& Favg, bool const own = false) {
             auto const pv = st5_<direction>([&](auto const& i) { return Fpv(i); }, c);
             St5 av{};
             if (avg)
                 av = st5_<direction>([&](auto const& i) { return Favg(i); }, c);
-            return faces_<direction>(r, pv, av, betas, [&]() {
+            return faces_<direction>(r, pv, av, own ? nullptr : betas, [&]() {
                 return std::pair<double, double>{
                     Reconstruction::template reconstruct<direction>(Fpv, c).second,
                     Reconstruction::template reconstruct<direction>(Fpv, next).first};
             });
         };
-        auto const rho = scalar(S.rho, S.avgRho);
+        auto const& fk_ = FallbackKnobs::get(); // STUDY ONLY (exp/o4-ssi100): PHARE_SSI_OWN
+        auto const rho  = scalar(S.rho, S.avgRho, fk_.ownRho);
         auto const vx  = scalar(S.V(Component::X), S.avgV(Component::X));
         auto const vy  = scalar(S.V(Component::Y), S.avgV(Component::Y));
         auto const vz  = scalar(S.V(Component::Z), S.avgV(Component::Z));
-        auto const P   = scalar(S.P, S.avgP);
+        auto const P   = scalar(S.P, S.avgP, fk_.ownP);
 
         constexpr auto tr = transverseDirs_<direction>();
         auto const rB     = FallbackKnobs::get().hydroMode ? Rung::Base : r;
