@@ -238,12 +238,16 @@ public:
     // STUDY ONLY (exp/o4-ssi100): the cell's left/right face states are non-physical; print what
     // the shared and the own weights do there
     template<auto direction>
-    static void ssiProbe_(auto const& S, Index_t const& c, auto const& st, Betas_t const* bp)
+    static void ssiProbe_(auto const& S, Index_t const& c, auto const& st, Betas_t const* bp,
+                          bool const afterFix = false)
     {
         auto const& fk = FallbackKnobs::get();
-        if (SsiProbe::printed >= fk.probe)
+        auto& printed  = afterFix ? SsiProbe::printedFix : SsiProbe::printed;
+        if (printed >= fk.probe)
             return;
-        ++SsiProbe::printed;
+        ++printed;
+        if (afterFix)
+            std::fprintf(stderr, "SSIFIXFAIL (record below: the face states after the fix)\n");
         auto const own = cellFaceStates_<direction>(S, c, Rung::Base, nullptr);
         int a[3]{0, 0, 0};
         for (std::size_t d = 0; d < GridLayout::dimension; ++d)
@@ -297,6 +301,8 @@ public:
         stn("rho", [&](auto const& i) { return S.rho(i); });
         stn("P", [&](auto const& i) { return S.P(i); });
         stn("Vn", [&](auto const& i) { return S.V(static_cast<Component>(direction))(i); });
+        if constexpr (requires { S.troubled; })
+            stn("troubled", [&](auto const& i) { return S.troubled(i); });
         if (fk.ssiAvg || fk.pos >= 2 || fk.faceAvg > 0)
         {
             stn("avgRho", [&](auto const& i) { return S.avgRho(i); });
@@ -480,6 +486,8 @@ public:
                 st.second.P   = own.second.P;
             }
             ++FallbackCounters::ssiFix;
+            if (fk.probe > 0 && !ok(st))
+                ssiProbe_<direction>(S, c, st, bp, true);
         }
         std::size_t i = 1;
         for (; i < n && !ok(st); ++i)

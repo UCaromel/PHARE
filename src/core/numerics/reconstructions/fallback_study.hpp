@@ -136,7 +136,7 @@ struct SsiProbe
 {
     static inline double time = -1.;
     static inline int amrLo[3]{0, 0, 0}, physLo[3]{0, 0, 0};
-    static inline int printed = 0;
+    static inline int printed = 0, printedFix = 0;
     static inline long stage   = 0; // conversions so far on this rank (all levels)
 };
 
