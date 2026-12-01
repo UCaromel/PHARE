@@ -53,6 +53,8 @@
 //  PHARE_SSI_FIX=1       a posteriori: a cell whose shared-weight face states have rho or P <= 0 takes
 //                        its own (per-variable) weights for all its face states (shared -> own)
 //  PHARE_SSI_FIX=2       the same, only rho and P switch to their own weights (V, B stay shared)
+//  PHARE_SSI_FIX=3       as 2, triggered when a shared rho or P face value of the cell is below both cell
+//                        point values adjacent to that face (a new undershoot), not only when <= 0
 //  PHARE_SSI_OWN=p|rp    a priori: P (p) or rho and P (rp) always reconstructed with their own weights;
 //                        their betas still enter the shared max of the other variables
 

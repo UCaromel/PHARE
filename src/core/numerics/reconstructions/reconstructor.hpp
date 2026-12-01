@@ -474,7 +474,14 @@ public:
         auto st      = cellFaceStates_<direction>(S, c, rungs[0], bp);
         if (fk.probe > 0 && !ok(st))
             ssiProbe_<direction>(S, c, st, bp);
-        if (bp && fk.ssiFix > 0 && !ok(st)) // STUDY ONLY (exp/o4-ssi100): shared -> own weights
+        auto const undershoot = [&](auto const& s_) { // FIX=3: below both cells adjacent to a face
+            auto const m1 = GridLayout::template previous<direction>(c);
+            auto const p1 = GridLayout::template next<direction>(c);
+            return s_.first.P < std::min(S.P(m1), S.P(c)) || s_.second.P < std::min(S.P(c), S.P(p1))
+                   || s_.first.rho < std::min(S.rho(m1), S.rho(c))
+                   || s_.second.rho < std::min(S.rho(c), S.rho(p1));
+        };
+        if (bp && fk.ssiFix > 0 && (!ok(st) || (fk.ssiFix == 3 && undershoot(st))))
         {
             auto const own = cellFaceStates_<direction>(S, c, rungs[0], nullptr);
             if (fk.ssiFix == 1)
