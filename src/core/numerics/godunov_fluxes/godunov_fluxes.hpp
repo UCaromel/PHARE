@@ -104,6 +104,17 @@ public:
 
         constexpr auto num_directions = std::tuple_size_v<std::decay_t<decltype(directions)>>;
 
+        if (FallbackKnobs::get().probe > 0) // STUDY ONLY (exp/o4-ssi100): probe location
+        {
+            auto const amr = layout_.AMRBox();
+            for (std::size_t d = 0; d < dimension; ++d)
+            {
+                SsiProbe::amrLo[d]  = amr.lower[d];
+                SsiProbe::physLo[d] = static_cast<int>(
+                    layout_.physicalStartIndex(state.rho, static_cast<Direction>(d)));
+            }
+        }
+
         for_N<num_directions>([&](auto i) {
             constexpr Direction direction = std::get<i>(directions);
 

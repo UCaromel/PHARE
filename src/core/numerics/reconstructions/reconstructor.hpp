@@ -8,6 +8,7 @@
 #include "core/numerics/reconstructions/fallback_study.hpp"
 #include "core/numerics/reconstructions/wenoz.hpp"
 #include <array>
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
@@ -155,15 +156,19 @@ public:
     }
 
     // shared betas of cell c along direction (feat/mhd-ssi design: rho, P, B; energy scales; max)
+    // exp/o4-ssi100: per-variable normalised betas (rho, P, Bx, By, Bz, Vx, Vy, Vz; unused = -1),
+    // variable set, B projection order and point values / averages from the knobs
     template<auto direction>
-    static Betas_t ssiBetas_(auto const& S, Index_t const& c)
+    static std::array<Betas_t, 8> ssiVarBetas_(auto const& S, Index_t const& c)
     {
-        static constexpr double eps = 1.e-40, floor_ = 1.e-28;
-        Betas_t ssi{floor_, floor_, floor_};
-        auto const add = [&](St5 const& u, double const norm2) {
+        static constexpr double eps = 1.e-40;
+        auto const& fk              = FallbackKnobs::get();
+        std::array<Betas_t, 8> out;
+        for (auto& o : out)
+            o = {-1., -1., -1.};
+        auto const nb = [&](St5 const& u, double const norm2) {
             auto const b = Avg_t::compute_IS(u[0], u[1], u[2], u[3], u[4]);
-            for (std::size_t m = 0; m < 3; ++m)
-                ssi[m] = std::max(ssi[m], b[m] / (norm2 + eps));
+            return Betas_t{b[0] / (norm2 + eps), b[1] / (norm2 + eps), b[2] / (norm2 + eps)};
         };
         auto const sq = [](St5 const& u) {
             double n = 0.;
@@ -171,28 +176,131 @@ public:
                 n += v * v;
             return n;
         };
-        auto const rho = st5_<direction>([&](auto const& i) { return S.rho(i); }, c);
-        auto const P   = st5_<direction>([&](auto const& i) { return S.P(i); }, c);
-        add(rho, sq(rho));
-        add(P, sq(P));
-        auto const Bc = [&]<auto comp, auto src>() {
-            auto const& F = S.B(comp);
-            return st5_<direction>(
-                [&](auto const& i) {
-                    return GridLayout::template project<src, Scalar::rho,
-                                                        Reconstruction::projectionOrder>(F, i);
-                },
-                c);
-        };
-        std::array<St5, 3> const B{Bc.template operator()<Component::X, Scalar::Bx>(),
-                                   Bc.template operator()<Component::Y, Scalar::By>(),
-                                   Bc.template operator()<Component::Z, Scalar::Bz>()};
-        double e2 = 0.;
-        for (std::size_t k = 0; k < 5; ++k)
-            e2 += B[0][k] * B[0][k] + B[1][k] * B[1][k] + B[2][k] * B[2][k] + 2. * std::abs(P[k]);
-        for (auto const& Bi : B)
-            add(Bi, e2);
+        bool const avg = fk.ssiAvg;
+        auto const rho = avg ? st5_<direction>([&](auto const& i) { return S.avgRho(i); }, c)
+                             : st5_<direction>([&](auto const& i) { return S.rho(i); }, c);
+        auto const P   = avg ? st5_<direction>([&](auto const& i) { return S.avgP(i); }, c)
+                             : st5_<direction>([&](auto const& i) { return S.P(i); }, c);
+        if (fk.ssiR)
+            out[0] = nb(rho, sq(rho));
+        if (fk.ssiP)
+            out[1] = nb(P, sq(P));
+        if (fk.ssiB)
+        {
+            auto const Bc = [&]<auto comp, auto src>() {
+                auto const& F = avg ? S.avgB(comp) : S.B(comp);
+                return st5_<direction>(
+                    [&](auto const& i) {
+                        if (fk.ssiBproj == 2)
+                            return GridLayout::template project<src, Scalar::rho, 2>(F, i);
+                        return GridLayout::template project<src, Scalar::rho, 4>(F, i);
+                    },
+                    c);
+            };
+            std::array<St5, 3> const B{Bc.template operator()<Component::X, Scalar::Bx>(),
+                                       Bc.template operator()<Component::Y, Scalar::By>(),
+                                       Bc.template operator()<Component::Z, Scalar::Bz>()};
+            double e2 = 0.;
+            for (std::size_t k = 0; k < 5; ++k)
+                e2 += B[0][k] * B[0][k] + B[1][k] * B[1][k] + B[2][k] * B[2][k]
+                      + 2. * std::abs(P[k]);
+            for (std::size_t m = 0; m < 3; ++m)
+                out[2 + m] = nb(B[m], e2);
+        }
+        if (fk.ssiV)
+        {
+            auto const Vc = [&](Component const comp) {
+                return avg ? st5_<direction>([&](auto const& i) { return S.avgV(comp)(i); }, c)
+                           : st5_<direction>([&](auto const& i) { return S.V(comp)(i); }, c);
+            };
+            std::array<St5, 3> const V{Vc(Component::X), Vc(Component::Y), Vc(Component::Z)};
+            double e2 = 0.;
+            for (std::size_t k = 0; k < 5; ++k)
+                e2 += V[0][k] * V[0][k] + V[1][k] * V[1][k] + V[2][k] * V[2][k]
+                      + std::abs(P[k] / rho[k]);
+            for (std::size_t m = 0; m < 3; ++m)
+                out[5 + m] = nb(V[m], e2);
+        }
+        return out;
+    }
+
+    template<auto direction>
+    static Betas_t ssiBetas_(auto const& S, Index_t const& c)
+    {
+        static constexpr double floor_ = 1.e-28;
+        Betas_t ssi{floor_, floor_, floor_};
+        for (auto const& b : ssiVarBetas_<direction>(S, c))
+            for (std::size_t m = 0; m < 3; ++m)
+                ssi[m] = std::max(ssi[m], b[m]);
         return ssi;
+    }
+
+    // STUDY ONLY (exp/o4-ssi100): the cell's left/right face states are non-physical; print what
+    // the shared and the own weights do there
+    template<auto direction>
+    static void ssiProbe_(auto const& S, Index_t const& c, auto const& st, Betas_t const* bp)
+    {
+        auto const& fk = FallbackKnobs::get();
+        if (SsiProbe::printed >= fk.probe)
+            return;
+        ++SsiProbe::printed;
+        auto const own = cellFaceStates_<direction>(S, c, Rung::Base, nullptr);
+        int a[3]{0, 0, 0};
+        for (std::size_t d = 0; d < GridLayout::dimension; ++d)
+            a[d] = static_cast<int>(c[d]) - SsiProbe::physLo[d] + SsiProbe::amrLo[d];
+        auto const zw = [](Betas_t const& b, double d0, double d1, double d2) { // p = 1 Z weights
+            static constexpr double eps = 1.e-40;
+            auto const t  = std::abs(b[0] - b[2]);
+            auto const a0 = d0 * (1. + t / (b[0] + eps)), a1 = d1 * (1. + t / (b[1] + eps)),
+                       a2 = d2 * (1. + t / (b[2] + eps));
+            auto const s_ = a0 + a1 + a2;
+            return Betas_t{a0 / s_, a1 / s_, a2 / s_};
+        };
+        // left face of the cell: linear weights (5/16, 5/8, 1/16); right face: (1/16, 5/8, 5/16)
+        auto const wl = [&](Betas_t const& b) { return zw(b, 5. / 16., 5. / 8., 1. / 16.); };
+        auto const wr = [&](Betas_t const& b) { return zw(b, 1. / 16., 5. / 8., 5. / 16.); };
+        std::fprintf(stderr,
+                     "SSIPROBE t=%.8e dir=%d cell=%d,%d shared rhoL=%.5e rhoR=%.5e PL=%.5e "
+                     "PR=%.5e own rhoL=%.5e rhoR=%.5e PL=%.5e PR=%.5e\n",
+                     SsiProbe::time, static_cast<int>(direction), a[0], a[1], st.first.rho,
+                     st.second.rho, st.first.P, st.second.P, own.first.rho, own.second.rho,
+                     own.first.P, own.second.P);
+        auto const pr3 = [](char const* name, Betas_t const& b) {
+            std::fprintf(stderr, " %s=%.4e,%.4e,%.4e", name, b[0], b[1], b[2]);
+        };
+        if (bp)
+        {
+            std::fprintf(stderr, "SSIPROBE  shared");
+            pr3("beta", *bp);
+            pr3("wLface", wl(*bp));
+            pr3("wRface", wr(*bp));
+            std::fprintf(stderr, "\n");
+        }
+        static char const* names[8] = {"rho", "P", "Bx", "By", "Bz", "Vx", "Vy", "Vz"};
+        auto const vb = ssiVarBetas_<direction>(S, c);
+        for (std::size_t v = 0; v < 8; ++v)
+        {
+            if (vb[v][0] < 0.)
+                continue;
+            std::fprintf(stderr, "SSIPROBE  var=%s", names[v]);
+            pr3("nbeta", vb[v]);
+            pr3("ownwL", wl(vb[v]));
+            pr3("ownwR", wr(vb[v]));
+            std::fprintf(stderr, "\n");
+        }
+        auto const stn = [&](char const* name, auto&& f) {
+            auto const u = st5_<direction>(f, c);
+            std::fprintf(stderr, "SSIPROBE  pv_%s=%.6e,%.6e,%.6e,%.6e,%.6e\n", name, u[0], u[1],
+                         u[2], u[3], u[4]);
+        };
+        stn("rho", [&](auto const& i) { return S.rho(i); });
+        stn("P", [&](auto const& i) { return S.P(i); });
+        stn("Vn", [&](auto const& i) { return S.V(static_cast<Component>(direction))(i); });
+        if (fk.ssiAvg || fk.pos >= 2 || fk.faceAvg > 0)
+        {
+            stn("avgRho", [&](auto const& i) { return S.avgRho(i); });
+            stn("avgP", [&](auto const& i) { return S.avgP(i); });
+        }
     }
 
     // (left face, right face) values of cell c for one variable at the given rung
@@ -356,6 +464,8 @@ public:
             return st.first.rho > 0. && st.first.P > 0. && st.second.rho > 0. && st.second.P > 0.;
         };
         auto st      = cellFaceStates_<direction>(S, c, rungs[0], bp);
+        if (fk.probe > 0 && !ok(st))
+            ssiProbe_<direction>(S, c, st, bp);
         std::size_t i = 1;
         for (; i < n && !ok(st); ++i)
             st = cellFaceStates_<direction>(S, c, rungs[i], bp);

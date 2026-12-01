@@ -103,6 +103,7 @@ public:
         typename Dispatchers_t::PointValue_t pointValue{level, model, limiter_};
 
         auto const& fk = core::FallbackKnobs::get();
+        core::SsiProbe::time = time; // STUDY ONLY (exp/o4-ssi100)
         if (fk.report) // counts of the previous stage (face rungs) and of this one (ROM, cells)
         {
             using C = core::FallbackCounters;
@@ -280,7 +281,7 @@ private:
                 core::FallbackCounters::flagged += nf;
                 core::FallbackCounters::cells += nc;
             }
-            if (fk.pos >= 2 || fk.faceAvg > 0)
+            if (fk.pos >= 2 || fk.faceAvg > 0 || fk.ssiAvg)
             {
                 pv.avgRho.copyData(state.rho);
                 pv.avgP.copyData(pv.P);

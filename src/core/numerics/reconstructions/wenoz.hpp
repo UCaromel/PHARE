@@ -4,6 +4,7 @@
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/utilities/index/index.hpp"
 #include "core/numerics/point_values_handler/troubled_cell_detector.hpp"
+#include "core/numerics/reconstructions/fallback_study.hpp"
 #include <array>
 #include <cmath>
 #include <utility>
@@ -164,9 +165,15 @@ public:
     {
         static constexpr auto eps = 1.e-40;
         auto const tau5           = std::abs(b[0] - b[2]);
-        auto const a0             = d0 * (1. + tau5 / (b[0] + eps));
-        auto const a1             = d1 * (1. + tau5 / (b[1] + eps));
-        auto const a2             = d2 * (1. + tau5 / (b[2] + eps));
+        // STUDY ONLY (exp/o4-ssi100): PHARE_SSI_ZP, WENO-Z exponent (1 = feat/mhd-ssi default)
+        auto const zp = FallbackKnobs::get().ssiZp;
+        auto const z  = [&](double const bk) {
+            auto const r = tau5 / (bk + eps);
+            return zp == 1 ? r : std::pow(r, zp);
+        };
+        auto const a0 = d0 * (1. + z(b[0]));
+        auto const a1 = d1 * (1. + z(b[1]));
+        auto const a2 = d2 * (1. + z(b[2]));
         auto const sum            = a0 + a1 + a2;
         return std::array<double, 3>{a0 / sum, a1 / sum, a2 / sum};
     }

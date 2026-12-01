@@ -41,6 +41,15 @@
 //                        face flux averaging drop the transverse term t where min ROM_t of the two
 //                        cells is 0, the 2D Ez reconstruction along t uses van Leer there
 //  PHARE_FB_REPORT=1     per-stage count of the cells a fallback acted on (stderr, rank 0)
+//
+// STUDY ONLY (exp/o4-ssi100), on top of PHARE_FB_SSI:
+//  PHARE_SSI_PROBE=<n>   print (stderr) the first n cell faces per rank whose rho or P <= 0 with the
+//                        base reconstruction: shared vs own weights, per-variable betas, stencils.
+//                        Also turns the fallback path on without SSI (own weights): probe only.
+//  PHARE_SSI_BPROJ=2|4   order of the face->centre B projection inside the SSI betas (default 4)
+//  PHARE_SSI_AVG=1       SSI betas from the cell AVERAGES (rho, P of the averages, face-average B)
+//  PHARE_SSI_VARS=<set>  variables entering the max: any of r p b v (default rpb)
+//  PHARE_SSI_ZP=<p>      WENO-Z exponent of the shared weights (default 1)
 
 #include <atomic>
 #include <cmath>
@@ -59,6 +68,11 @@ struct FallbackKnobs
     int pos       = 0;
     double romEta = 0.; // 0 = off
     bool any      = false;
+
+    // STUDY ONLY (exp/o4-ssi100)
+    int probe = 0, ssiBproj = 4, ssiZp = 1;
+    bool ssiAvg = false;
+    bool ssiR = true, ssiP = true, ssiB = true, ssiV = false;
 
     bool rom() const { return romEta > 0.; }
 
@@ -84,7 +98,21 @@ struct FallbackKnobs
                 k.pos = std::stoi(p);
             if (auto const r = val("PHARE_FB_ROM"); !r.empty())
                 k.romEta = std::stod(r);
-            k.any = k.ssi || k.pos > 0 || k.rom() || k.faceAvg > 0;
+            if (auto const v = val("PHARE_SSI_PROBE"); !v.empty())
+                k.probe = std::stoi(v);
+            if (auto const v = val("PHARE_SSI_BPROJ"); !v.empty())
+                k.ssiBproj = std::stoi(v);
+            if (auto const v = val("PHARE_SSI_ZP"); !v.empty())
+                k.ssiZp = std::stoi(v);
+            k.ssiAvg = val("PHARE_SSI_AVG") == "1";
+            if (auto const v = val("PHARE_SSI_VARS"); !v.empty())
+            {
+                k.ssiR = v.find('r') != std::string::npos;
+                k.ssiP = v.find('p') != std::string::npos;
+                k.ssiB = v.find('b') != std::string::npos;
+                k.ssiV = v.find('v') != std::string::npos;
+            }
+            k.any = k.ssi || k.pos > 0 || k.rom() || k.faceAvg > 0 || k.probe > 0;
             return k;
         }();
         return knobs;
@@ -96,6 +124,14 @@ struct FallbackCounters
 {
     static inline std::atomic<long> faceRung1{0}, faceRung2{0}, faceRung3{0}, romCells{0},
         cellPos{0}, flagged{0}, cells{0};
+};
+
+// STUDY ONLY (exp/o4-ssi100): where the probe is (stage time, AMR offset of the current patch)
+struct SsiProbe
+{
+    static inline double time = -1.;
+    static inline int amrLo[3]{0, 0, 0}, physLo[3]{0, 0, 0};
+    static inline int printed = 0;
 };
 
 inline double vanLeerHalfSlope(double const um, double const u, double const up)
