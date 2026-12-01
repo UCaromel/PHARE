@@ -4,7 +4,6 @@ project(phare_core)
 set( SOURCES_INC
      data/electromag/electromag.hpp
      data/field/field.hpp
-     data/field/field_scratch.hpp
      data/field/field_traits.hpp
      data/field/recentered_field.hpp
      data/grid/gridlayoutdefs.hpp
@@ -63,11 +62,12 @@ set( SOURCES_INC
      utilities/partitionner/partitionner.hpp
      utilities/point/point.hpp
      utilities/range/range.hpp
+     utilities/scratch.hpp
      utilities/types.hpp
    )
 
 set( SOURCES_CPP
-     data/field/field_scratch.cpp
+     utilities/scratch.cpp
      data/ions/particle_initializers/maxwellian_particle_initializer.cpp
     )
 

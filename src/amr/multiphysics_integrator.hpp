@@ -12,6 +12,7 @@
 #include "amr/tagging/tagger.hpp"
 
 #include "core/logger.hpp"
+#include "core/utilities/scratch.hpp"
 #include "core/utilities/algorithm.hpp"
 
 #include "load_balancing/load_balancer_manager.hpp"
@@ -372,6 +373,8 @@ namespace solver
             // recursive coarse interpolation. Each messenger works out what is stale.
             for (auto ilvl = 0; ilvl <= hierarchy->getFinestLevelNumber(); ++ilvl)
                 getMessengerWithCoarser_(ilvl).onHierarchyChanged(hierarchy, ilvl);
+
+            core::clean_scratch();
         }
 
 
