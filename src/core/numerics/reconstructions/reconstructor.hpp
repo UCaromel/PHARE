@@ -310,6 +310,94 @@ public:
         }
     }
 
+    // STUDY ONLY (exp/o4-ssi100): PHARE_SSI_MODE weights of the current cell (set by ladder_)
+    struct SsiW
+    {
+        Betas_t wL{}, wR{};
+        bool ownL = false, ownR = false;
+        int leadL = -1, leadR = -1;
+        double sumL = 1., sumR = 1.;
+    };
+    static inline SsiW const* curW_ = nullptr;
+
+    // p = 1 Z weights of a variable from its normalised betas, floored at round-off (1e-28)
+    static Betas_t zw1_(Betas_t b, double const d0, double const d1, double const d2,
+                        double const floor_ = 1.e-28)
+    {
+        static constexpr double eps = 1.e-40;
+        for (auto& x : b)
+            x = std::max(x, floor_);
+        auto const t  = std::abs(b[0] - b[2]);
+        auto const a0 = d0 * (1. + t / (b[0] + eps)), a1 = d1 * (1. + t / (b[1] + eps)),
+                   a2 = d2 * (1. + t / (b[2] + eps));
+        auto const s_ = a0 + a1 + a2;
+        return {a0 / s_, a1 / s_, a2 / s_};
+    }
+
+    // combine the variables' own weights for one face (linear weights d); returns false on a
+    // min-weight conflict (the face then keeps each variable's own weights)
+    static bool ssiCombine_(std::array<Betas_t, 8> const& vb, double const d0, double const d1,
+                            double const d2, int const mode, Betas_t& w, int& lead, double& sum)
+    {
+        Betas_t const d{d0, d1, d2};
+        lead = -1;
+        sum  = 1.;
+        double fl = 1.e-28; // PHARE_SSI_RELFLOOR: relative to the largest normalised beta
+        if (auto const rf = FallbackKnobs::get().relFloor; rf > 0.)
+        {
+            double bmax = 0.;
+            for (auto const& b : vb)
+                for (auto x : b)
+                    bmax = std::max(bmax, x);
+            fl = std::max(fl, rf * bmax);
+        }
+        if (mode == 1) // leader: largest suppression 1 - min_k w_k / d_k
+        {
+            double best = -1.;
+            for (std::size_t v = 0; v < 8; ++v)
+            {
+                if (vb[v][0] < 0.)
+                    continue;
+                auto const wv = zw1_(vb[v], d0, d1, d2, fl);
+                double m      = 1e300;
+                for (std::size_t k = 0; k < 3; ++k)
+                    m = std::min(m, wv[k] / d[k]);
+                if (1. - m > best)
+                {
+                    best = 1. - m;
+                    w    = wv;
+                    lead = static_cast<int>(v);
+                }
+            }
+            return lead >= 0;
+        }
+        Betas_t m{1e300, 1e300, 1e300};
+        for (std::size_t v = 0; v < 8; ++v)
+        {
+            if (vb[v][0] < 0.)
+                continue;
+            auto const wv = zw1_(vb[v], d0, d1, d2, fl);
+            for (std::size_t k = 0; k < 3; ++k)
+                m[k] = std::min(m[k], wv[k]);
+        }
+        sum = m[0] + m[1] + m[2];
+        if (!(sum >= FallbackKnobs::get().mThr))
+            return false;
+        w = {m[0] / sum, m[1] / sum, m[2] / sum};
+        return true;
+    }
+
+    template<auto direction>
+    static SsiW ssiModeWeights_(auto const& S, Index_t const& c)
+    {
+        auto const& fk = FallbackKnobs::get();
+        auto const vb  = ssiVarBetas_<direction>(S, c);
+        SsiW sw;
+        sw.ownL = !ssiCombine_(vb, 5. / 16., 5. / 8., 1. / 16., fk.ssiMode, sw.wL, sw.leadL, sw.sumL);
+        sw.ownR = !ssiCombine_(vb, 1. / 16., 5. / 8., 5. / 16., fk.ssiMode, sw.wR, sw.leadR, sw.sumR);
+        return sw;
+    }
+
     // (left face, right face) values of cell c for one variable at the given rung
     template<auto direction>
     static std::pair<double, double> faces_(Rung const r, St5 const& pv, St5 const& av,
@@ -318,6 +406,23 @@ public:
         switch (r)
         {
             case Rung::Base:
+                if (betas && curW_) // STUDY ONLY (exp/o4-ssi100): PHARE_SSI_MODE weights
+                {
+                    if constexpr (requires { Reconstruction::leftFaceW(0., 0., 0., 0., 0., {}); })
+                    {
+                        std::pair<double, double> own{0., 0.};
+                        if (curW_->ownL || curW_->ownR)
+                            own = baseFn();
+                        return {curW_->ownL ? own.first
+                                            : Reconstruction::leftFaceW(pv[0], pv[1], pv[2], pv[3],
+                                                                        pv[4], curW_->wL),
+                                curW_->ownR ? own.second
+                                            : Reconstruction::rightFaceW(pv[0], pv[1], pv[2],
+                                                                         pv[3], pv[4], curW_->wR)};
+                    }
+                    else
+                        throw std::runtime_error("PHARE_SSI_MODE: WENOZ only");
+                }
                 if (betas)
                 {
                     if constexpr (requires {
@@ -424,6 +529,62 @@ public:
         return std::make_pair(uL, uR);
     }
 
+    // STUDY ONLY (exp/o4-ssi100): PHARE_SSI_WATCH print for one cell and direction
+    template<auto direction>
+    static void ssiWatch_(auto const& S, Index_t const& c, auto const& st, SsiW const* sw)
+    {
+        if constexpr (!requires { Reconstruction::leftFaceW(0., 0., 0., 0., 0., {}); })
+            return;
+        else
+        {
+        auto const& fk = FallbackKnobs::get();
+        if (static_cast<int>(direction) != fk.watchDir || SsiProbe::time < fk.watchT0
+            || SsiProbe::time > fk.watchT1)
+            return;
+        int a[3]{0, 0, 0};
+        for (std::size_t d = 0; d < GridLayout::dimension; ++d)
+            a[d] = static_cast<int>(c[d]) - SsiProbe::physLo[d] + SsiProbe::amrLo[d];
+        if (a[0] != fk.watchI || a[1] != fk.watchJ)
+            return;
+        static char const* names[8] = {"rho", "P", "Bx", "By", "Bz", "Vx", "Vy", "Vz"};
+        auto const pP = st5_<direction>([&](auto const& i) { return S.P(i); }, c);
+        auto const pR = st5_<direction>([&](auto const& i) { return S.rho(i); }, c);
+        auto const vb = ssiVarBetas_<direction>(S, c);
+        auto const mb = ssiBetas_<direction>(S, c);
+        auto const wPort = zw1_(mb, 5. / 16., 5. / 8., 1. / 16.);
+        auto const wOwnP = zw1_(vb[1], 5. / 16., 5. / 8., 1. / 16.);
+        auto const port  = Reconstruction::leftFaceW(pP[0], pP[1], pP[2], pP[3], pP[4], wPort);
+        auto const ownP  = Reconstruction::leftFaceW(pP[0], pP[1], pP[2], pP[3], pP[4], wOwnP);
+        std::fprintf(stderr,
+                     "SSIWATCH t=%.8e stage=%ld cell=%d,%d dir=%d mode=%d leadL=%s ownL=%d sumL=%.4e "
+                     "wL=%.4e,%.4e,%.4e PL_mode=%.6e PL_port=%.6e PL_own=%.6e rhoL_mode=%.6e "
+                     "wPort=%.4e,%.4e,%.4e wOwnP=%.4e,%.4e,%.4e leadR=%s PR_mode=%.6e "
+                     "pvP=%.4e,%.4e,%.4e,%.4e,%.4e pvRho=%.4e,%.4e,%.4e,%.4e,%.4e\n",
+                     SsiProbe::time, SsiProbe::stage, a[0], a[1], fk.watchDir, fk.ssiMode,
+                     sw && sw->leadL >= 0 ? names[sw->leadL] : "-", sw ? int(sw->ownL) : -1,
+                     sw ? sw->sumL : -1., sw ? sw->wL[0] : -1., sw ? sw->wL[1] : -1.,
+                     sw ? sw->wL[2] : -1., st.first.P, port, ownP, st.first.rho, wPort[0],
+                     wPort[1], wPort[2], wOwnP[0], wOwnP[1], wOwnP[2],
+                     sw && sw->leadR >= 0 ? names[sw->leadR] : "-", st.second.P, pP[0], pP[1],
+                     pP[2], pP[3], pP[4], pR[0], pR[1], pR[2], pR[3], pR[4]);
+        // each variable's own left-face weights with the floor the mode uses
+        double bmax = 0.;
+        for (auto const& b : vb)
+            for (auto x : b)
+                bmax = std::max(bmax, x);
+        auto const fl = std::max(1.e-28, fk.relFloor * bmax);
+        std::fprintf(stderr, "SSIWATCHV t=%.8e cell=%d,%d floor=%.3e", SsiProbe::time, a[0], a[1], fl);
+        for (std::size_t v = 0; v < 8; ++v)
+            if (vb[v][0] >= 0.)
+            {
+                auto const w = zw1_(vb[v], 5. / 16., 5. / 8., 1. / 16., fl);
+                std::fprintf(stderr, " %s=%.4e,%.4e,%.4e|nb=%.3e,%.3e,%.3e", names[v], w[0], w[1],
+                             w[2], vb[v][0], vb[v][1], vb[v][2]);
+            }
+        std::fprintf(stderr, "\n");
+        }
+    }
+
     template<auto direction>
     static auto ladder_(auto const& S, Index_t const& c)
     {
@@ -471,7 +632,31 @@ public:
         auto const ok = [](auto const& st) {
             return st.first.rho > 0. && st.first.P > 0. && st.second.rho > 0. && st.second.P > 0.;
         };
+        SsiW sw;
+        if (bp && fk.ssiMode > 0) // STUDY ONLY (exp/o4-ssi100)
+        {
+            sw    = ssiModeWeights_<direction>(S, c);
+            curW_ = &sw;
+            if (fk.report)
+            {
+                for (auto const [ld, own, sm] :
+                     {std::tuple{sw.leadL, sw.ownL, sw.sumL}, std::tuple{sw.leadR, sw.ownR, sw.sumR}})
+                {
+                    ++FallbackCounters::modeFaces;
+                    if (fk.ssiMode == 1 && ld >= 0)
+                        ++FallbackCounters::lead[ld];
+                    if (fk.ssiMode == 2)
+                    {
+                        FallbackCounters::conflict += own;
+                        ++FallbackCounters::msum[sm < .01 ? 0 : sm < .05 ? 1 : sm < .1 ? 2 : sm < .2 ? 3 : 4];
+                    }
+                }
+            }
+        }
         auto st      = cellFaceStates_<direction>(S, c, rungs[0], bp);
+        if (fk.watch && bp)
+            ssiWatch_<direction>(S, c, st, curW_);
+        curW_ = nullptr;
         if (fk.probe > 0 && !ok(st))
             ssiProbe_<direction>(S, c, st, bp);
         auto const undershoot = [&](auto const& s_) { // FIX=3: below both cells adjacent to a face

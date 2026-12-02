@@ -298,6 +298,29 @@ private:
                 return left ? st[2] + h : st[2] - h;
             }
             if constexpr (requires { Reconstruction_t::leftFaceShared(0., 0., 0., 0., 0., {}); })
+                if (fk.ssiUct && fk.ssiMode > 0) // STUDY ONLY (exp/o4-ssi100): leader / min-weight
+                {
+                    auto const v0 = Rc::template ssiVarBetas_<dir>(S, c0);
+                    auto const v1 = Rc::template ssiVarBetas_<dir>(S, f);
+                    std::array<std::array<double, 3>, 8> va;
+                    for (std::size_t v = 0; v < 8; ++v)
+                        for (std::size_t k = 0; k < 3; ++k)
+                            va[v][k] = 0.5 * (v0[v][k] + v1[v][k]); // unused stay -1
+                    std::array<double, 3> w;
+                    int lead;
+                    double sum;
+                    bool const okW = left ? Rc::ssiCombine_(va, 1. / 16., 5. / 8., 5. / 16.,
+                                                            fk.ssiMode, w, lead, sum)
+                                          : Rc::ssiCombine_(va, 5. / 16., 5. / 8., 1. / 16.,
+                                                            fk.ssiMode, w, lead, sum);
+                    if (okW)
+                        return left ? Reconstruction_t::rightFaceW(st[0], st[1], st[2], st[3],
+                                                                   st[4], w)
+                                    : Reconstruction_t::leftFaceW(st[0], st[1], st[2], st[3],
+                                                                  st[4], w);
+                    auto const r = Reconstruction_t::template reconstruct<dir>(F, idx);
+                    return left ? r.first : r.second;
+                }
                 if (fk.ssiUct)
                 {
                     auto const b0 = Rc::template ssiBetas_<dir>(S, c0);

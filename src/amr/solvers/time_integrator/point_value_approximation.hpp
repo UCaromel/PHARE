@@ -112,6 +112,15 @@ public:
                          C::cells.exchange(0), C::flagged.exchange(0),
                          C::romCells.exchange(0), C::cellPos.exchange(0), C::faceRung1.exchange(0),
                          C::faceRung2.exchange(0), C::faceRung3.exchange(0), C::ssiFix.exchange(0));
+            if (fk.ssiMode > 0) // STUDY ONLY (exp/o4-ssi100)
+                std::fprintf(stderr,
+                             "SSIMODE t=%.6e faces=%ld lead=%ld,%ld,%ld,%ld,%ld conflict=%ld "
+                             "msum=%ld,%ld,%ld,%ld,%ld\n",
+                             time, C::modeFaces.exchange(0), C::lead[0].exchange(0),
+                             C::lead[1].exchange(0), C::lead[2].exchange(0), C::lead[3].exchange(0),
+                             C::lead[4].exchange(0), C::conflict.exchange(0), C::msum[0].exchange(0),
+                             C::msum[1].exchange(0), C::msum[2].exchange(0), C::msum[3].exchange(0),
+                             C::msum[4].exchange(0));
         }
         if ((fk.any || fk.cellPos || fk.nodetect) && !limiter_.enabled())
             throw std::runtime_error("PHARE_FB_*: needs a conversion_limiter (use PHARE_FB_NODETECT=1)");

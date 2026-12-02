@@ -55,10 +55,24 @@
 //  PHARE_SSI_FIX=2       the same, only rho and P switch to their own weights (V, B stay shared)
 //  PHARE_SSI_FIX=3       as 2, triggered when a shared rho or P face value of the cell is below both cell
 //                        point values adjacent to that face (a new undershoot), not only when <= 0
+//  PHARE_SSI_MODE=L|M    how the shared weights are built (default: max of the betas, the port):
+//                        L "leader": per face, each variable's own Z weights from its normalised betas
+//                          (floored at 1e-28, so a round-off-level variable has linear weights); the
+//                          variable with the largest suppression 1 - min_k w_k/d_k leads; all variables
+//                          take its weights
+//                        M "min-weight": w_k = min over variables of w_k^v, renormalised; if that sum is
+//                          below PHARE_SSI_MTHR (default 0.1), every variable takes its own weights there
+//  PHARE_SSI_RELFLOOR=<delta>  L/M: each variable's normalised betas are floored at
+//                        max(1e-28, delta * the largest normalised beta of all variables of the cell /
+//                        face), so a variable with a small-amplitude feature cannot look selective
+//                        (Z weights are scale-free); default 0 = round-off floor only
+//  PHARE_SSI_WATCH=i,j,dir,t0,t1  print the weights and P / rho face values (mode, max-betas port, own)
+//                        of AMR cell (i,j) along dir (0 x, 1 y) for stage times in [t0, t1]
 //  PHARE_SSI_OWN=p|rp    a priori: P (p) or rho and P (rp) always reconstructed with their own weights;
 //                        their betas still enter the shared max of the other variables
 
 #include <atomic>
+#include <cstdio>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -79,6 +93,11 @@ struct FallbackKnobs
     // STUDY ONLY (exp/o4-ssi100)
     int probe = 0, ssiBproj = 4, ssiZp = 1, ssiFix = 0;
     bool ssiAvg = false, ownP = false, ownRho = false;
+    int ssiMode = 0; // 0 max betas (port), 1 leader, 2 min-weight
+    double mThr = 0.1, relFloor = 0.;
+    bool watch = false;
+    int watchI = 0, watchJ = 0, watchDir = 0;
+    double watchT0 = 0., watchT1 = 0.;
     bool ssiR = true, ssiP = true, ssiB = true, ssiV = false;
 
     bool rom() const { return romEta > 0.; }
@@ -112,6 +131,18 @@ struct FallbackKnobs
             if (auto const v = val("PHARE_SSI_ZP"); !v.empty())
                 k.ssiZp = std::stoi(v);
             k.ssiAvg = val("PHARE_SSI_AVG") == "1";
+            if (auto const v = val("PHARE_SSI_MODE"); !v.empty())
+                k.ssiMode = v == "L" ? 1 : (v == "M" ? 2 : 0);
+            if (auto const v = val("PHARE_SSI_RELFLOOR"); !v.empty())
+                k.relFloor = std::stod(v);
+            if (auto const v = val("PHARE_SSI_MTHR"); !v.empty())
+                k.mThr = std::stod(v);
+            if (auto const v = val("PHARE_SSI_WATCH"); !v.empty())
+            {
+                k.watch = std::sscanf(v.c_str(), "%d,%d,%d,%lf,%lf", &k.watchI, &k.watchJ,
+                                      &k.watchDir, &k.watchT0, &k.watchT1)
+                          == 5;
+            }
             if (auto const v = val("PHARE_SSI_OWN"); !v.empty())
             {
                 k.ownP   = v.find('p') != std::string::npos;
@@ -138,6 +169,9 @@ struct FallbackCounters
 {
     static inline std::atomic<long> faceRung1{0}, faceRung2{0}, faceRung3{0}, romCells{0},
         cellPos{0}, flagged{0}, cells{0}, ssiFix{0};
+    // exp/o4-ssi100 modes: faces per leading variable (rho P Bx By Bz Vx Vy Vz), faces in conflict
+    // (min-weight), faces with sum of min weights in [0,.01) [.01,.05) [.05,.1) [.1,.2) [.2,1]
+    static inline std::atomic<long> lead[8]{}, conflict{0}, msum[5]{}, modeFaces{0};
 };
 
 // STUDY ONLY (exp/o4-ssi100): where the probe is (stage time, AMR offset of the current patch)

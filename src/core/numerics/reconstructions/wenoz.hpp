@@ -142,6 +142,22 @@ public:
         }
     }
 
+    // STUDY ONLY (exp/o4-ssi100): the same face values with given weights (point values only)
+    static double leftFaceW(double const ull, double const ul, double const u, double const ur,
+                            double const urr, Betas const& w)
+    {
+        return w[0] * ((3. / 8.) * u + (6. / 8.) * ul - (1. / 8.) * ull)
+               + w[1] * (-(1. / 8.) * ur + (6. / 8.) * u + (3. / 8.) * ul)
+               + w[2] * ((3. / 8.) * urr - (10. / 8.) * ur + (15. / 8.) * u);
+    }
+    static double rightFaceW(double const ull, double const ul, double const u, double const ur,
+                             double const urr, Betas const& w)
+    {
+        return w[0] * ((3. / 8.) * ull - (10. / 8.) * ul + (15. / 8.) * u)
+               + w[1] * (-(1. / 8.) * ul + (6. / 8.) * u + (3. / 8.) * ur)
+               + w[2] * ((3. / 8.) * u + (6. / 8.) * ur - (1. / 8.) * urr);
+    }
+
     static double rightFaceShared(double const ull, double const ul, double const u,
                                   double const ur, double const urr, Betas const& b)
     {

@@ -104,7 +104,7 @@ public:
 
         constexpr auto num_directions = std::tuple_size_v<std::decay_t<decltype(directions)>>;
 
-        if (FallbackKnobs::get().probe > 0) // STUDY ONLY (exp/o4-ssi100): probe location
+        if (FallbackKnobs::get().probe > 0 || FallbackKnobs::get().watch) // STUDY ONLY (exp/o4-ssi100): probe location
         {
             auto const amr = layout_.AMRBox();
             for (std::size_t d = 0; d < dimension; ++d)
