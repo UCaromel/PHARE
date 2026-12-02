@@ -222,6 +222,7 @@ private:
             long cells = 0, flagged = 0;
             double minP = 1e300, minRho = 1e300;
             int wFlag[4] = {-1, -1, -1, -1}, wBox[4] = {-1, -1, -1, -1};
+            int minPi = -1, minPj = -1;
             int const ln = level.getLevelNumber();
             auto& rm     = *model.resourcesManager;
             auto& pv     = pointValues_;
@@ -235,6 +236,11 @@ private:
                     core::MeshIndex<dim> const idx{args...};
                     ++cells;
                     flagged += limiter_.enabled() && pv.troubled(idx) > 0.;
+                    if (static_cast<double>(pv.P(idx)) < minP) // exp/o4-ssi100: where
+                    {
+                        minPi = static_cast<int>(idx[0]) - static_cast<int>(lo0) + amr.lower[0];
+                        minPj = static_cast<int>(idx[1]) - static_cast<int>(lo1) + amr.lower[1];
+                    }
                     minP   = std::min(minP, static_cast<double>(pv.P(idx)));
                     minRho = std::min(minRho, static_cast<double>(pv.rho(idx)));
                     if (ln != 0)
@@ -260,9 +266,9 @@ private:
             }
             std::fprintf(stderr,
                          "DRPROBE t=%.8e L=%d cells=%ld flagged=%ld minPpv=%.6e minRhopv=%.6e "
-                         "w=%d,%d,%d,%d box=%d,%d,%d,%d\n",
+                         "w=%d,%d,%d,%d box=%d,%d,%d,%d minPat=%d,%d\n",
                          time, ln, cells, flagged, minP, minRho, wFlag[0], wFlag[1], wFlag[2],
-                         wFlag[3], wBox[0], wBox[1], wBox[2], wBox[3]);
+                         wFlag[3], wBox[0], wBox[1], wBox[2], wBox[3], minPi, minPj);
         }
     }
 
