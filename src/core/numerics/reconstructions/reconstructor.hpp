@@ -359,12 +359,16 @@ public:
                 if (vb[v][0] < 0.)
                     continue;
                 auto const wv = zw1_(vb[v], d0, d1, d2, fl);
-                double m      = 1e300;
+                double m      = 1e300, mx = 0.;
                 for (std::size_t k = 0; k < 3; ++k)
-                    m = std::min(m, wv[k] / d[k]);
-                if (1. - m > best)
                 {
-                    best = 1. - m;
+                    m  = std::min(m, wv[k] / d[k]);
+                    mx = std::max(mx, wv[k]);
+                }
+                auto const sel = FallbackKnobs::get().lMeasMax ? mx : 1. - m;
+                if (sel > best)
+                {
+                    best = sel;
                     w    = wv;
                     lead = static_cast<int>(v);
                 }

@@ -62,6 +62,7 @@
 //                          take its weights
 //                        M "min-weight": w_k = min over variables of w_k^v, renormalised; if that sum is
 //                          below PHARE_SSI_MTHR (default 0.1), every variable takes its own weights there
+//  PHARE_SSI_LMEAS=max   L: selectivity = max_k w_k instead of 1 - min_k w_k/d_k
 //  PHARE_SSI_RELFLOOR=<delta>  L/M: each variable's normalised betas are floored at
 //                        max(1e-28, delta * the largest normalised beta of all variables of the cell /
 //                        face), so a variable with a small-amplitude feature cannot look selective
@@ -95,6 +96,7 @@ struct FallbackKnobs
     bool ssiAvg = false, ownP = false, ownRho = false;
     int ssiMode = 0; // 0 max betas (port), 1 leader, 2 min-weight
     double mThr = 0.1, relFloor = 0.;
+    bool lMeasMax = false;
     bool watch = false;
     int watchI = 0, watchJ = 0, watchDir = 0;
     double watchT0 = 0., watchT1 = 0.;
@@ -133,6 +135,7 @@ struct FallbackKnobs
             k.ssiAvg = val("PHARE_SSI_AVG") == "1";
             if (auto const v = val("PHARE_SSI_MODE"); !v.empty())
                 k.ssiMode = v == "L" ? 1 : (v == "M" ? 2 : 0);
+            k.lMeasMax = val("PHARE_SSI_LMEAS") == "max";
             if (auto const v = val("PHARE_SSI_RELFLOOR"); !v.empty())
                 k.relFloor = std::stod(v);
             if (auto const v = val("PHARE_SSI_MTHR"); !v.empty())
