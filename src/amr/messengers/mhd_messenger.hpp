@@ -100,12 +100,12 @@ namespace amr
             resourcesManager_->registerResources(syncRho_);
             resourcesManager_->registerResources(syncRhoV_);
             resourcesManager_->registerResources(syncEtot1_);
-            resourcesManager_->registerResources(syncBlocked_);
+            resourcesManager_->registerResources(syncActive_);
 
             conservedSynchronizers_.add(syncRho_.name(), conservativeCellCoarseningOp_, "rho");
             conservedSynchronizers_.add(syncRhoV_.name(), conservativeVecCellCoarseningOp_, "rhoV");
             conservedSynchronizers_.add(syncEtot1_.name(), conservativeCellCoarseningOp_, "Etot1");
-            blockedSynchronizers_.add(syncBlocked_.name(), maxCellCoarseningOp_, "blocked");
+            activeSynchronizers_.add(syncActive_.name(), conservativeCellCoarseningOp_, "active");
 
             // also magnetic fluxes ? or should we use static refiners instead ?
         }
@@ -124,7 +124,7 @@ namespace amr
             resourcesManager_->allocate(syncRho_, patch, allocateTime);
             resourcesManager_->allocate(syncRhoV_, patch, allocateTime);
             resourcesManager_->allocate(syncEtot1_, patch, allocateTime);
-            resourcesManager_->allocate(syncBlocked_, patch, allocateTime);
+            resourcesManager_->allocate(syncActive_, patch, allocateTime);
         }
 
 
@@ -432,52 +432,58 @@ namespace amr
             double constexpr notCovered = -1.;
 
             for (auto& patch :
-                 rm.enumerate(fineLevel, state, syncRho_, syncRhoV_, syncEtot1_, syncBlocked_))
+                 rm.enumerate(fineLevel, state, syncRho_, syncRhoV_, syncEtot1_, syncActive_))
             {
                 auto const layout = layoutFromPatch<GridLayoutT>(*patch);
                 syncRho_.copyData(state.rho);
                 syncRhoV_.copyData(state.rhoV);
                 syncEtot1_.copyData(state.Etot1);
-                layout.evalOnGhostBox(syncBlocked_,
-                                      [&](auto&... args) { syncBlocked_(args...) = 0.; });
+                layout.evalOnGhostBox(syncActive_,
+                                      [&](auto&... args) { syncActive_(args...) = 1.; });
             }
 
             if (hasBody)
             {
                 auto& ibm = *mhdModel.innerBoundaryManager;
-                for (auto& patch : rm.enumerate(fineLevel, syncBlocked_, ibm))
+                for (auto& patch :
+                     rm.enumerate(fineLevel, syncRho_, syncRhoV_, syncEtot1_, syncActive_, ibm))
                 {
                     auto const layout      = layoutFromPatch<GridLayoutT>(*patch);
                     auto const& cellStatus = ibm.getMeshData().cellStatusField();
-                    layout.evalOnGhostBox(syncBlocked_, [&](auto&... args) {
-                        syncBlocked_(args...)
-                            = cellStatus(args...) == core::toDouble(core::ElemStatus::Inactive)
-                                  ? 1.
-                                  : 0.;
+                    layout.evalOnGhostBox(syncActive_, [&](auto&... args) {
+                        if (cellStatus(args...) != core::toDouble(core::ElemStatus::Inactive))
+                            return;
+                        syncActive_(args...) = 0.;
+                        syncRho_(args...)    = 0.;
+                        syncEtot1_(args...)  = 0.;
+                        for (auto const c :
+                             {core::Component::X, core::Component::Y, core::Component::Z})
+                            syncRhoV_(c)(args...) = 0.;
                     });
                 }
             }
 
-            for (auto& patch : rm.enumerate(coarseLevel, syncBlocked_))
+            for (auto& patch : rm.enumerate(coarseLevel, syncActive_))
             {
                 auto const layout = layoutFromPatch<GridLayoutT>(*patch);
-                layout.evalOnGhostBox(syncBlocked_,
-                                      [&](auto&... args) { syncBlocked_(args...) = notCovered; });
+                layout.evalOnGhostBox(syncActive_,
+                                      [&](auto&... args) { syncActive_(args...) = notCovered; });
             }
 
             conservedSynchronizers_.sync(fineNumber);
-            blockedSynchronizers_.sync(fineNumber);
+            activeSynchronizers_.sync(fineNumber);
 
             auto copyCovered = [&](auto const& layout, auto&& coarseEvolved) {
                 layout.evalOnBox(state.rho, [&](auto&... args) {
                     core::MeshIndex<dimension> const idx{args...};
-                    if (syncBlocked_(idx) != 0. or !coarseEvolved(idx))
+                    auto const fraction = syncActive_(idx);
+                    if (fraction <= 0. or !coarseEvolved(idx))
                         return;
-                    state.rho(idx)   = syncRho_(idx);
-                    state.Etot1(idx) = syncEtot1_(idx);
+                    state.rho(idx)   = syncRho_(idx) / fraction;
+                    state.Etot1(idx) = syncEtot1_(idx) / fraction;
                     for (auto const c :
                          {core::Component::X, core::Component::Y, core::Component::Z})
-                        state.rhoV(c)(idx) = syncRhoV_(c)(idx);
+                        state.rhoV(c)(idx) = syncRhoV_(c)(idx) / fraction;
                 });
             };
 
@@ -485,7 +491,7 @@ namespace amr
             {
                 auto& ibm = *mhdModel.innerBoundaryManager;
                 for (auto& patch : rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_,
-                                                syncBlocked_, ibm))
+                                                syncActive_, ibm))
                 {
                     auto const& cellStatus = ibm.getMeshData().cellStatusField();
                     copyCovered(layoutFromPatch<GridLayoutT>(*patch),
@@ -493,8 +499,8 @@ namespace amr
                 }
             }
             else
-                for (auto& patch : rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_,
-                                                syncBlocked_))
+                for (auto& patch :
+                     rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_, syncActive_))
                     copyCovered(layoutFromPatch<GridLayoutT>(*patch),
                                 [](auto const&) { return true; });
 
@@ -625,7 +631,7 @@ namespace amr
 
             forEachGhostFieldPool_([&](auto& pool) { pool.registerLevel(hierarchy, level); });
             conservedSynchronizers_.registerLevel(hierarchy, level);
-            blockedSynchronizers_.registerLevel(hierarchy, level);
+            activeSynchronizers_.registerLevel(hierarchy, level);
 
             // refluxing
             auto const& coarseLevel       = hierarchy->getPatchLevel(levelNumber - 1);
@@ -667,7 +673,7 @@ namespace amr
         {
             forEachGhostFieldPool_([&](auto& pool) { pool.removeLevel(levelNumber); });
             conservedSynchronizers_.removeLevel(levelNumber);
-            blockedSynchronizers_.removeLevel(levelNumber);
+            activeSynchronizers_.removeLevel(levelNumber);
             refluxSchedules_.erase(levelNumber);
         }
 
@@ -997,7 +1003,7 @@ namespace amr
         FieldT syncRho_{stratName + "syncRho", core::MHDQuantity::Scalar::rho};
         VecFieldT syncRhoV_{stratName + "syncRhoV", core::MHDQuantity::Vector::rhoV};
         FieldT syncEtot1_{stratName + "syncEtot1", core::MHDQuantity::Scalar::Etot1};
-        FieldT syncBlocked_{stratName + "syncBlocked", core::MHDQuantity::Scalar::rho};
+        FieldT syncActive_{stratName + "syncActive", core::MHDQuantity::Scalar::rho};
         hierarchy_ptr hierarchy_;
 
         VecFieldT Bold_{BOldName, core::MHDQuantity::Vector::B1};
@@ -1083,7 +1089,7 @@ namespace amr
 
         SynchronizerPool<rm_t> electroSynchronizers_{resourcesManager_};
         SynchronizerPool<rm_t> conservedSynchronizers_{resourcesManager_};
-        SynchronizerPool<rm_t> blockedSynchronizers_{resourcesManager_};
+        SynchronizerPool<rm_t> activeSynchronizers_{resourcesManager_};
 
         // built in the ctor body (makeRefineOperators_) from the runtime kernels.
         RefOp_ptr mhdFluxRefineOp_;
@@ -1119,8 +1125,6 @@ namespace amr
             std::make_shared<FieldCoarseningOp<ConservativeCellCoarsener<dimension>>>()};
         CoarsenOp_ptr conservativeVecCellCoarseningOp_{
             std::make_shared<VecFieldCoarsenOp<ConservativeCellCoarsener<dimension>>>()};
-        CoarsenOp_ptr maxCellCoarseningOp_{
-            std::make_shared<FieldCoarseningOp<MaxCellCoarsener<dimension>>>()};
 
         static bool isEvolved_(double const status)
         {

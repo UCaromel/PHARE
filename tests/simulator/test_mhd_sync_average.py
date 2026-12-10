@@ -118,10 +118,40 @@ def level_arrays(h5, key, time):
     return arrays
 
 
-def fine_mean(fine):
-    return 0.25 * (
-        fine[0::2, 0::2] + fine[1::2, 0::2] + fine[0::2, 1::2] + fine[1::2, 1::2]
-    )
+def children(a):
+    return a[0::2, 0::2] + a[1::2, 0::2] + a[0::2, 1::2] + a[1::2, 1::2]
+
+
+def cell_status(n, d):
+    node_x = np.arange(n[0] + 1) * d[0]
+    node_y = np.arange(n[1] + 1) * d[1]
+    NX, NY = np.meshgrid(node_x, node_y, indexing="ij")
+    phi = np.sqrt((NX - center[0]) ** 2 + (NY - center[1]) ** 2) - radius
+    corners = (phi[:-1, :-1], phi[1:, :-1], phi[:-1, 1:], phi[1:, 1:])
+    phi_max, phi_min = np.maximum.reduce(corners), np.minimum.reduce(corners)
+    CX, CY = np.meshgrid(node_x[:-1] + d[0] / 2, node_y[:-1] + d[1] / 2, indexing="ij")
+    phi_center = np.sqrt((CX - center[0]) ** 2 + (CY - center[1]) ** 2) - radius
+    eps = 1e-6 * min(d)
+    cut = (phi_max >= -eps) & (phi_min <= eps)
+    inactive = ~cut & (phi_center < -eps)
+    ghost = np.zeros_like(cut)
+    for _ in range(1 if radius < 3.5 * min(d) else 2):
+        reached = cut | ghost
+        grown = reached.copy()
+        grown[1:, :] |= reached[:-1, :]
+        grown[:-1, :] |= reached[1:, :]
+        grown[:, 1:] |= reached[:, :-1]
+        grown[:, :-1] |= reached[:, 1:]
+        ghost |= grown & inactive
+    return {"cut": cut, "ghost": ghost, "inactive": inactive & ~ghost}
+
+
+def active_mean(fine, active):
+    count = children(active.astype(float))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(
+            count > 0, children(np.where(active, fine, 0.0)) / count, np.nan
+        )
 
 
 class MHDSyncAverageTest(SimulatorTest):
@@ -146,18 +176,19 @@ class MHDSyncAverageTest(SimulatorTest):
             raise error if error is not None else RuntimeError("check failed on rank 0")
 
     def _check(self, diag_dir, with_body):
-        node_x = np.arange(cells[0] + 1) * dl[0]
-        node_y = np.arange(cells[1] + 1) * dl[1]
-        NX, NY = np.meshgrid(node_x, node_y, indexing="ij")
-        phi = np.sqrt((NX - center[0]) ** 2 + (NY - center[1]) ** 2) - radius
-        corners = (phi[:-1, :-1], phi[1:, :-1], phi[:-1, 1:], phi[1:, 1:])
-        phi_min = np.minimum.reduce(corners)
-        phi_max = np.maximum.reduce(corners)
-        evolved = phi_max > 0
-        cut = evolved & (phi_min <= 0)
+        coarse_status = cell_status(cells, dl)
+        evolved = ~(coarse_status["ghost"] | coarse_status["inactive"])
+        cut = coarse_status["cut"]
+        fine_cells = tuple(2 * c for c in cells)
+        fine_status = cell_status(fine_cells, tuple(d / 2 for d in dl))
+        fine_active = (
+            ~fine_status["inactive"] if with_body else np.ones(fine_cells, dtype=bool)
+        )
+        ghost_children = children(fine_status["ghost"].astype(int)) > 0
 
         compared = 0
         compared_cut = 0
+        compared_ghost = 0
         for time in timestamps[1:]:
             for qty, keys in (
                 ("rho", ["mhdRho"]),
@@ -170,7 +201,7 @@ class MHDSyncAverageTest(SimulatorTest):
                     )
                     self.assertEqual(len(levels), 3)
                     rtol = 1e-6 if levels["fp32"] else 1e-10
-                    coarse, mean = levels[0], fine_mean(levels[1])
+                    coarse, mean = levels[0], active_mean(levels[1], fine_active)
                     covered = np.isfinite(mean)
                     if with_body:
                         covered &= evolved
@@ -185,6 +216,7 @@ class MHDSyncAverageTest(SimulatorTest):
                     compared += covered.sum()
                     if with_body:
                         compared_cut += (covered & cut).sum()
+                        compared_ghost += (covered & ghost_children).sum()
 
             P = level_arrays(os.path.join(diag_dir, "mhd_P.h5"), "mhdP", time)[0]
             self.assertTrue(np.all(np.isfinite(P)))
@@ -196,6 +228,7 @@ class MHDSyncAverageTest(SimulatorTest):
         self.assertGreater(compared, 0)
         if with_body:
             self.assertGreater(compared_cut, 0)
+            self.assertGreater(compared_ghost, 0)
 
     def test_covered_coarse_cells_are_fine_averages(self):
         self._run_and_check(with_body=False)
