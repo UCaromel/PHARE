@@ -34,6 +34,9 @@ def parse_args(argv):
         default="TVDRK2",
     )
     parser.add_argument("--rotating-field", action="store_true")
+    parser.add_argument(
+        "--refinement-limiter", choices=("none", "minmod", "mc_gate"), default="none"
+    )
     args, _ = parser.parse_known_args(argv)
     args.external_field = args.external_field or args.levels > 1 or args.field_aligned
     return args
@@ -77,6 +80,7 @@ variant = "_".join(
         ("decomposition", ARGS.compare_decomposition),
         ("rotating", ARGS.rotating_field),
         (ARGS.integrator.lower(), ARGS.integrator != "TVDRK2"),
+        (ARGS.refinement_limiter, ARGS.refinement_limiter != "none"),
     )
     if on
 )
@@ -123,6 +127,8 @@ def config(restart=None, out_dir=None, largest_patch_size=None):
         kwargs["tagging_threshold"] = 0.1
     if restart is not None:
         kwargs["restart_options"] = restart
+    if ARGS.refinement_limiter != "none":
+        kwargs["refinement_limiter"] = ARGS.refinement_limiter
 
     reconstruction, limiter, hall = (
         ("WENOZ", "None", True)
