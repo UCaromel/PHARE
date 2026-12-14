@@ -5,8 +5,12 @@
 #include "core/def.hpp"
 #include "core/data/grid/gridlayoutdefs.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
+#include "core/inner_boundary/inner_boundary_defs.hpp"
 #include "core/models/quantities/mhd_quantities.hpp"
 #include "core/numerics/ohm/ohm.hpp"
+#include "core/numerics/reconstructions/constant.hpp"
+#include "core/numerics/reconstructions/linear.hpp"
+#include "core/numerics/slope_limiters/van_leer.hpp"
 #include "core/utilities/index/index.hpp"
 
 #include "core/data/ndarray/ndarray_vector.hpp"
@@ -69,7 +73,166 @@ public:
         }
     }
 
+    void degrade_E_near_inner_boundary(auto& ct_state, auto const& non_ideal_electric_state,
+                                       auto& mhd_state, auto const& B0, auto const& meshData,
+                                       NearBodyScheme const scheme) const
+    {
+        if (scheme == NearBodyScheme::FirstOrder)
+            recompute_listed_E_<ConstantReconstruction<GridLayout>>(
+                ct_state, non_ideal_electric_state, mhd_state, B0, meshData, false);
+        else if (scheme == NearBodyScheme::SecondOrder)
+            recompute_listed_E_<LinearReconstruction<GridLayout, VanLeerLimiter>>(
+                ct_state, non_ideal_electric_state, mhd_state, B0, meshData,
+                non_ideal_electric_state.active());
+    }
+
 private:
+    bool inDomainBox_(auto const& field, auto const& idx) const
+    {
+        for (std::size_t d = 0; d < dimension; ++d)
+        {
+            auto const dir = static_cast<Direction>(d);
+            if (idx[d] < layout_.physicalStartIndex(field, dir)
+                or idx[d] > layout_.physicalEndIndex(field, dir))
+                return false;
+        }
+        return true;
+    }
+
+    template<typename Rec>
+    void recompute_listed_E_(auto& ct_state, auto const& non_ideal_electric_state, auto& mhd_state,
+                             auto const& B0, auto const& meshData, bool const addNonIdeal) const
+    {
+        auto& E        = mhd_state.E;
+        auto const& B1 = mhd_state.B1;
+
+        for_N<3>([&](auto ic) {
+            constexpr std::size_t c  = ic();
+            constexpr auto component = static_cast<Component>(c);
+            auto& Ec                 = E[component];
+
+            for (auto const& elem :
+                 meshData.getDegradedElemsFromCentering(layout_.centering(Ec.physicalQuantity())))
+            {
+                MeshIndex<dimension> const idx = elem.index.template as<std::size_t>();
+                Ec(idx)                        = edge_value_<c, Rec>(ct_state, B1, B0, idx);
+                if (addNonIdeal and inDomainBox_(Ec, idx))
+                    Ec(idx) += non_ideal_electric_state.E()[component](idx);
+            }
+        });
+    }
+
+    template<std::size_t c, typename Rec>
+    double edge_value_(auto const& ct_state, auto const& B, auto const& B0,
+                       MeshIndex<dimension> const& idx) const
+    {
+        constexpr auto d1   = static_cast<Direction>((c + 1) % 3);
+        constexpr auto d2   = static_cast<Direction>((c + 2) % 3);
+        constexpr bool has1 = (c + 1) % 3 < dimension;
+        constexpr bool has2 = (c + 2) % 3 < dimension;
+
+        if constexpr (has1 && has2)
+            return two_direction_point_<d1, d2, Rec>(ct_state, B, B0, idx);
+        else if constexpr (has1 || has2)
+        {
+            constexpr auto d = has1 ? d1 : d2;
+            constexpr auto e = has1 ? d2 : d1;
+            return one_direction_point_<d, e, Rec>(ct_state, B, B0, idx);
+        }
+        else
+            return 0.;
+    }
+
+    template<auto d, auto e, typename Rec>
+    double one_direction_point_(auto const& ct_state, auto const& B, auto const& B0,
+                                MeshIndex<dimension> const& idx) const
+    {
+        constexpr auto cd            = static_cast<Component>(d);
+        constexpr auto ce            = static_cast<Component>(e);
+        constexpr auto id            = static_cast<std::size_t>(d);
+        constexpr auto ie            = static_cast<std::size_t>(e);
+        constexpr auto Ec_qty        = MHDQuantity::E()[3 - id - ie];
+        constexpr auto Bqty          = MHDQuantity::B();
+        constexpr double orientation = ie == (id + 1) % 3 ? 1.0 : -1.0;
+
+        auto const face = ct_state.template face<d>();
+        auto const half = [](auto const& stored, auto const& i) {
+            if constexpr (uct.halfAdvective)
+                return 0.5;
+            else
+                return stored(i);
+        };
+        double const aL = half(face.aL, idx);
+        double const aR = half(face.aR, idx);
+        double const dL = face.dL(idx);
+        double const dR = uct.equalDiffusive ? dL : face.dR(idx);
+
+        auto [beL, beR]  = face_values<Rec, d>([&](auto const& i) { return B[ce](i); }, idx);
+        double const b0e = GridLayout::template project<Bqty[ie], Ec_qty>(B0(ce), idx);
+        beL += b0e;
+        beR += b0e;
+        double const bd = B[cd](idx) + GridLayout::template project<Bqty[id], Ec_qty>(B0(cd), idx);
+        double const vd = face.vt[cd](idx);
+        double const ve = face.vt[ce](idx);
+
+        auto const FL = beL * vd - bd * ve;
+        auto const FR = beR * vd - bd * ve;
+
+        return orientation * (-(aL * FL + aR * FR) + (dR * beR - dL * beL));
+    }
+
+    template<auto d1, auto d2, typename Rec>
+    double two_direction_point_(auto const& ct_state, auto const& B, auto const& B0,
+                                MeshIndex<dimension> const& idx) const
+    {
+        constexpr auto c1     = static_cast<Component>(d1);
+        constexpr auto c2     = static_cast<Component>(d2);
+        constexpr auto i1     = static_cast<std::size_t>(d1);
+        constexpr auto i2     = static_cast<std::size_t>(d2);
+        constexpr auto Ec_qty = MHDQuantity::E()[(i1 + 2) % 3];
+        constexpr auto Bqty   = MHDQuantity::B();
+
+        auto const p1 = layout_.template previous<d1>(idx);
+        auto const p2 = layout_.template previous<d2>(idx);
+        auto const f1 = ct_state.template face<d1>();
+        auto const f2 = ct_state.template face<d2>();
+
+        auto const average
+            = [&](auto const& w, auto const& neighbour) { return 0.5 * (w(idx) + w(neighbour)); };
+        auto const half = [&](auto const& w, auto const& neighbour) {
+            if constexpr (uct.halfAdvective)
+                return 0.5;
+            else
+                return average(w, neighbour);
+        };
+
+        double const a1L = half(f1.aL, p2), a1R = half(f1.aR, p2);
+        double const d1L = average(f1.dL, p2);
+        double const d1R = uct.equalDiffusive ? d1L : average(f1.dR, p2);
+        double const a2L = half(f2.aL, p1), a2R = half(f2.aR, p1);
+        double const d2L = average(f2.dL, p1);
+        double const d2R = uct.equalDiffusive ? d2L : average(f2.dR, p1);
+
+        auto const along = [&]<auto D>(auto const& F) {
+            return face_values<Rec, D>([&](auto const& i) { return F(i); }, idx);
+        };
+
+        auto const [v1L, v1R] = along.template operator()<d1>(f2.vt[c1]);
+        auto [b1L, b1R]       = along.template operator()<d1>(B[c2]);
+        auto const [v2L, v2R] = along.template operator()<d2>(f1.vt[c2]);
+        auto [b2L, b2R]       = along.template operator()<d2>(B[c1]);
+
+        double const b01 = GridLayout::template project<Bqty[i2], Ec_qty>(B0(c2), idx);
+        double const b02 = GridLayout::template project<Bqty[i1], Ec_qty>(B0(c1), idx);
+        b1L += b01;
+        b1R += b01;
+        b2L += b02;
+        b2R += b02;
+
+        return (a2L * v2L * b2L + a2R * v2R * b2R) - (a1L * v1L * b1L + a1R * v1R * b1R)
+               - (d2R * b2R - d2L * b2L) + (d1R * b1R - d1L * b1L);
+    }
+
     // edge planes x0..x1 of one E component, and its scratch: a half slot holds N values from
     // the plane before x0 on, so that the edge at flat index i of E is at(i)
     struct Slab

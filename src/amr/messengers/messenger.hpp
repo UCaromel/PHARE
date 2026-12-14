@@ -222,6 +222,8 @@ namespace amr
 
         virtual void postSynchronize(IPhysicalModel& model, level_t& level, double const time) = 0;
 
+        virtual void postInnerBoundarySetup(IPhysicalModel&, level_t&, double const) {}
+
 
         /**
          * @brief fineModelName returns the name of the fine model involved in the messenger

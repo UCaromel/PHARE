@@ -42,6 +42,9 @@ namespace amr
         std::string refluxElectric;
         std::string fluxSumElectric;
 
+        bool innerBoundaryExchange         = false;
+        bool innerBoundaryElectricExchange = false;
+
         virtual ~MHDMessengerInfo() = default;
     };
 

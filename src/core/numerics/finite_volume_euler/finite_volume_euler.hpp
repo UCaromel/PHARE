@@ -24,24 +24,24 @@ public:
     {
     }
 
-    template<typename State, typename Fluxes>
-    void operator()(State const& state, State& statenew, Fluxes const& fluxes,
-                    double const dt) const
+    template<typename State, typename Fluxes, typename Updated = UpdateAllCells>
+    void operator()(State const& state, State& statenew, Fluxes const& fluxes, double const dt,
+                    Updated const& updated = {}) const
     {
         auto const fve = FiniteVolumeEulerPerField{layout_, dt};
         update_(state, statenew, [&](auto const& U, auto& Unew, auto const&... flux) {
-            fve(U, Unew, flux(fluxes)...);
+            fve(U, Unew, updated, flux(fluxes)...);
         });
     }
 
     // the update with the fluxes A + w B, their sum formed face by face instead of stored
-    template<typename State, typename Fluxes>
+    template<typename State, typename Fluxes, typename Updated = UpdateAllCells>
     void operator()(State const& state, State& statenew, Fluxes const& A, double const w,
-                    Fluxes const& B, double const dt) const
+                    Fluxes const& B, double const dt, Updated const& updated = {}) const
     {
         auto const fve = FiniteVolumeEulerPerField{layout_, dt};
         update_(state, statenew, [&](auto const& U, auto& Unew, auto const&... flux) {
-            fve.weighted(U, Unew, w,
+            fve.weighted(U, Unew, w, updated,
                          std::pair<decltype(flux(A)), decltype(flux(B))>{flux(A), flux(B)}...);
         });
     }

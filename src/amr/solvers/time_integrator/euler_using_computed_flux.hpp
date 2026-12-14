@@ -2,6 +2,7 @@
 #define PHARE_CORE_NUMERICS_TIME_INTEGRATOR_EULER_USING_COMPUTED_FLUX_HPP
 
 
+#include "core/inner_boundary/inner_bc_context.hpp"
 #include "amr/solvers/solver_mhd_field_evolvers.hpp"
 
 namespace PHARE::solver
@@ -52,7 +53,57 @@ private:
 
         model.updateExternalField(level, newTime);
 
+        if (model.hasInnerBoundary())
+            setSafeState_(model, statenew, level);
+
         bc.fillStateGhosts(statenew, level, newTime);
+
+        if (model.hasInnerBoundary())
+        {
+            applyInnerBoundaryToMoments_(model, state, statenew, level, newTime, dt);
+            bc.exchangeInnerBoundaryMoments(model, statenew, level, newTime);
+        }
+    }
+
+public:
+    void applyInnerBoundary(MHDModel& model, auto& state, auto& bc, level_t& level,
+                            double const time)
+    {
+        if (!model.hasInnerBoundary())
+            return;
+        applyInnerBoundaryToMoments_(model, state, state, level, time, 0.);
+        bc.exchangeInnerBoundaryMoments(model, state, level, time);
+    }
+
+private:
+    void setSafeState_(MHDModel& model, auto& statenew, level_t& level)
+    {
+        auto& ibm = *model.innerBoundaryManager;
+        amr::visitLevel<GridLayout>(
+            level, *model.resourcesManager,
+            [&](auto const& layout, auto&&, auto&&) {
+                ibm.setSafeState(statenew.B1, layout);
+                ibm.setSafeState(statenew.rho, layout);
+                ibm.setSafeState(statenew.rhoV, layout);
+                ibm.setSafeState(statenew.Etot1, layout);
+            },
+            ibm, statenew);
+    }
+
+    void applyInnerBoundaryToMoments_(MHDModel& model, auto& state, auto& statenew, level_t& level,
+                                      double const newTime, double const dt)
+    {
+        using state_type = std::decay_t<decltype(statenew)>;
+        auto& ibm        = *model.innerBoundaryManager;
+        auto const& ext  = model.externalFieldManager.state();
+        amr::visitLevel<GridLayout>(
+            level, *model.resourcesManager,
+            [&](auto const& layout, auto&&, auto&&) {
+                ibm.applyToMoments(layout, core::InnerBCContext<state_type>{
+                                               statenew, state, newTime, dt,
+                                               ext.isEnabled() ? &ext.B0() : nullptr});
+            },
+            ibm, state, statenew, model.externalFieldManager.state());
     }
 
     void applySources_(MHDModel& model, auto& statenew, auto& sources, level_t& level,

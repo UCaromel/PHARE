@@ -17,6 +17,17 @@ namespace PHARE::core
 {
 
 
+struct UpdateAllCells
+{
+    struct Line
+    {
+        constexpr bool operator()(std::uint32_t) const { return true; }
+    };
+
+    constexpr Line operator()(auto const&) const { return {}; }
+};
+
+
 template<typename GridLayout>
 class FiniteVolumeEulerPerField
 {
@@ -29,8 +40,9 @@ public:
     {
     }
 
-    template<typename Field, typename... Fluxes>
-    void operator()(Field const& U, Field& Unew, Fluxes const&... fluxes) const
+    template<typename Field, typename Updated, typename... Fluxes>
+    void operator()(Field const& U, Field& Unew, Updated const& updated,
+                    Fluxes const&... fluxes) const
     {
         std::array<std::common_type_t<Fluxes...> const*, sizeof...(Fluxes)> const F{&fluxes...};
 
@@ -39,12 +51,13 @@ public:
             [&](std::size_t const d, MeshIndex<dimension> const& index) {
                 return Line{&(*F[d])(index)};
             },
-            fluxes...);
+            updated, fluxes...);
     }
 
     // as operator(), with the fluxes A_d + w B_d formed face by face (pairs {A_d, B_d})
-    template<typename Field, typename... Pairs>
-    void weighted(Field const& U, Field& Unew, double const w, Pairs const&... pairs) const
+    template<typename Field, typename Updated, typename... Pairs>
+    void weighted(Field const& U, Field& Unew, double const w, Updated const& updated,
+                  Pairs const&... pairs) const
     {
         std::array<Field const*, sizeof...(Pairs)> const A{&pairs.first...};
         std::array<Field const*, sizeof...(Pairs)> const B{&pairs.second...};
@@ -54,7 +67,7 @@ public:
             [&](std::size_t const d, MeshIndex<dimension> const& index) {
                 return WeightedLine{&(*A[d])(index), &(*B[d])(index), w};
             },
-            pairs.first...);
+            updated, pairs.first...);
     }
 
 private:
@@ -76,7 +89,8 @@ private:
     // Unew = U - dt div(F), lineAt(d, index) being the flux along d on the line starting at index
     // and centred being those fluxes' fields
     template<typename Field, typename... Fluxes>
-    void update_(Field const& U, Field& Unew, auto const& lineAt, Fluxes const&... centred) const
+    void update_(Field const& U, Field& Unew, auto const& lineAt, auto const& updated,
+                 Fluxes const&... centred) const
     {
         constexpr auto nFluxes = sizeof...(Fluxes);
         std::array<std::array<QtyCentering, dimension>, nFluxes> const centerings{
@@ -96,8 +110,9 @@ private:
                 here[d]      = lineAt(d, first);
                 next[d]      = lineAt(d, shifted);
             }
-            double const* u = &U(first);
-            double* unew    = &Unew(first);
+            double const* u    = &U(first);
+            double* unew       = &Unew(first);
+            auto const evolves = updated(first);
 
             PHARE_VECTORIZE_IVDEP
             for (std::uint32_t k = 0; k < n; ++k)
@@ -105,7 +120,7 @@ private:
                 double v = u[k];
                 for (std::size_t d = 0; d < nFluxes; ++d)
                     v = v - coefs[d] * (next[d](k) - here[d](k));
-                unew[k] = v;
+                unew[k] = evolves(k) ? v : u[k];
             }
         });
     }

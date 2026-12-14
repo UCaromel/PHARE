@@ -3,8 +3,13 @@
 
 #include "phare_mpi.hpp"
 #include "core/data/ndarray/ndarray_vector.hpp"
+#include "core/inner_boundary/inner_bc_context.hpp"
+#include "core/inner_boundary/inner_boundary_defs.hpp"
+#include "core/logger.hpp"
 #include "core/models/quantities/mhd_quantities.hpp"
+#include "core/numerics/primite_conservative_converter/to_primitive_converter.hpp"
 
+#include "amr/data/field/coarsening/cell_coarsener.hpp"
 #include "amr/data/field/coarsening/electric_field_coarsener.hpp"
 #include "amr/data/field/coarsening/field_coarsen_operator.hpp"
 #include "amr/data/field/coarsening/mhd_flux_coarsener.hpp"
@@ -30,6 +35,7 @@
 #include "SAMRAI/hier/RefineOperator.h"
 #include "SAMRAI/hier/CoarsenOperator.h"
 
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -90,6 +96,18 @@ namespace amr
             resourcesManager_->registerResources(EtotOld_);
 
             resourcesManager_->registerResources(Bold_);
+
+            resourcesManager_->registerResources(syncRho_);
+            resourcesManager_->registerResources(syncRhoV_);
+            resourcesManager_->registerResources(syncEtot1_);
+            resourcesManager_->registerResources(syncBlocked_);
+
+            conservedSynchronizers_.add(syncRho_.name(), conservativeCellCoarseningOp_, "rho");
+            conservedSynchronizers_.add(syncRhoV_.name(), conservativeVecCellCoarseningOp_, "rhoV");
+            conservedSynchronizers_.add(syncEtot1_.name(), conservativeCellCoarseningOp_, "Etot1");
+            blockedSynchronizers_.add(syncBlocked_.name(), maxCellCoarseningOp_, "blocked");
+
+            // also magnetic fluxes ? or should we use static refiners instead ?
         }
 
         virtual ~MHDMessenger() = default;
@@ -102,6 +120,11 @@ namespace amr
             resourcesManager_->allocate(EtotOld_, patch, allocateTime);
 
             resourcesManager_->allocate(Bold_, patch, allocateTime);
+
+            resourcesManager_->allocate(syncRho_, patch, allocateTime);
+            resourcesManager_->allocate(syncRhoV_, patch, allocateTime);
+            resourcesManager_->allocate(syncEtot1_, patch, allocateTime);
+            resourcesManager_->allocate(syncBlocked_, patch, allocateTime);
         }
 
 
@@ -243,6 +266,7 @@ namespace amr
             removeInterLevelSchedules_(levelNumber);
             buildSameLevelSchedules_(hierarchy, levelNumber);
             sameLevelBuiltOn_[levelNumber] = levelsOf_(hierarchy, levelNumber, levelNumber);
+            hierarchy_                     = hierarchy;
 
             // inter-level schedules read the coarser levels, which may still be replaced before
             // the hierarchy settles (e.g. a level-0 rebalance), so onHierarchyChanged builds them
@@ -396,11 +420,145 @@ namespace amr
             patchGhostRefluxedSchedules_.at(levelNumber)->fillData(time);
         }
 
-        void postSynchronize(IPhysicalModel& model, level_t& level, double const time) override
+        void postSynchronize(IPhysicalModel& model, level_t& coarseLevel,
+                             double const time) override
         {
-            // The ghosts for B are obtained in the solver's reflux_euler. For B, this is because
-            // refluxing is done through faraday which is computed on the ghost box for the other
-            // quantities, the ghosts are filled in the end of the euler step anyways.
+            auto& mhdModel              = dynamic_cast<MHDModel&>(model);
+            auto& state                 = mhdModel.state;
+            auto& rm                    = *resourcesManager_;
+            auto const fineNumber       = coarseLevel.getLevelNumber() + 1;
+            auto& fineLevel             = *hierarchy_->getPatchLevel(fineNumber);
+            bool const hasBody          = mhdModel.hasInnerBoundary();
+            double constexpr notCovered = -1.;
+
+            for (auto& patch :
+                 rm.enumerate(fineLevel, state, syncRho_, syncRhoV_, syncEtot1_, syncBlocked_))
+            {
+                auto const layout = layoutFromPatch<GridLayoutT>(*patch);
+                syncRho_.copyData(state.rho);
+                syncRhoV_.copyData(state.rhoV);
+                syncEtot1_.copyData(state.Etot1);
+                layout.evalOnGhostBox(syncBlocked_,
+                                      [&](auto&... args) { syncBlocked_(args...) = 0.; });
+            }
+
+            if (hasBody)
+            {
+                auto& ibm = *mhdModel.innerBoundaryManager;
+                for (auto& patch : rm.enumerate(fineLevel, syncBlocked_, ibm))
+                {
+                    auto const layout      = layoutFromPatch<GridLayoutT>(*patch);
+                    auto const& cellStatus = ibm.getMeshData().cellStatusField();
+                    layout.evalOnGhostBox(syncBlocked_, [&](auto&... args) {
+                        syncBlocked_(args...)
+                            = cellStatus(args...) == core::toDouble(core::ElemStatus::Inactive)
+                                  ? 1.
+                                  : 0.;
+                    });
+                }
+            }
+
+            for (auto& patch : rm.enumerate(coarseLevel, syncBlocked_))
+            {
+                auto const layout = layoutFromPatch<GridLayoutT>(*patch);
+                layout.evalOnGhostBox(syncBlocked_,
+                                      [&](auto&... args) { syncBlocked_(args...) = notCovered; });
+            }
+
+            conservedSynchronizers_.sync(fineNumber);
+            blockedSynchronizers_.sync(fineNumber);
+
+            auto copyCovered = [&](auto const& layout, auto&& coarseEvolved) {
+                layout.evalOnBox(state.rho, [&](auto&... args) {
+                    core::MeshIndex<dimension> const idx{args...};
+                    if (syncBlocked_(idx) != 0. or !coarseEvolved(idx))
+                        return;
+                    state.rho(idx)   = syncRho_(idx);
+                    state.Etot1(idx) = syncEtot1_(idx);
+                    for (auto const c :
+                         {core::Component::X, core::Component::Y, core::Component::Z})
+                        state.rhoV(c)(idx) = syncRhoV_(c)(idx);
+                });
+            };
+
+            if (hasBody)
+            {
+                auto& ibm = *mhdModel.innerBoundaryManager;
+                for (auto& patch : rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_,
+                                                syncBlocked_, ibm))
+                {
+                    auto const& cellStatus = ibm.getMeshData().cellStatusField();
+                    copyCovered(layoutFromPatch<GridLayoutT>(*patch),
+                                [&](auto const& idx) { return isEvolved_(cellStatus(idx)); });
+                }
+            }
+            else
+                for (auto& patch : rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_,
+                                                syncBlocked_))
+                    copyCovered(layoutFromPatch<GridLayoutT>(*patch),
+                                [](auto const&) { return true; });
+
+            if (mhdModel.positivityFloors.any())
+                for (auto& patch : rm.enumerate(coarseLevel, state))
+                    core::ToPrimitiveConverter<GridLayoutT>{layoutFromPatch<GridLayoutT>(*patch)}(
+                        mhdModel.gamma_, state.rho, state.rhoV, state.B1, state.Etot1, state.V,
+                        state.P, mhdModel.positivityFloors);
+
+            fillStateGhosts(state, coarseLevel, time);
+
+            if (hasBody)
+            {
+                auto& ibm       = *mhdModel.innerBoundaryManager;
+                auto const& ext = mhdModel.externalFieldManager.state();
+                for (auto& patch :
+                     rm.enumerate(coarseLevel, state, ibm, mhdModel.externalFieldManager.state()))
+                    ibm.applyToMoments(
+                        layoutFromPatch<GridLayoutT>(*patch),
+                        core::InnerBCContext<MHDStateT>{state, state, time, 0.,
+                                                        ext.isEnabled() ? &ext.B0() : nullptr});
+                exchangeInnerBoundaryMoments(mhdModel, state, coarseLevel, time);
+            }
+        }
+
+        void postInnerBoundarySetup(IPhysicalModel& model, level_t& level,
+                                    double const time) override
+        {
+            auto& mhdModel = static_cast<MHDModel&>(model);
+            exchangeInnerBoundaryMoments(mhdModel, mhdModel.state, level, time);
+        }
+
+        void exchangeInnerBoundaryMoments(MHDModel& model, MHDStateT& state, level_t& level,
+                                          double const time)
+        {
+            if (!ibExchange_ or !model.hasInnerBoundary())
+                return;
+            auto& ibm = *model.innerBoundaryManager;
+            if (!ibm.needsMomentExchange())
+                return;
+
+            PHARE_LOG_SCOPE(3, "MHDMessenger::exchangeInnerBoundaryMoments");
+
+            auto& rm = *resourcesManager_;
+            std::vector<std::vector<double>> saved;
+            for (auto& patch : rm.enumerate(level, state, ibm))
+                ibm.markUncomputedMoments(layoutFromPatch<GridLayoutT>(*patch), state,
+                                          saved.emplace_back());
+
+            auto const levelNumber = level.getLevelNumber();
+            if (ibm.needsMomentExchange(core::MHDQuantity::Scalar::rho))
+                ibScalarFillRefiners_.fill(state.rho, levelNumber, time);
+            if (ibm.needsMomentExchange(core::MHDQuantity::Scalar::Etot1))
+                ibScalarFillRefiners_.fill(state.Etot1, levelNumber, time);
+            if (ibm.needsMomentExchange(core::MHDQuantity::Vector::rhoV))
+                ibMomentumFillRefiners_.fill(state.rhoV, levelNumber, time);
+
+            std::size_t ipatch = 0;
+            std::size_t stale  = 0;
+            for (auto& patch : rm.enumerate(level, state, ibm))
+                stale += ibm.restoreUncomputedMoments(layoutFromPatch<GridLayoutT>(*patch), state,
+                                                      saved[ipatch++]);
+            if (stale > 0)
+                std::cout << "PHARE_IB_STALE level=" << levelNumber << " count=" << stale << "\n";
         }
 
         // Fills the ghosts of the conserved state (B, rho, rhoV, Etot).
@@ -423,6 +581,14 @@ namespace amr
             elecGhostsRefiners_.fill(E, level.getLevelNumber(), fillTime);
         }
 
+        void fillElectricPatchGhosts(VecFieldT& E, level_t const& level, double const fillTime)
+        {
+            if (!ibElecExchange_)
+                return;
+            setNaNsOnVecfieldGhosts(E, level);
+            elecPatchGhostRefiners_.fill(E, level.getLevelNumber(), fillTime);
+        }
+
         std::string name() override { return stratName; }
 
 
@@ -442,6 +608,13 @@ namespace amr
             }
             if (levelNumber == rootLevelNumber)
                 magMaxRefiners_.registerLevel(hierarchy, level);
+            if (ibExchange_)
+            {
+                ibScalarFillRefiners_.registerLevel(hierarchy, level);
+                ibMomentumFillRefiners_.registerLevel(hierarchy, level);
+            }
+            if (ibElecExchange_)
+                elecPatchGhostRefiners_.registerLevel(hierarchy, level);
         }
 
 
@@ -451,6 +624,8 @@ namespace amr
             auto const level = hierarchy->getPatchLevel(levelNumber);
 
             forEachGhostFieldPool_([&](auto& pool) { pool.registerLevel(hierarchy, level); });
+            conservedSynchronizers_.registerLevel(hierarchy, level);
+            blockedSynchronizers_.registerLevel(hierarchy, level);
 
             // refluxing
             auto const& coarseLevel       = hierarchy->getPatchLevel(levelNumber - 1);
@@ -491,6 +666,8 @@ namespace amr
         void removeInterLevelSchedules_(int const levelNumber)
         {
             forEachGhostFieldPool_([&](auto& pool) { pool.removeLevel(levelNumber); });
+            conservedSynchronizers_.removeLevel(levelNumber);
+            blockedSynchronizers_.removeLevel(levelNumber);
             refluxSchedules_.erase(levelNumber);
         }
 
@@ -670,6 +847,26 @@ namespace amr
                 info->modelMagnetic, info->modelMagnetic, nullptr, info->modelMagnetic,
                 std::make_shared<
                     TensorFieldGhostInterpOverlapFillPattern<GridLayoutT, /*rank_=*/1>>());
+
+            ibElecExchange_ = info->innerBoundaryElectricExchange;
+            if (ibElecExchange_)
+                for (auto const& name : info->ghostElectric)
+                    elecPatchGhostRefiners_.addStaticRefiner(name, nullptr, name);
+
+            ibExchange_ = info->innerBoundaryExchange;
+            if (ibExchange_)
+                for (std::size_t i = 0; i < info->ghostMagnetic.size(); ++i)
+                {
+                    for (auto const& name : {info->ghostDensity[i], info->ghostTotalEnergy[i]})
+                        ibScalarFillRefiners_.addStaticRefiner(
+                            name, name, nullptr, name,
+                            std::make_shared<FieldGhostInterpOverlapFillPattern<GridLayoutT>>());
+                    ibMomentumFillRefiners_.addStaticRefiner(
+                        info->ghostMomentum[i], info->ghostMomentum[i], nullptr,
+                        info->ghostMomentum[i],
+                        std::make_shared<
+                            TensorFieldGhostInterpOverlapFillPattern<GridLayoutT, /*rank_=*/1>>());
+                }
         }
 
 
@@ -797,6 +994,12 @@ namespace amr
         VecFieldT rhoVold_{rhoVOldName, core::MHDQuantity::Vector::rhoV};
         FieldT EtotOld_{EtotOldName, core::MHDQuantity::Scalar::Etot1};
 
+        FieldT syncRho_{stratName + "syncRho", core::MHDQuantity::Scalar::rho};
+        VecFieldT syncRhoV_{stratName + "syncRhoV", core::MHDQuantity::Vector::rhoV};
+        FieldT syncEtot1_{stratName + "syncEtot1", core::MHDQuantity::Scalar::Etot1};
+        FieldT syncBlocked_{stratName + "syncBlocked", core::MHDQuantity::Scalar::rho};
+        hierarchy_ptr hierarchy_;
+
         VecFieldT Bold_{BOldName, core::MHDQuantity::Vector::B1};
 
 
@@ -811,6 +1014,10 @@ namespace amr
         using PatchGhostRefinerPool       = RefinerPool<rm_t, RefinerType::PatchGhostField>;
         using InitDomPartRefinerPool      = RefinerPool<rm_t, RefinerType::InitInteriorPart>;
         using VecFieldGhostMaxRefinerPool = RefinerPool<rm_t, RefinerType::PatchVecFieldBorderMax>;
+        using FieldGhostFillNaNRefinerPool
+            = RefinerPool<rm_t, RefinerType::PatchFieldBorderFillNaN>;
+        using VecFieldGhostFillNaNRefinerPool
+            = RefinerPool<rm_t, RefinerType::PatchVecFieldBorderFillNaN>;
 
 
         // coarsens the flux sums and E onto the coarser level, then refills their patch ghosts
@@ -839,6 +1046,12 @@ namespace amr
 
         // model B, root level only, for the one-time equalization in fillRootGhosts
         VecFieldGhostMaxRefinerPool magMaxRefiners_{resourcesManager_};
+
+        bool ibExchange_     = false;
+        bool ibElecExchange_ = false;
+        PatchGhostRefinerPool elecPatchGhostRefiners_{resourcesManager_};
+        FieldGhostFillNaNRefinerPool ibScalarFillRefiners_{resourcesManager_};
+        VecFieldGhostFillNaNRefinerPool ibMomentumFillRefiners_{resourcesManager_};
 
         // B, rho, rhoV and Etot of the model state on new and regridded levels
         InitRefinerPool stateInitRefiners_{resourcesManager_};
@@ -869,6 +1082,8 @@ namespace amr
         using ElectricFieldCoarsenOp = VecFieldCoarsenOp<ElectricFieldCoarsener<dimension>>;
 
         SynchronizerPool<rm_t> electroSynchronizers_{resourcesManager_};
+        SynchronizerPool<rm_t> conservedSynchronizers_{resourcesManager_};
+        SynchronizerPool<rm_t> blockedSynchronizers_{resourcesManager_};
 
         // built in the ctor body (makeRefineOperators_) from the runtime kernels.
         RefOp_ptr mhdFluxRefineOp_;
@@ -900,6 +1115,18 @@ namespace amr
         CoarsenOp_ptr mhdFluxCoarseningOp_{std::make_shared<MHDFluxCoarsenOp>()};
         CoarsenOp_ptr mhdVecFluxCoarseningOp_{std::make_shared<MHDVecFluxCoarsenOp>()};
         CoarsenOp_ptr electricFieldCoarseningOp_{std::make_shared<ElectricFieldCoarsenOp>()};
+        CoarsenOp_ptr conservativeCellCoarseningOp_{
+            std::make_shared<FieldCoarseningOp<ConservativeCellCoarsener<dimension>>>()};
+        CoarsenOp_ptr conservativeVecCellCoarseningOp_{
+            std::make_shared<VecFieldCoarsenOp<ConservativeCellCoarsener<dimension>>>()};
+        CoarsenOp_ptr maxCellCoarseningOp_{
+            std::make_shared<FieldCoarseningOp<MaxCellCoarsener<dimension>>>()};
+
+        static bool isEvolved_(double const status)
+        {
+            return status == core::toDouble(core::ElemStatus::Fluid)
+                   or status == core::toDouble(core::ElemStatus::Cut);
+        }
 
         using FieldRefinePatchStrategyT = FieldRefinePatchStrategy<FieldDataT, BoundaryManagerT>;
         using VectorFieldRefinePatchStrategyT

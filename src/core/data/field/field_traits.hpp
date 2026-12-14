@@ -1,6 +1,7 @@
 #ifndef PHARE_CORE_DATA_FIELD_FIELD_TRAITS
 #define PHARE_CORE_DATA_FIELD_FIELD_TRAITS
 
+#include <cmath>
 #include <concepts>
 #include <algorithm>
 #include <cstddef>
@@ -65,6 +66,17 @@ template<typename D>
 struct SetMax
 {
     void operator()(auto& d0) { d = std::max(d, d0); }
+    D& d;
+};
+
+template<typename D>
+struct FillIfNaN
+{
+    void operator()(auto& d0)
+    {
+        if (std::isnan(d))
+            d = d0;
+    }
     D& d;
 };
 

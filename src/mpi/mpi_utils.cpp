@@ -62,6 +62,13 @@ bool any(bool b)
     return global_sum > 0;
 }
 
+bool bcast(bool const value, int const root)
+{
+    int flag = static_cast<int>(value);
+    MPI_Bcast(&flag, 1, MPI_INT, root, MPI_COMM_WORLD);
+    return flag != 0;
+}
+
 bool any_errors()
 {
 #if PHARE_ERRORS_USE_MPI_ABORT == 0

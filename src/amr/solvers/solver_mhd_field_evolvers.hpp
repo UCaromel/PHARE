@@ -2,6 +2,7 @@
 #define PHARE_AMR_SOLVERS_SOLVER_MHD_FIELD_EVOLVERS_HPP
 
 
+#include "core/inner_boundary/inner_boundary_defs.hpp"
 #include "core/numerics/time_integrator_utils.hpp"
 #include "core/numerics/finite_volume_euler/finite_volume_euler.hpp"
 #include "core/numerics/constrained_transport/non_ideal_electric_field.hpp"
@@ -84,6 +85,23 @@ public:
     void operator()(auto& ct_state, auto& non_ideal_electric_state, auto& state, auto& fluxes)
     {
         auto& rm = *model.resourcesManager;
+        if (model.hasInnerBoundary())
+        {
+            auto& ibm = *model.innerBoundaryManager;
+            for (auto& patch : rm.enumerate(level, ct_state, non_ideal_electric_state, state,
+                                            fluxes, model.externalFieldManager.state(), ibm))
+            {
+                auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+                core_type finite_volume_method{info, layout};
+                model.externalFieldManager.state().visitB0([&](auto const& B0) {
+                    finite_volume_method(ct_state, non_ideal_electric_state, state, B0, fluxes);
+                    finite_volume_method.degrade_fluxes_near_inner_boundary(
+                        ct_state, non_ideal_electric_state, ibm.getMeshData(), state, B0, fluxes,
+                        ibm.nearBodyScheme(layout));
+                });
+            }
+            return;
+        }
         for (auto& patch : rm.enumerate(level, ct_state, non_ideal_electric_state, state, fluxes,
                                         model.externalFieldManager.state()))
         {
@@ -120,6 +138,16 @@ public:
                     double const dt)
     {
         auto& rm = *model.resourcesManager;
+        if (model.hasInnerBoundary())
+        {
+            auto& ibm = *model.innerBoundaryManager;
+            for (auto& patch : rm.enumerate(level, state, statenew, fluxes, ibm))
+            {
+                auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+                core_type{layout}(state, statenew, fluxes, dt, evolvedCells_(ibm));
+            }
+            return;
+        }
         for (auto& patch : rm.enumerate(level, state, statenew, fluxes))
         {
             auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
@@ -132,6 +160,16 @@ public:
                     auto& B, double const dt)
     {
         auto& rm = *model.resourcesManager;
+        if (model.hasInnerBoundary())
+        {
+            auto& ibm = *model.innerBoundaryManager;
+            for (auto& patch : rm.enumerate(level, state, statenew, A, B, ibm))
+            {
+                auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+                core_type{layout}(state, statenew, A, w, B, dt, evolvedCells_(ibm));
+            }
+            return;
+        }
         for (auto& patch : rm.enumerate(level, state, statenew, A, B))
         {
             auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
@@ -139,7 +177,20 @@ public:
         }
     }
 
+private:
+    static auto evolvedCells_(auto const& ibm)
+    {
+        return [&cellStatus = ibm.getMeshData().cellStatusField()](auto const& first) {
+            double const* status  = &cellStatus(first);
+            double const ghost    = core::toDouble(core::ElemStatus::Ghost);
+            double const inactive = core::toDouble(core::ElemStatus::Inactive);
+            return [status, ghost, inactive](std::uint32_t const k) {
+                return (status[k] != ghost) & (status[k] != inactive);
+            };
+        };
+    }
 
+public:
     level_t& level;
     Model& model;
 };
@@ -208,6 +259,23 @@ public:
     void operator()(auto& ct_state, auto& non_ideal_electric_state, auto& mhd_state)
     {
         auto& rm = *model.resourcesManager;
+        if (model.hasInnerBoundary())
+        {
+            auto& ibm = *model.innerBoundaryManager;
+            for (auto& patch : rm.enumerate(level, ct_state, non_ideal_electric_state, mhd_state,
+                                            model.externalFieldManager.state(), ibm))
+            {
+                auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+                core_type constrained_transport_{info, layout};
+                model.externalFieldManager.state().visitB0([&](auto const& B0) {
+                    constrained_transport_(ct_state, non_ideal_electric_state, mhd_state, B0);
+                    constrained_transport_.degrade_E_near_inner_boundary(
+                        ct_state, non_ideal_electric_state, mhd_state, B0, ibm.getMeshData(),
+                        ibm.nearBodyScheme(layout));
+                });
+            }
+            return;
+        }
         for (auto& patch : rm.enumerate(level, ct_state, non_ideal_electric_state, mhd_state,
                                         model.externalFieldManager.state()))
         {

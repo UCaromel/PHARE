@@ -65,6 +65,8 @@ public:
         model.updateExternalField(level, stageTime);
         bc.fillStateGhosts(state2, level, stageTime);
 
+        EulerUsingComputedFlux<MHDModel>{}.applyInnerBoundary(model, state2, bc, level, stageTime);
+
         // only F(U2) is needed: the update below starts again from Un
         compute_fluxes_and_sources_(model, state2, fluxes, sources, bc, level, newTime);
 

@@ -14,6 +14,7 @@ phare_python3_exec(9 adaptive_stable_dt test_adaptive_stable_dt.py ${CMAKE_CURRE
 if(testMPI)
   phare_mpi_python3_exec(9 3 adaptive_stable_dt test_adaptive_stable_dt.py ${CMAKE_CURRENT_BINARY_DIR})
 endif()
+phare_mpi_python3_exec(9 2 mpi_bcast_bool test_mpi_bcast_bool.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(periodicity test_init_periodicity.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(mhd_only_api test_mhd_only_api.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(time_step test_time_step.py ${CMAKE_CURRENT_BINARY_DIR})
@@ -82,6 +83,7 @@ if(HighFive)
   phare_python3_exec(9       fromsim         test_fromsim.py          ${CMAKE_CURRENT_BINARY_DIR}) # serial or n = 2
   phare_python3_exec(9       hall_null_mode test_hall_null_mode.py ${CMAKE_CURRENT_BINARY_DIR})
   phare_test_labels(hall_null_mode physics)
+  phare_mpi_python3_exec(9 2 mhd_sync_average test_mhd_sync_average.py ${CMAKE_CURRENT_BINARY_DIR})
   # phare_python3_exec(9       tagging     test_tagging.py      ${CMAKE_CURRENT_BINARY_DIR}) # serial or n = 2
   add_no_mpi_python3_test(tagging_quantities test_tagging_quantities.py ${CMAKE_CURRENT_BINARY_DIR})
   add_no_mpi_python3_test(regrid_cadence test_regrid_cadence.py ${CMAKE_CURRENT_BINARY_DIR})

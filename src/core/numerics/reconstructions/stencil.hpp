@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstddef>
+#include <utility>
 
 namespace PHARE::core
 {
@@ -31,6 +32,26 @@ void cell_faces_line(double const* u, std::ptrdiff_t const stride, int const n, 
         lower[k]           = l;
         upper[k]           = up;
     }
+}
+template<typename Reconstruction, auto direction>
+auto face_values(auto const& valueAt, auto const& face)
+{
+    constexpr int w  = Reconstruction::nghosts - 1;
+    constexpr auto d = static_cast<std::size_t>(direction);
+
+    auto const faces_of = [&](auto cell) {
+        std::array<double, 2 * w + 1> s;
+        cell[d] -= w;
+        for (int m = 0; m < 2 * w + 1; ++m, ++cell[d])
+            s[m] = valueAt(cell);
+        return Reconstruction::faces_of(s);
+    };
+
+    auto below = face;
+    below[d] -= 1;
+    auto const [lowerBelow, upperBelow] = faces_of(below);
+    auto const [lowerAbove, upperAbove] = faces_of(face);
+    return std::pair{upperBelow, lowerAbove};
 }
 } // namespace PHARE::core
 

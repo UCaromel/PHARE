@@ -12,12 +12,16 @@
 #include "core/utilities/index/index.hpp"
 #include "core/utilities/point/point.hpp"
 #include "core/data/grid/gridlayoutdefs.hpp"
+#include "core/inner_boundary/inner_boundary_defs.hpp"
 #include "core/models/quantities/mhd_quantities.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
 #include "core/numerics/primite_conservative_converter/positivity_floors.hpp"
+#include "core/numerics/reconstructions/constant.hpp"
+#include "core/numerics/reconstructions/linear.hpp"
 #include "core/numerics/reconstructions/stencil.hpp"
 #include "core/numerics/riemann_solvers/uct_coefficients.hpp"
+#include "core/numerics/slope_limiters/van_leer.hpp"
 
 #include "initializer/data_provider.hpp"
 
@@ -121,7 +125,161 @@ public:
         });
     }
 
+    // the fluxes of the faces next to the body, made again from a narrower stencil
+    void degrade_fluxes_near_inner_boundary(auto& ct_state, auto const& non_ideal_electric_state,
+                                            auto const& meshData, auto& state, auto const& b0,
+                                            auto& fluxes, NearBodyScheme const scheme)
+    {
+        if (scheme == NearBodyScheme::FirstOrder)
+            recompute_listed_fluxes_<ConstantReconstruction<GridLayout>>(
+                ct_state, non_ideal_electric_state, meshData, state, b0, fluxes, false);
+        else if (scheme == NearBodyScheme::SecondOrder)
+            recompute_listed_fluxes_<LinearReconstruction<GridLayout, VanLeerLimiter>>(
+                ct_state, non_ideal_electric_state, meshData, state, b0, fluxes,
+                non_ideal_electric_state.active());
+    }
+
 private:
+    bool inDomainBox_(auto const& field, auto const& idx) const
+    {
+        for (std::size_t d = 0; d < dimension; ++d)
+        {
+            auto const dir = static_cast<Direction>(d);
+            if (idx[d] < layout_.physicalStartIndex(field, dir)
+                or idx[d] > layout_.physicalEndIndex(field, dir))
+                return false;
+        }
+        return true;
+    }
+
+    template<auto direction>
+    static PerIndexVector<double> ordered_(double const normal, double const first,
+                                           double const second)
+    {
+        if constexpr (direction == Direction::X)
+            return {normal, first, second};
+        else if constexpr (direction == Direction::Y)
+            return {first, normal, second};
+        else
+            return {first, second, normal};
+    }
+
+    template<typename Rec>
+    void recompute_listed_fluxes_(auto& ct_state, auto const& non_ideal_electric_state,
+                                  auto const& meshData, auto& state, auto const& b0, auto& fluxes,
+                                  bool const addNonIdeal)
+    {
+        constexpr auto directions     = getDirections<dimension>();
+        constexpr auto num_directions = std::tuple_size_v<std::decay_t<decltype(directions)>>;
+
+        for_N<num_directions>([&](auto i) {
+            constexpr Direction direction = std::get<i>(directions);
+            constexpr auto d              = static_cast<std::size_t>(direction);
+            constexpr auto transverse     = transverseDirections(direction);
+            constexpr auto t0             = static_cast<std::size_t>(transverse[0]);
+            constexpr auto t1             = static_cast<std::size_t>(transverse[1]);
+            constexpr auto Bqty           = MHDQuantity::B();
+            constexpr auto Eqty           = MHDQuantity::E();
+            constexpr auto normal         = static_cast<Component>(direction);
+            constexpr auto ct0            = static_cast<Component>(t0);
+            constexpr auto ct1            = static_cast<Component>(t1);
+
+            constexpr bool storeX = dimension < 3 || direction != Direction::X;
+            constexpr bool storeY = dimension < 3 || direction != Direction::Y;
+            constexpr bool storeZ = dimension < 3 || direction != Direction::Z;
+
+            auto const& faceField = fluxes.template expose_centering<direction>();
+            auto const centering  = layout_.centering(faceField.physicalQuantity());
+            auto const ct         = ct_state.template face<direction>();
+
+            double const g = gamma_;
+            Equations const equations{g};
+
+            for (auto const& elem : meshData.getDegradedElemsFromCentering(centering))
+            {
+                MeshIndex<dimension> const idx = elem.index.template as<std::size_t>();
+                auto const below               = GridLayout::template previous<direction>(idx);
+
+                auto const cells = [&](auto const& F) {
+                    return face_values<Rec, direction>([&](auto const& c) { return F(c); }, idx);
+                };
+                auto const centred = [&]<auto src>(auto const& F) {
+                    return face_values<Rec, direction>(
+                        [&](auto const& c) {
+                            return GridLayout::template project<src, Scalar::rho>(F, c);
+                        },
+                        idx);
+                };
+
+                auto [rhoL, rhoR]     = cells(state.rho);
+                auto const [VxL, VxR] = cells(state.V[Component::X]);
+                auto const [VyL, VyR] = cells(state.V[Component::Y]);
+                auto const [VzL, VzR] = cells(state.V[Component::Z]);
+                auto [PL, PR]         = cells(state.P);
+
+                positive_or_first_order(rhoL, rhoR, state.rho(below), state.rho(idx));
+                positive_or_first_order(PL, PR, state.P(below), state.P(idx));
+
+                auto const [bt0L, bt0R] = centred.template operator()<Bqty[t0]>(state.B1[ct0]);
+                auto const [bt1L, bt1R] = centred.template operator()<Bqty[t1]>(state.B1[ct1]);
+                double const bn         = state.B1[normal](idx);
+
+                double const b0n  = b0(normal)(idx);
+                double const b0t0 = GridLayout::template project<Bqty[t0], Bqty[d]>(b0(ct0), idx);
+                double const b0t1 = GridLayout::template project<Bqty[t1], Bqty[d]>(b0(ct1), idx);
+
+                auto const B0 = ordered_<direction>(b0n, b0t0, b0t1);
+
+                PerIndex uL{rhoL, {VxL, VyL, VzL}, ordered_<direction>(bn, bt0L, bt1L), PL, B0};
+                PerIndex uR{rhoR, {VxR, VyR, VzR}, ordered_<direction>(bn, bt0R, bt1R), PR, B0};
+
+                auto const fL = equations.template compute<direction>(uL);
+                auto const fR = equations.template compute<direction>(uR);
+
+                RiemannSolver_t riemann{g};
+                auto const F = riemann.template solve<direction>(uL, uR, fL, fR);
+
+                auto face   = fluxes.template get_dir<direction>(idx);
+                face.rho    = F.rho;
+                face.rhoV.x = F.V.x;
+                face.rhoV.y = F.V.y;
+                face.rhoV.z = F.V.z;
+                face.Etot   = F.P;
+
+                if constexpr (storeX)
+                    ct.vt[Component::X](idx) = riemann.vt.x;
+                if constexpr (storeY)
+                    ct.vt[Component::Y](idx) = riemann.vt.y;
+                if constexpr (storeZ)
+                    ct.vt[Component::Z](idx) = riemann.vt.z;
+                if constexpr (!uct_coefficients.halfAdvective)
+                {
+                    ct.aL(idx) = riemann.uct_coefs[0];
+                    ct.aR(idx) = riemann.uct_coefs[1];
+                }
+                ct.dL(idx) = riemann.uct_coefs[2];
+                if constexpr (!uct_coefficients.equalDiffusive)
+                    ct.dR(idx) = riemann.uct_coefs[3];
+
+                if (addNonIdeal and inDomainBox_(faceField, idx))
+                {
+                    constexpr std::size_t a = (d + 1) % 3, b = (d + 2) % 3;
+                    auto const& E = non_ideal_electric_state.E();
+                    auto const on = [&]<auto src>(auto const& field) {
+                        return GridLayout::template project<src, Bqty[d]>(field, idx);
+                    };
+                    auto const ea = on.template operator()<Eqty[a]>(E[static_cast<Component>(a)]);
+                    auto const eb = on.template operator()<Eqty[b]>(E[static_cast<Component>(b)]);
+                    auto const ba
+                        = on.template operator()<Bqty[a]>(state.B1[static_cast<Component>(a)]);
+                    auto const bb
+                        = on.template operator()<Bqty[b]>(state.B1[static_cast<Component>(b)]);
+                    face.Etot += ea * bb - eb * ba;
+                }
+            }
+        });
+    }
+
     constexpr static int nghosts = Reconstruction_t::nghosts;
 
     // the reconstructed variables, in their order in a line buffer: the cell-centred ones, then

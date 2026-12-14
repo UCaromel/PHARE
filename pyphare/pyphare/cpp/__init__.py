@@ -107,6 +107,10 @@ def mpi_barrier():
     return cpp_etc_lib().mpi_barrier()
 
 
+def mpi_bcast_bool(value, root=0):
+    return cpp_etc_lib().mpi_bcast_bool(value, root)
+
+
 def mpi_abort(code=1):
     """ends every rank, for errors where the other ranks may be blocked waiting on this one"""
     return cpp_etc_lib().mpi_abort(code)

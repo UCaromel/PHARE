@@ -3,6 +3,7 @@
 
 #include "core/data/field/field_traits.hpp"
 #include "core/data/ions/ion_population/particle_pack.hpp"
+#include "core/inner_boundary/ghost_elem_pack.hpp"
 
 namespace PHARE::amr
 {
@@ -22,8 +23,13 @@ concept IsParticlesResource = requires(ResourceView view) {
 };
 
 template<typename ResourceView>
+concept IsGhostElemPackResource = requires(ResourceView view) {
+    view.setBuffer(static_cast<core::GhostElemPack<ResourceView::dimension>*>(nullptr));
+};
+
+template<typename ResourceView>
 concept IsResource = IsFieldResource<ResourceView> or IsTensorFieldResource<ResourceView>
-                     or IsParticlesResource<ResourceView>;
+                     or IsParticlesResource<ResourceView> or IsGhostElemPackResource<ResourceView>;
 
 
 /** @brief HasRunTimeSubResources: the ResourceView has a runtime list of ResourceViews, like a

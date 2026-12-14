@@ -32,6 +32,7 @@ NO_DISCARD double min(double const local);
 NO_DISCARD double sum(double const local);
 
 NO_DISCARD bool any(bool);
+NO_DISCARD bool bcast(bool value, int const root = 0);
 NO_DISCARD bool any_errors();
 void log_error(std::string const key, std::string const val);
 

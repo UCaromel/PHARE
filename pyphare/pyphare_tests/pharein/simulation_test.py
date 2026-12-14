@@ -1544,6 +1544,200 @@ class TestTaggingPopulateDict(unittest.TestCase):
 
 
 
+class RecordingPopulator:
+    def __init__(self):
+        self.written = {}
+
+    def add_double(self, path, value):
+        self.written[path] = float(value)
+
+    def add_string(self, path, value):
+        self.written[path] = str(value)
+
+    def add_array_as_vector(self, path, value):
+        self.written[path] = [float(v) for v in value]
+
+
+class TestInnerBoundary(unittest.TestCase):
+    def setUp(self):
+        global_vars.sim = None
+
+    def tearDown(self):
+        global_vars.sim = None
+
+    @staticmethod
+    def body(**overrides):
+        ib = {
+            "name": "earth",
+            "shape": "sphere",
+            "center": (1.0, 2.0),
+            "radius": 0.5,
+            "condition_type": "fixed-state",
+            "density": 3.0,
+            "pressure": 0.25,
+        }
+        ib.update(overrides)
+        return ib
+
+    def simulation(self, **kwargs):
+        return simulation.Simulation(
+            time_step=0.001, time_step_nbr=10, cells=(20, 20), dl=(0.1, 0.1), **kwargs
+        )
+
+    def test_inner_boundary_fixed_state_is_accepted(self):
+        sim = self.simulation(inner_boundary=self.body())
+        dp = RecordingPopulator()
+        sim.inner_boundary.populate_dict(dp)
+        base = "simulation/inner_boundary"
+        self.assertEqual(dp.written[f"{base}/condition_type"], "fixed-state")
+        self.assertEqual(dp.written[f"{base}/shape"], "sphere")
+        self.assertEqual(dp.written[f"{base}/name"], "earth")
+        self.assertEqual(dp.written[f"{base}/center"], [1.0, 2.0])
+        self.assertEqual(dp.written[f"{base}/radius"], 0.5)
+        self.assertEqual(dp.written[f"{base}/density"], 3.0)
+        self.assertEqual(dp.written[f"{base}/pressure"], 0.25)
+
+    def test_inner_boundary_fixed_density_is_accepted(self):
+        ib = self.body(condition_type="fixed-density")
+        del ib["pressure"]
+        sim = self.simulation(inner_boundary=ib)
+        dp = RecordingPopulator()
+        sim.inner_boundary.populate_dict(dp)
+        base = "simulation/inner_boundary"
+        self.assertEqual(dp.written[f"{base}/condition_type"], "fixed-density")
+        self.assertEqual(dp.written[f"{base}/density"], 3.0)
+        self.assertNotIn(f"{base}/pressure", dp.written)
+
+    def test_inner_boundary_field_aligned_is_accepted(self):
+        sim = self.simulation(inner_boundary=self.body(condition_type="field-aligned"))
+        dp = RecordingPopulator()
+        sim.inner_boundary.populate_dict(dp)
+        base = "simulation/inner_boundary"
+        self.assertEqual(dp.written[f"{base}/condition_type"], "field-aligned")
+        self.assertEqual(dp.written[f"{base}/density"], 3.0)
+        self.assertEqual(dp.written[f"{base}/pressure"], 0.25)
+
+    def test_inner_boundary_field_aligned_requires_pressure(self):
+        ib = self.body(condition_type="field-aligned")
+        del ib["pressure"]
+        with self.assertRaisesRegex(ValueError, "pressure"):
+            self.simulation(inner_boundary=ib)
+
+    def test_inner_boundary_electric_field_antisymmetric_is_accepted(self):
+        ib = self.body(condition_type="field-aligned", electric_field="antisymmetric")
+        sim = self.simulation(inner_boundary=ib)
+        dp = RecordingPopulator()
+        sim.inner_boundary.populate_dict(dp)
+        base = "simulation/inner_boundary"
+        self.assertEqual(dp.written[f"{base}/electric_field"], "antisymmetric")
+
+    def test_inner_boundary_electric_field_defaults_to_zero(self):
+        sim = self.simulation(inner_boundary=self.body())
+        dp = RecordingPopulator()
+        sim.inner_boundary.populate_dict(dp)
+        self.assertEqual(dp.written["simulation/inner_boundary/electric_field"], "zero")
+
+    def test_inner_boundary_electric_field_rejects_unknown(self):
+        with self.assertRaisesRegex(ValueError, "electric_field"):
+            self.simulation(inner_boundary=self.body(electric_field="bogus"))
+
+    def test_inner_boundary_parallel_velocity_flux_tube_is_accepted(self):
+        ib = self.body(condition_type="field-aligned", parallel_velocity="flux-tube")
+        sim = self.simulation(inner_boundary=ib)
+        dp = RecordingPopulator()
+        sim.inner_boundary.populate_dict(dp)
+        base = "simulation/inner_boundary"
+        self.assertEqual(dp.written[f"{base}/parallel_velocity"], "flux-tube")
+
+    def test_inner_boundary_parallel_velocity_zero_normal_is_accepted(self):
+        ib = self.body(condition_type="field-aligned", parallel_velocity="zero-normal")
+        sim = self.simulation(inner_boundary=ib)
+        dp = RecordingPopulator()
+        sim.inner_boundary.populate_dict(dp)
+        base = "simulation/inner_boundary"
+        self.assertEqual(dp.written[f"{base}/parallel_velocity"], "zero-normal")
+
+    def test_inner_boundary_parallel_velocity_zero_normal_rejects_antisymmetric(self):
+        ib = self.body(
+            condition_type="field-aligned",
+            parallel_velocity="zero-normal",
+            electric_field="antisymmetric",
+        )
+        with self.assertRaisesRegex(ValueError, "requires electric_field"):
+            self.simulation(inner_boundary=ib)
+
+    def test_inner_boundary_parallel_velocity_requires_field_aligned(self):
+        with self.assertRaisesRegex(ValueError, "parallel_velocity"):
+            self.simulation(inner_boundary=self.body(parallel_velocity="flux-tube"))
+
+    def test_inner_boundary_parallel_velocity_rejects_unknown(self):
+        ib = self.body(condition_type="field-aligned", parallel_velocity="bogus")
+        with self.assertRaisesRegex(ValueError, "parallel_velocity"):
+            self.simulation(inner_boundary=ib)
+
+    def test_inner_boundary_fixed_density_rejects_pressure(self):
+        with self.assertRaisesRegex(ValueError, "pressure"):
+            self.simulation(inner_boundary=self.body(condition_type="fixed-density"))
+
+    def test_inner_boundary_fixed_density_requires_density(self):
+        ib = self.body(condition_type="fixed-density")
+        del ib["pressure"]
+        del ib["density"]
+        with self.assertRaisesRegex(ValueError, "density"):
+            self.simulation(inner_boundary=ib)
+
+    def test_no_inner_boundary_by_default(self):
+        self.assertIsNone(self.simulation().inner_boundary)
+
+    def test_inner_boundary_rejects_plane(self):
+        with self.assertRaisesRegex(ValueError, "shape"):
+            self.simulation(inner_boundary=self.body(shape="plane"))
+
+    def test_inner_boundary_rejects_unknown_condition(self):
+        with self.assertRaisesRegex(ValueError, "condition_type"):
+            self.simulation(inner_boundary=self.body(condition_type="reflective"))
+
+    def test_inner_boundary_requires_density_and_pressure(self):
+        for key in ("density", "pressure"):
+            ib = self.body()
+            del ib[key]
+            with self.assertRaisesRegex(ValueError, key):
+                self.simulation(inner_boundary=ib)
+            global_vars.sim = None
+
+    def test_inner_boundary_rejects_non_positive_state(self):
+        with self.assertRaisesRegex(ValueError, "density"):
+            self.simulation(inner_boundary=self.body(density=0.0))
+
+    def test_inner_boundary_center_must_match_dimension(self):
+        with self.assertRaisesRegex(ValueError, "center"):
+            self.simulation(inner_boundary=self.body(center=(1.0, 2.0, 3.0)))
+
+    def test_inner_boundary_rejects_unknown_safe_state_key(self):
+        with self.assertRaisesRegex(ValueError, "inactive_safe_state"):
+            self.simulation(inner_boundary=self.body(inactive_safe_state={"B": 1.0}))
+
+    def test_inner_boundary_safe_state_b1_broadcast(self):
+        sim = self.simulation(
+            inner_boundary=self.body(
+                inactive_safe_state={
+                    "B1": 2.0,
+                    "density": 4.0,
+                    "velocity": (1.0, 0.0, 0.5),
+                }
+            )
+        )
+        dp = RecordingPopulator()
+        sim.inner_boundary.populate_dict(dp)
+        base = "simulation/inner_boundary/inactive_safe_state"
+        for c in "xyz":
+            self.assertEqual(dp.written[f"{base}/B1/{c}"], 2.0)
+        self.assertEqual(dp.written[f"{base}/density"], 4.0)
+        self.assertEqual(dp.written[f"{base}/pressure"], 1.0)
+        self.assertEqual(dp.written[f"{base}/velocity/x"], 1.0)
+        self.assertEqual(dp.written[f"{base}/velocity/z"], 0.5)
+
+
 class TestPositivityFloors(unittest.TestCase):
     def setUp(self):
         global_vars.sim = None
