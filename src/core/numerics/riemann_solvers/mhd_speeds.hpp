@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <utility>
 
@@ -19,9 +20,16 @@ auto compute_fast_magnetosonic_(auto gamma, auto const& rho, auto const& B, auto
     auto const cA2    = BdotB * invRho;
     auto const cAdir2 = B * B * invRho;
 
-    return std::sqrt((c02 + cA2) * 0.5
-                     + std::sqrt(std::max(0.0, (c02 + cA2) * (c02 + cA2) - 4.0 * c02 * cAdir2))
-                           * 0.5);
+    auto const fast = std::sqrt(
+        (c02 + cA2) * 0.5
+        + std::sqrt(std::max(0.0, (c02 + cA2) * (c02 + cA2) - 4.0 * c02 * cAdir2)) * 0.5);
+
+    // A negative pressure or density has no wave speed: NaN, as the root of its square gives.
+    // Without it the speed can come out finite, and nothing stops the run on the corrupt state.
+    // Added rather than selected: GCC would move the speed into a branch of the select, and the
+    // face loops would not vectorise.
+    double const guard = ((c02 < 0.) | (cA2 < 0.)) ? std::numeric_limits<double>::quiet_NaN() : 0.;
+    return fast + guard;
 }
 
 auto compute_whistler_(auto const& invMeshSize, auto const& rho, auto const& BdotB)
