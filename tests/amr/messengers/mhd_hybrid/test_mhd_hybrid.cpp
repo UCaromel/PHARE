@@ -284,11 +284,12 @@ GhostValues refinedFromLevel0(CoupledSimulator& sim, double const time)
         strategy{*mhd.boundaryManager};
     strategy.registerIDs(id);
     SAMRAI::xfer::RefineAlgorithm algo;
-    algo.registerRefine(id, id, id,
-                        std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                            PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(
-                                PHARE::amr::RefinementConfig{}.order)),
-                        std::make_shared<PHARE::amr::TensorFieldFillPattern<2>>());
+    algo.registerRefine(
+        id, id, id,
+        std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<MHDVecFieldData>>(
+            PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(
+                PHARE::amr::RefinementConfig{}.order, PHARE::amr::RefinementLimiter{})),
+        std::make_shared<PHARE::amr::TensorFieldFillPattern<2>>());
     algo.createSchedule(sim.hierarchy->getPatchLevel(1), 0, sim.hierarchy, &strategy)
         ->fillData(time);
 
@@ -635,11 +636,12 @@ GhostValues refinedFromMirror(CoupledSimulator& sim, double const alpha, double 
     auto const eId      = *rm.getID(E.name());
     auto const mirrorId = *rm.getID(mirror.name());
     SAMRAI::xfer::RefineAlgorithm algo;
-    algo.registerRefine(eId, mirrorId, eId,
-                        std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<HybVecFieldData>>(
-                            PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(
-                                PHARE::amr::RefinementConfig{}.order)),
-                        std::make_shared<PHARE::amr::TensorFieldFillPattern<2>>());
+    algo.registerRefine(
+        eId, mirrorId, eId,
+        std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<HybVecFieldData>>(
+            PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(
+                PHARE::amr::RefinementConfig{}.order, PHARE::amr::RefinementLimiter{})),
+        std::make_shared<PHARE::amr::TensorFieldFillPattern<2>>());
     algo.createSchedule(sim.hierarchy->getPatchLevel(1), nullptr, 0, sim.hierarchy)->fillData(time);
 
     std::size_t k = 0;

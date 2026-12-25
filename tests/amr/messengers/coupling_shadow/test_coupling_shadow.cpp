@@ -787,20 +787,24 @@ struct Ops
 
     RefOp mB = std::make_shared<LoggingRefineOp>(
         "mhd.B", std::make_shared<KernelVecFieldRefineOperator<typename T::MVecData>>(
-                     makeMagneticRefineKernel<typename T::MLayout, typename T::MGrid>(order)));
+                     makeMagneticRefineKernel<typename T::MLayout, typename T::MGrid>(
+                         order, RefinementLimiter{})));
     RefOp mScalar = std::make_shared<LoggingRefineOp>(
         "mhd.scalar",
         std::make_shared<KernelFieldRefineOperator<typename T::MLayout, typename T::MGrid>>(
-            makeRefineKernel<typename T::MLayout, typename T::MGrid>(order)));
+            makeRefineKernel<typename T::MLayout, typename T::MGrid>(order, RefinementLimiter{})));
     RefOp mVec = std::make_shared<LoggingRefineOp>(
-        "mhd.vec", std::make_shared<KernelVecFieldRefineOperator<typename T::MVecData>>(
-                       makeRefineKernel<typename T::MLayout, typename T::MGrid>(order)));
+        "mhd.vec",
+        std::make_shared<KernelVecFieldRefineOperator<typename T::MVecData>>(
+            makeRefineKernel<typename T::MLayout, typename T::MGrid>(order, RefinementLimiter{})));
     RefOp hB = std::make_shared<LoggingRefineOp>(
         "hyb.B", std::make_shared<KernelVecFieldRefineOperator<typename T::HVecData>>(
-                     makeMagneticRefineKernel<typename T::HLayout, typename T::HGrid>(order)));
+                     makeMagneticRefineKernel<typename T::HLayout, typename T::HGrid>(
+                         order, RefinementLimiter{})));
     RefOp hE = std::make_shared<LoggingRefineOp>(
-        "hyb.E", std::make_shared<KernelVecFieldRefineOperator<typename T::HVecData>>(
-                     makeRefineKernel<typename T::HLayout, typename T::HGrid>(order)));
+        "hyb.E",
+        std::make_shared<KernelVecFieldRefineOperator<typename T::HVecData>>(
+            makeRefineKernel<typename T::HLayout, typename T::HGrid>(order, RefinementLimiter{})));
     RefOp pInterior = std::make_shared<LoggingRefineOp>(
         "hyb.partInterior", std::make_shared<typename T::RefParams::InteriorParticleRefineOp>());
     RefOp pLevelGhostOld = std::make_shared<LoggingRefineOp>(

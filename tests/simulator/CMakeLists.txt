@@ -22,6 +22,7 @@ add_no_mpi_python3_test(multi_species_momentum test_multi_species_momentum.py ${
 add_no_mpi_python3_test(coupled_lifecycle test_coupled_lifecycle.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_spawn test_coupled_spawn.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_spawn_errors test_coupled_spawn_errors.py ${CMAKE_CURRENT_BINARY_DIR})
+add_no_mpi_python3_test(coupled_refinement_limiter test_coupled_refinement_limiter.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_electric test_coupled_electric.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_three_levels test_coupled_three_levels.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_diagnostics test_coupled_diagnostics.py ${CMAKE_CURRENT_BINARY_DIR})

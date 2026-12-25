@@ -27,10 +27,12 @@ def run(kwargs):
 
 
 class CoupledSpawnErrorsTest(unittest.TestCase):
-    def assertSpawnError(self, kwargs, message):
+    def assertSpawnError(
+        self, kwargs, message, where="MHD-hybrid particle spawn: level 1, cell"
+    ):
         result = run(kwargs)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("MHD-hybrid particle spawn: level 1, cell", result.stderr)
+        self.assertIn(where, result.stderr)
         self.assertIn(message, result.stderr)
 
     def test_negative_density(self):
@@ -45,6 +47,15 @@ class CoupledSpawnErrorsTest(unittest.TestCase):
         self.assertSpawnError(
             "rho=lambda x, y: 1.0 + 0 * x, p=lambda x, y: 0.05 + 0 * x",
             "ion pressure Pi = P - Pe =",
+        )
+
+    def test_coarse_cell_below_electron_pressure_with_a_limiter(self):
+        # the ion pressure is refined from the coarse cells: the run stops on the coarse one
+        self.assertSpawnError(
+            "rho=lambda x, y: 1.0 + 0 * x, p=lambda x, y: 0.05 + 0 * x, "
+            "refinement_limiter='mc_gate'",
+            "ion pressure Pi = P - Pe =",
+            "MHD-hybrid refinement, coarse cell: level 0, cell",
         )
 
 

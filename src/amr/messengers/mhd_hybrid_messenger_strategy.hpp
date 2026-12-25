@@ -21,6 +21,7 @@
 #include "amr/messengers/mhd_messenger.hpp"
 #include "amr/messengers/mhd_messenger_info.hpp"
 #include "amr/messengers/mhd_hybrid_spawn_patch_strategy.hpp"
+#include "amr/messengers/ion_pressure_refine_patch_strategy.hpp"
 #include "amr/messengers/composite_refine_patch_strategy.hpp"
 #include "amr/messengers/refinement_config.hpp"
 #include "amr/messengers/refiner_pool.hpp"
@@ -202,7 +203,9 @@ namespace amr
      *
      * The first hybrid level carries a copy of the MHD conserved state (rho, rhoV, Etot1, B1, the
      * MHD model's own patch data), the "shadow", filled from the MHD level below by the
-     * schedules and operators MHD level pairs use. Both models evolve B1, the magnetic field
+     * schedules and operators MHD level pairs use. With a refinement limiter, the shadow Etot1 is
+     * not refined itself: it is rebuilt from the refined ion pressure P - Pe, which the ions
+     * are made with (IonPressureRefinePatchStrategy). Both models evolve B1, the magnetic field
      * without the external field B0: the B of the hybrid model and "B" below are B1. B0 is never
      * exchanged: each model computes its own on its levels, and what is evaluated on a level takes
      * the B0 of that level. From the shadow:
@@ -286,6 +289,8 @@ namespace amr
         using MHDVecFieldData = TensorFieldData<1, MHDLayout, MHDGrid, core::MHDQuantity>;
 
         using SpawnStrategy = MHDHybridSpawnPatchStrategy<MHDModel, HybridModel>;
+        using IonPressureStrategy
+            = IonPressureRefinePatchStrategy<MHDFieldData, MHDVecFieldData, SpawnStrategy>;
         using MHDStateT     = MHDModel::state_type;
         using MHDFluxes     = core::AllFluxes<MHDField, MHDVecField>;
         using Crossings     = HybridMessengerStrategy<HybridModel>::Crossings;
@@ -523,6 +528,7 @@ namespace amr
             auto const levelPh = hierarchy->getPatchLevel(ln);
             assertFirstLevel_(ln);
 
+            spawn_->domainFillsAreRegrids(false);
             {
                 SpawnTarget target{*spawn_, SpawnSet::domain, mhdStateIndex_, initDataTime, ions};
                 shadowInitRefiners_.fillTransient(hierarchy, levelPh, initDataTime);
@@ -569,6 +575,7 @@ namespace amr
                                 level, oldLevel)
                 ->fillData(initDataTime);
 
+            spawn_->domainFillsAreRegrids(true);
             {
                 SpawnTarget target{*spawn_, SpawnSet::domain, mhdStateIndex_, initDataTime, ions};
                 shadowInitRefiners_.regrid(hierarchy, levelNumber, oldLevel, initDataTime);
@@ -1091,27 +1098,71 @@ namespace amr
         }
 
 
+        // The operators of the MHD state (rho, rhoV, B1) take the refinement limiter of the run, in
+        // every fill of the shadow and in the recursion frames of the second hybrid level. With a
+        // limiter, Etot1 is not refined itself but rebuilt from the refined ion pressure
+        // (makeIonPressureStrategy_).
         void makeRefineOperators_(RefinementConfig const& config)
         {
+            refinementConfig_ = config;
             mhdFieldRefineOp_ = std::make_shared<KernelFieldRefineOperator<MHDLayout, MHDGrid>>(
-                makeRefineKernel<MHDLayout, MHDGrid>(config.order));
+                makeRefineKernel<MHDLayout, MHDGrid>(config.order, config.limiter));
             mhdVecFieldRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                makeRefineKernel<MHDLayout, MHDGrid>(config.order));
+                makeRefineKernel<MHDLayout, MHDGrid>(config.order, config.limiter));
             mhdBRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                makeMagneticRefineKernel<MHDLayout, MHDGrid>(config.order));
-            // as HybridHybridMessengerStrategy::makeRefineOperators_
+                makeMagneticRefineKernel<MHDLayout, MHDGrid>(config.order, config.limiter));
+            // as HybridHybridMessengerStrategy::makeRefineOperators_: not limited
+            RefinementLimiter const none{};
             EfieldRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<HybVecFieldData>>(
-                makeRefineKernel<GridLayoutT, GridT>(config.order));
+                makeRefineKernel<GridLayoutT, GridT>(config.order, none));
             chargeDensityRefineOp_
                 = std::make_shared<KernelFieldRefineOperator<GridLayoutT, GridT>>(
-                    makeRefineKernel<GridLayoutT, GridT>(config.order));
+                    makeRefineKernel<GridLayoutT, GridT>(config.order, none));
             chargeFluxRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<HybVecFieldData>>(
-                makeRefineKernel<GridLayoutT, GridT>(config.order));
+                makeRefineKernel<GridLayoutT, GridT>(config.order, none));
         }
 
 
-        // the patch strategies of the MHD state, as between two MHD levels, then the spawn,
-        // which reads B after the divergence-preserving touch-up
+        // The refine operator of the shadow Etot1: without a limiter, that of the other fields.
+        // With one, Etot1 is computed by ionPressureStrategy_, made here, and the message of a
+        // spawn that stops names the coarse cells of the stencil without a positive ion pressure.
+        void makeIonPressureStrategy_()
+        {
+            if (refinementConfig_.limiter.rule() == FieldRefinementLimiter::None)
+            {
+                Etot1RefineOp_ = mhdFieldRefineOp_;
+                return;
+            }
+
+            auto const [rhoId, rhoVId, Etot1Id, B1Id]
+                = mhdRM_->getIDsList(rho_.name(), rhoV_.name(), Etot1_.name(), B1_.name());
+            ionPressureStrategy_ = std::make_shared<IonPressureStrategy>(
+                makeRefineKernel<MHDLayout, MHDGrid>(refinementConfig_.order,
+                                                     refinementConfig_.limiter),
+                *spawn_,
+                typename IonPressureStrategy::IDs{
+                    .rho = rhoId, .rhoV = rhoVId, .Etot1 = Etot1Id, .B1 = B1Id},
+                firstLevel_);
+            Etot1RefineOp_ = ionPressureStrategy_->etot1Operator();
+
+            spawn_->explainInvalidCellsWith([&strategy = *ionPressureStrategy_](
+                                                patch_t const& coarse, auto const& cell) {
+                std::string causes;
+                strategy.forEachInvalidNeighbour(
+                    coarse, cell, [&](auto const& neighbour, double const rho, auto const& s) {
+                        causes += "; it is refined from a coarse neighbour, "
+                                  + SpawnStrategy::describeInvalidCell(
+                                      coarse.getPatchLevelNumber(), neighbour,
+                                      coarse.getPatchData(strategy.ids().Etot1)->getTime(), rho, s);
+                    });
+                return causes;
+            });
+        }
+
+
+        // the patch strategies of the MHD state, as between two MHD levels, then with a limiter
+        // the rebuild of Etot1, which reads B after the divergence-preserving touch-up, then the
+        // spawn, which reads the whole state
         std::shared_ptr<CompositeRefinePatchStrategy> makeShadowStrategy_() const
         {
             auto const [rhoId, rhoVId, Etot1Id, B1Id]
@@ -1126,16 +1177,20 @@ namespace amr
             auto Etot1Strat = std::make_shared<MHDFieldStrategy>(*mhdBoundaryManager_);
             Etot1Strat->registerIDs(Etot1Id);
 
-            return std::make_shared<CompositeRefinePatchStrategy>(
-                std::vector<CompositeRefinePatchStrategy::strategy_ptr>{
-                    magStrat, rhoStrat, rhoVStrat, Etot1Strat, spawn_});
+            std::vector<CompositeRefinePatchStrategy::strategy_ptr> strategies{
+                magStrat, rhoStrat, rhoVStrat, Etot1Strat};
+            if (ionPressureStrategy_)
+                strategies.push_back(ionPressureStrategy_);
+            strategies.push_back(spawn_);
+            return std::make_shared<CompositeRefinePatchStrategy>(std::move(strategies));
         }
 
 
-        // the shadow is filled as an MHD level from the MHD level below
-        // (see MHDMessenger::registerInitComms_ and registerGhostComms_)
+        // the shadow is filled as an MHD level from the MHD level below, but for Etot1 with a
+        // limiter (see MHDMessenger::registerInitComms_ and registerGhostComms_)
         void registerShadowComms_()
         {
+            makeIonPressureStrategy_();
             auto const strategy = makeShadowStrategy_();
 
             shadowInitRefiners_.addRefiner(
@@ -1146,7 +1201,7 @@ namespace amr
                   .fillPattern = overwriteInteriorMHDTFfillPattern_},
                  {.dst = rho_.name(), .src = rho_.name(), .refineOp = mhdFieldRefineOp_},
                  {.dst = rhoV_.name(), .src = rhoV_.name(), .refineOp = mhdVecFieldRefineOp_},
-                 {.dst = Etot1_.name(), .src = Etot1_.name(), .refineOp = mhdFieldRefineOp_}},
+                 {.dst = Etot1_.name(), .src = Etot1_.name(), .refineOp = Etot1RefineOp_}},
                 strategy);
 
             shadowGhostRefiners_.addRefiner(B1_.name(),
@@ -1175,7 +1230,7 @@ namespace amr
                                               .src         = Etot1_.name(),
                                               .told        = MHDMessenger<MHDModel>::EtotOldName,
                                               .tnew        = Etot1_.name(),
-                                              .refineOp    = mhdFieldRefineOp_,
+                                              .refineOp    = Etot1RefineOp_,
                                               .timeOp      = mhdFieldTimeOp_,
                                               .fillPattern = nonOverwriteMHDFieldFillPattern_}},
                                             strategy);
@@ -1598,7 +1653,7 @@ namespace amr
                                          m.nonOverwriteMHDFieldFillPattern_);
                 algorithm.registerRefine(rhoVId, rhoVId, rhoVId, m.mhdVecFieldRefineOp_,
                                          m.nonOverwriteInteriorMHDTFfillPattern_);
-                algorithm.registerRefine(Etot1Id, Etot1Id, Etot1Id, m.mhdFieldRefineOp_,
+                algorithm.registerRefine(Etot1Id, Etot1Id, Etot1Id, m.Etot1RefineOp_,
                                          m.nonOverwriteMHDFieldFillPattern_);
             }
 
@@ -2549,6 +2604,8 @@ namespace amr
         std::uint64_t mhdStateIndex_ = 0;
         RestartState restartState_{seedBase_, mhdStateIndex_};
         std::shared_ptr<SpawnStrategy> spawn_;
+        RefinementConfig refinementConfig_;
+        std::shared_ptr<IonPressureStrategy> ionPressureStrategy_; //!< with a limiter only
         std::vector<std::string> populationNames_;
         std::shared_ptr<LevelGhostParticleSource> particleSource_;
 
@@ -2563,6 +2620,7 @@ namespace amr
         RefOp_ptr mhdFieldRefineOp_;
         RefOp_ptr mhdVecFieldRefineOp_;
         RefOp_ptr mhdBRefineOp_;
+        RefOp_ptr Etot1RefineOp_; //!< set by makeIonPressureStrategy_
         RefOp_ptr EfieldRefineOp_;
         RefOp_ptr chargeDensityRefineOp_;
         RefOp_ptr chargeFluxRefineOp_; //!< same weights as chargeDensityRefineOp_

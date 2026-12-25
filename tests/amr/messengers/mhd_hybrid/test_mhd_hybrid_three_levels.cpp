@@ -259,7 +259,8 @@ void refineMHDB(CoupledSimulator& sim, int const ln, double const time)
     SAMRAI::xfer::RefineAlgorithm algo;
     algo.registerRefine(id, id, id,
                         std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                            PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(order)),
+                            PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(
+                                order, PHARE::amr::RefinementLimiter{})),
                         std::make_shared<PHARE::amr::TensorFieldFillPattern<2, 1, true>>());
     algo.createSchedule(level(sim, ln), nullptr, ln - 1, sim.hierarchy, &strategy)->fillData(time);
 }
@@ -274,7 +275,8 @@ void refineHybrid(CoupledSimulator& sim, int const ln, std::string const& dst,
     SAMRAI::xfer::RefineAlgorithm algo;
     algo.registerRefine(dstId, srcId, dstId,
                         std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<HybVecFieldData>>(
-                            PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(order)));
+                            PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(
+                                order, PHARE::amr::RefinementLimiter{})));
     algo.createSchedule(level(sim, ln), nullptr, ln - 1, sim.hierarchy)->fillData(time);
 }
 
@@ -355,7 +357,8 @@ NodeValues referenceB(CoupledSimulator& sim, double const alpha, double const ti
         algo.registerRefine(
             id, id, id,
             std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(order)),
+                PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(
+                    order, PHARE::amr::RefinementLimiter{})),
             std::make_shared<PHARE::amr::TensorFieldFillPattern<2>>());
         algo.createSchedule(level(sim, 2), 1, sim.hierarchy, &strategy)->fillData(time);
     }
@@ -502,7 +505,8 @@ TEST(MHDHybridThreeLevels, Level2GhostsAreLevel0RefinedTwiceAtAnyTimeOfTheSubste
                 algo.registerRefine(
                     id, id, id,
                     std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<HybVecFieldData>>(
-                        PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(order)),
+                        PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(
+                            order, PHARE::amr::RefinementLimiter{})),
                     std::make_shared<PHARE::amr::TensorFieldFillPattern<2>>());
                 algo.createSchedule(level(sim, 2), 1, sim.hierarchy)->fillData(time);
             }
@@ -695,6 +699,60 @@ TEST(MHDHybridThreeLevels, RecursionFramesMakeTheParticlesOfLevel1LevelGhostCell
     EXPECT_EQ(coupledStrategy(sim).mhdStateIndex(), 1u);
     EXPECT_GT(expectSameAsLevel1(sim, recordSourceFill(sim, t0), ghostNew), 0u);
 }
+
+
+#ifdef PHARE_TEST_LIMITER
+/*
+ * The level ghosts of level 1 read coarse cells under level 1. One of them without a positive ion
+ * pressure does not stop the fill by itself; when it makes that of a refined cell negative the
+ * spawn stops, and names both. The coarse cell that holds the refined one stops the run if its
+ * own ion pressure is not positive.
+ */
+TEST(MHDHybridLimiter, ASpawnThatStopsNamesTheCoarseCell)
+{
+    // level 1 covers the level 0 cells 8 to 23; P of its cells (i, 13 to 18) += dP[i]
+    auto const messageWith = [](std::map<int, double> const& dP) -> std::string {
+        CoupledSimulator sim;
+        double const t0 = sim.currentTime();
+        double const t1 = t0 + sim.timeStep();
+        setMHDStep(sim, t0, t1, 0.);
+        auto& mhd = *sim.getMHDModel();
+        auto& E   = mhd.state.Etot1;
+        for (auto& patch : mhd.resourcesManager->enumerate(*level(sim, 0), E))
+            PHARE::amr::layoutFromPatch<MHDLayout>(*patch).ghost_amr_lcl_idx(
+                E, [&](auto const& amr, auto const& lcl) {
+                    if (auto const it = dP.find(amr[0]);
+                        it != dP.end() and amr[1] >= 13 and amr[1] <= 18)
+                        E(lcl) += it->second / (5. / 3. - 1.);
+                });
+        try
+        {
+            messenger(sim, 1).firstStep(*sim.getHybridModel(), *level(sim, 1), t0, t0, t1);
+        }
+        catch (std::runtime_error const& e)
+        {
+            return e.what();
+        }
+        return "";
+    };
+    auto const has = [](std::string const& message, std::string const& part) {
+        return message.find(part) != std::string::npos;
+    };
+
+    // Pi is 0.55 or 0.9 everywhere
+    EXPECT_EQ(messageWith({}), "");
+
+    auto const parent = messageWith({{7, -1.}});
+    EXPECT_TRUE(has(parent, "MHD-hybrid refinement, coarse cell: level 0, cell (7,")) << parent;
+
+    // the covered cell alone: the slope of its outer neighbour is limited to zero
+    EXPECT_EQ(messageWith({{8, -5.}}), "");
+
+    auto const neighbour = messageWith({{8, -5.}, {6, 6.}});
+    EXPECT_TRUE(has(neighbour, "MHD-hybrid particle spawn: level 1, cell (15,")) << neighbour;
+    EXPECT_TRUE(has(neighbour, "refined from a coarse neighbour, level 0, cell (8,")) << neighbour;
+}
+#endif
 
 
 /*
@@ -1779,6 +1837,13 @@ int main(int argc, char** argv)
 #ifdef PHARE_TEST_TWO_LEVELS
     // the job has no level 2: only the tests that do not need it
     ::testing::GTEST_FLAG(filter) = "MHDHybridMomentRefresh.*";
+#endif
+#ifdef PHARE_TEST_LIMITER
+    // the tests whose reference does not use the unlimited refinement
+    ::testing::GTEST_FLAG(filter)
+        = "MHDHybridLimiter.*"
+          ":MHDHybridThreeLevels.RecursionFramesMakeTheParticlesOfLevel1LevelGhostCells"
+          ":MHDHybridThreeLevels.TwoCoarseStepsLeaveLevel2FiniteAndTheDataWhereItBelongs";
 #endif
     PHARE::SamraiLifeCycle samsam(argc, argv);
     return RUN_ALL_TESTS();
