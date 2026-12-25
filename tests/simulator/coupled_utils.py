@@ -115,11 +115,13 @@ def config(
     level1_boxes=None,
     interp_order=1,
     external_field=None,
+    profiles=None,
     **kwargs,
 ):
     """level 1 inside the level 0 boxes `boxes`, level 2 inside the level 1 boxes
     `level1_boxes` if given; MHD on level 0 and hybrid above, or MHD everywhere; external_field
-    is the potential a0z of an external field, which the fields of this deck are then added to"""
+    is the potential a0z of an external field, which the fields of this deck are then added to;
+    profiles replaces some of the velocity and field profiles of this file, by name"""
     global_vars.sim = None
     boxes = boxes if boxes is not None else {"B0": Box2D(8, 23)}
     refinement_boxes = {"L0": boxes}
@@ -148,7 +150,15 @@ def config(
     if external_field is not None:
         ph.UserDefinedExternalField(a0z=external_field)
     pops = populations(ppc, seed) if coupled else {}
-    ph.MHDModel(density=rho, vx=vx, vy=vy, vz=vz, p=p, **evolved_field(bx, by, bz), **pops)
+    f = {"vx": vx, "vy": vy, "vz": vz, "bx": bx, "by": by, "bz": bz} | (profiles or {})
+    velocity = {name: f[name] for name in ("vx", "vy", "vz")}
+    ph.MHDModel(
+        density=rho,
+        p=p,
+        **velocity,
+        **evolved_field(f["bx"], f["by"], f["bz"]),
+        **pops,
+    )
     if coupled:
         ph.ElectronModel(closure="isothermal", Te=Te)
     return sim
