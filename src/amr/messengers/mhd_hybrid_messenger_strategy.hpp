@@ -527,6 +527,7 @@ namespace amr
             auto const levelPh = hierarchy->getPatchLevel(ln);
             assertFirstLevel_(ln);
 
+            spawn_->domainFillsAreRegrids(false);
             {
                 SpawnTarget target{*spawn_, SpawnSet::domain, mhdStateIndex_, initDataTime, ions};
                 shadowInitRefiners_.fillTransient(hierarchy, levelPh, initDataTime);
@@ -573,6 +574,7 @@ namespace amr
                                 level, oldLevel)
                 ->fillData(initDataTime);
 
+            spawn_->domainFillsAreRegrids(true);
             {
                 SpawnTarget target{*spawn_, SpawnSet::domain, mhdStateIndex_, initDataTime, ions};
                 shadowInitRefiners_.regrid(hierarchy, levelNumber, oldLevel, initDataTime);
