@@ -158,50 +158,15 @@ public:
                  Interpolator& interpolator, GridLayout const& layout,
                  ParticleSelector const& selector)
     {
-        double const coef1      = accelerationCoef(charge, mass);
-        auto const halfDtOverDl = halfDtOverDl_;
-        auto& particles         = range.array();
-        auto const end          = range.iend();
+        double const coef1 = accelerationCoef(charge, mass);
+        auto& particles    = range.array();
+        auto const end     = range.iend();
 
         preCrossings_.clear();
         postCrossings_.clear();
 
-        auto moveOne = [&](std::size_t const idx) {
-            auto& currPart = hyb::rawAt(particles, idx);
-
-            std::array<int, dim> midCell;
-            if (!advancePosition_(halfDtOverDl, currPart, currPart, midCell)) [[unlikely]]
-                throwMovedTwoCells_("PrePush", halfDtOverDl, currPart);
-            if (midCell != currPart.iCell)
-            {
-                preCrossings_.push_back({idx, currPart.iCell, midCell});
-                currPart.iCell = midCell;
-            }
-
-            auto const& local_em = interpolator(currPart, emFields, layout);
-            accelerate_(currPart, local_em, coef1);
-
-            std::array<int, dim> newCell;
-            if (!advancePosition_(halfDtOverDl, currPart, currPart, newCell)) [[unlikely]]
-                throwPostPushAfterPrePush_(range, idx, local_em, layout);
-            if (newCell != midCell)
-            {
-                postCrossings_.push_back({idx, midCell, newCell});
-                currPart.iCell = newCell;
-            }
-        };
-
         auto const fields = blockFields_(emFields, layout);
         PushBlock block;
-        // xsimd: crossings and lanes written back by writeBackLanesAoS_ (register transpose),
-        // where it is faster than the per-lane write-back: GCC in 2D and 3D, clang in 3D
-#if PHARE_HYB_XSIMD and defined(__clang__)
-        constexpr bool vecWB = dim == 3;
-#elif PHARE_HYB_XSIMD
-        constexpr bool vecWB = dim > 1;
-#else
-        constexpr bool vecWB = false;
-#endif
         pushBlocks_<Interpolator, Backend>(
             particles, range.ibegin(), end, fields, coef1, block,
             [&](std::size_t const idx, std::size_t const n, bool const ok) {
@@ -210,35 +175,10 @@ public:
                     // a particle of the block ends a half step more than 2 cells from the origin
                     // of its starting cell: the scalar path throws the same exception as move()
                     for (auto i = idx; i < idx + n; ++i)
-                        moveOne(i);
+                        moveOneInPlace_(range, i, emFields, interpolator, layout, coef1);
                     return;
                 }
-#if PHARE_HYB_XSIMD
-                if constexpr (vecWB)
-                {
-                    writeBackLanesAoS_(particles, idx, n, block);
-                    return;
-                }
-#endif
-                for (std::size_t l = 0; l < n; ++l)
-                {
-                    auto& part = hyb::rawAt(particles, idx + l);
-                    std::array<int, dim> oldCell, midCell, newCell;
-                    for (std::size_t iDim = 0; iDim < dim; ++iDim)
-                    {
-                        oldCell[iDim]    = part.iCell[iDim];
-                        midCell[iDim]    = block.midCell[iDim][l];
-                        newCell[iDim]    = block.cell[iDim][l];
-                        part.delta[iDim] = block.delta[iDim][l];
-                    }
-                    for (std::size_t c = 0; c < 3; ++c)
-                        part.v[c] = block.v[c][l];
-                    if (midCell != oldCell)
-                        preCrossings_.push_back({idx + l, oldCell, midCell});
-                    if (newCell != midCell)
-                        postCrossings_.push_back({idx + l, midCell, newCell});
-                    part.iCell = newCell;
-                }
+                writeBackBlock_(particles, idx, n, block);
             });
 
         if (particles.mapValid()) // a sorted array does not keep its cell map
@@ -416,14 +356,32 @@ public:
                                            targets, cellDep, keep);
     }
 
+    /** moveInPlace of a whole sorted array (cell kernels, no cell map) that also deposits the
+     * pushed particles whose new AMR cell is kept, instead of reading them again afterwards
+     */
+    template<typename Particles, typename Targets, typename CellDep, typename Keep>
+    void moveInPlaceDepositCell(Particles& particles, Electromag const& emFields,
+                                Interpolator& interpolator, GridLayout const& layout,
+                                double const coef1, Targets const& targets, CellDep& cellDep,
+                                Keep const& keep)
+    {
+        PHARE_LOG_SCOPE(3, "Boris::moveInPlaceDepositCell");
+        assert(cellKernels_ and particles.csrValid() and !particles.mapValid());
+        preCrossings_.clear();
+        postCrossings_.clear();
+        pushEachDepositRows_<hyb::Backend, /*inPlace=*/true>(particles, emFields, interpolator,
+                                                             layout, coef1, targets, cellDep, keep);
+    }
+
     /** pushEachDepositCell for a sorted array: the pushed lanes of a cell row are buffered, then
      * deposited together (CellDeposit::depositRow). Lanes that left the row's cell are deposited
-     * one by one.
+     * one by one. inPlace: the pushed particles are also written back, their cell changes
+     * recorded as in moveInPlace.
      */
-    template<typename Backend, typename Particles, typename Targets, typename CellDep,
-             typename Keep>
+    template<typename Backend, bool inPlace = false, typename Particles, typename Targets,
+             typename CellDep, typename Keep>
     [[gnu::noinline]] void
-    pushEachDepositRows_(Particles const& particles, Electromag const& emFields,
+    pushEachDepositRows_(Particles& particles, Electromag const& emFields,
                          Interpolator& interpolator, GridLayout const& layout, double const coef1,
                          Targets const& targets, CellDep& cellDep, Keep const& keep)
     {
@@ -443,12 +401,19 @@ public:
             lanes.v[c] = block.v[c];
         lanes.weight = weight;
 
-        // a particle of the block moves more than one cell: push() throws
+        // a particle of the block moves more than one cell: the scalar push throws
         auto scalarBlock = [&](std::size_t const idx, std::size_t const n) {
             for (auto i = idx; i < idx + n; ++i)
             {
                 Particle_t pushed = hyb::rawAt(particles, i);
-                push(pushed, emFields, interpolator, layout, coef1);
+                if constexpr (inPlace)
+                {
+                    auto range = makeRange(particles, 0, hyb::rawSize(particles));
+                    moveOneInPlace_(range, i, emFields, interpolator, layout, coef1);
+                    pushed = hyb::rawAt(particles, i);
+                }
+                else
+                    push(pushed, emFields, interpolator, layout, coef1);
                 if (keep(pushed.iCell))
                     interpolator.depositOn(pushed, targets, layout);
             }
@@ -499,9 +464,16 @@ public:
                 for (std::size_t l = 0; l < blockSize; ++l)
                     lanesIn.weight[l] = l < n ? hyb::rawAt(particles, i + l).weight : 0.;
 
-                if (out != 0 or !keepRow) [[unlikely]]
+                if constexpr (inPlace)
                 {
                     storeLanes_(block, delta, newCell, v);
+                    writeBackBlock_(particles, i, n, block);
+                }
+
+                if (out != 0 or !keepRow) [[unlikely]]
+                {
+                    if constexpr (!inPlace)
+                        storeLanes_(block, delta, newCell, v);
                     std::copy(lanesIn.weight, lanesIn.weight + blockSize, weight);
                     // most lanes left, or a row outside the kept cells
                     if (!keepRow or 2 * static_cast<std::size_t>(std::popcount(out)) > n)
@@ -563,6 +535,8 @@ public:
             }
             for (std::size_t l = 0; l < blockSize; ++l)
                 weight[l] = hyb::rawAt(particles, i + std::min(l, n - 1)).weight;
+            if constexpr (inPlace)
+                writeBackBlock_(particles, i, n, block);
             depositAnyCell(n, laneCell(0));
         }
         cellDep.end();
@@ -1916,6 +1890,77 @@ private:
     }
 
 #endif // PHARE_HYB_XSIMD
+
+    /** scalar push of particle idx of moveInPlace, crossings recorded, throws as move() */
+    void moveOneInPlace_(ParticleRange& range, std::size_t const idx, Electromag const& emFields,
+                         Interpolator& interpolator, GridLayout const& layout, double const coef1)
+    {
+        auto const halfDtOverDl = halfDtOverDl_;
+        auto& currPart          = hyb::rawAt(range.array(), idx);
+
+        std::array<int, dim> midCell;
+        if (!advancePosition_(halfDtOverDl, currPart, currPart, midCell)) [[unlikely]]
+            throwMovedTwoCells_("PrePush", halfDtOverDl, currPart);
+        if (midCell != currPart.iCell)
+        {
+            preCrossings_.push_back({idx, currPart.iCell, midCell});
+            currPart.iCell = midCell;
+        }
+
+        auto const& local_em = interpolator(currPart, emFields, layout);
+        accelerate_(currPart, local_em, coef1);
+
+        std::array<int, dim> newCell;
+        if (!advancePosition_(halfDtOverDl, currPart, currPart, newCell)) [[unlikely]]
+            throwPostPushAfterPrePush_(range, idx, local_em, layout);
+        if (newCell != midCell)
+        {
+            postCrossings_.push_back({idx, midCell, newCell});
+            currPart.iCell = newCell;
+        }
+    }
+
+    // xsimd: crossings and lanes written back by writeBackLanesAoS_ (register transpose),
+    // where it is faster than the per-lane write-back: GCC in 2D and 3D, clang in 3D
+#if PHARE_HYB_XSIMD and defined(__clang__)
+    static constexpr bool vectorWriteBack = dim == 3;
+#elif PHARE_HYB_XSIMD
+    static constexpr bool vectorWriteBack = dim > 1;
+#endif
+
+    /** the lanes l < n of a pushed block to the particles [first, first + n), cell changes
+     * recorded in preCrossings_ and postCrossings_ */
+    template<typename Particles>
+    [[gnu::always_inline]] void writeBackBlock_(Particles& particles, std::size_t const first,
+                                                std::size_t const n, PushBlock const& block)
+    {
+#if PHARE_HYB_XSIMD
+        if constexpr (vectorWriteBack)
+        {
+            writeBackLanesAoS_(particles, first, n, block);
+            return;
+        }
+#endif
+        for (std::size_t l = 0; l < n; ++l)
+        {
+            auto& part = hyb::rawAt(particles, first + l);
+            std::array<int, dim> oldCell, midCell, newCell;
+            for (std::size_t iDim = 0; iDim < dim; ++iDim)
+            {
+                oldCell[iDim]    = part.iCell[iDim];
+                midCell[iDim]    = block.midCell[iDim][l];
+                newCell[iDim]    = block.cell[iDim][l];
+                part.delta[iDim] = block.delta[iDim][l];
+            }
+            for (std::size_t c = 0; c < 3; ++c)
+                part.v[c] = block.v[c][l];
+            if (midCell != oldCell)
+                preCrossings_.push_back({first + l, oldCell, midCell});
+            if (newCell != midCell)
+                postCrossings_.push_back({first + l, midCell, newCell});
+            part.iCell = newCell;
+        }
+    }
 
     /** the particles [begin, end) pushed by blocks of blockSize into block, after(idx, n, ok)
      * called for each block in ascending idx (ok: pushBlock_'s return).

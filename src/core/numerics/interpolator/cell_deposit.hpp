@@ -140,6 +140,10 @@ public:
     // rather than block by block with rowBlock, which is as fast in 3D at order 1
     static constexpr bool bufferedRows = !(dim == 3 and interpOrder == 1);
 
+    // corrector of a sorted array: the particles deposited while they are pushed, before the sort,
+    // rather than read again after it, which is as fast in 3D at orders 2 and 3
+    static constexpr bool fusedCorrector = dim < 3 or interpOrder == 1;
+
     // blocks buffered at a time; a longer row is deposited in several parts
     static constexpr std::size_t maxRowBlocks = 32;
 
