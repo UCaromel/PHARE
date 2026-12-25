@@ -1,6 +1,7 @@
 // The hybrid Ohm's law evaluated from a fluid (MHD) state (ohm_from_fluid.hpp), 2D, on one patch
-// of an analytic state: each of its terms (ideal, Hall, electron pressure, resistive,
-// hyper-resistive) equals the discrete formula written out below to round-off, the whole
+// of an analytic state: each of its terms (ideal and Hall, electron pressure, resistive,
+// hyper-resistive, density floor) equals the discrete formula written out below to round-off, the
+// charge density and flux are the means of the cells, one node beyond the patch too, the whole
 // converges to the continuous E at second order, and the E of a coarse patch refined onto a fine
 // one agrees with the hybrid Ohm of the fine patch on the same state, its resistive and
 // hyper-resistive part at second order.
@@ -47,6 +48,7 @@ constexpr double chargePerMass = 0.8;
 constexpr double Te            = 0.15;
 constexpr double eta           = 0.1;
 constexpr double nu            = 0.1;
+constexpr double noFloor       = 1e-3; // a density floor the state never reaches
 
 OhmInfo const ideal{0., 0., HyperMode::constant};
 OhmInfo const resistive{eta, 0., HyperMode::constant};
@@ -87,22 +89,18 @@ std::array<double, 3> cross(std::array<double, 3> const& a, std::array<double, 3
 }
 
 // the continuous E: -(V - J/ne) x B - Te grad(ln ne) + eta J - nu laplacian(J)
-std::array<double, 3> exactE(double x, double y, bool hall, bool pressure, OhmInfo const& info)
+std::array<double, 3> exactE(double x, double y, OhmInfo const& info)
 {
     double const ne = chargePerMass * rho(x, y);
     auto v          = V(x, y);
-    if (hall)
-        for (int c = 0; c < 3; ++c)
-            v[c] -= J(x, y)[c] / ne;
+    for (int c = 0; c < 3; ++c)
+        v[c] -= J(x, y)[c] / ne;
     auto E = cross(v, B(x, y));
     for (auto& e : E)
         e = -e;
-    if (pressure)
-    {
-        double const r = rho(x, y);
-        E[0] -= Te * 0.3 * std::cos(x) * std::cos(0.7 * y) / r;
-        E[1] -= Te * -0.3 * 0.7 * std::sin(x) * std::sin(0.7 * y) / r;
-    }
+    double const r = rho(x, y);
+    E[0] -= Te * 0.3 * std::cos(x) * std::cos(0.7 * y) / r;
+    E[1] -= Te * -0.3 * 0.7 * std::sin(x) * std::sin(0.7 * y) / r;
     for (int c = 0; c < 3; ++c)
         E[c] += info.eta * J(x, y)[c] - info.nu * lapJ(x, y)[c];
     return E;
@@ -122,7 +120,8 @@ struct Patch
         , Bh{"Bh", hybrid, HybridQuantity::Vector::B}
         , Jh{"Jh", hybrid, HybridQuantity::Vector::J}
         , ne{"ne", HybridQuantity::Scalar::rho, hybrid.allocSize(HybridQuantity::Scalar::rho)}
-        , Ve{"Ve", hybrid, HybridQuantity::Vector::V}
+        , chargeFlux{"chargeFlux", hybrid, HybridQuantity::Vector::V}
+        , Ji{"Ji", hybrid, HybridQuantity::Vector::J}
         , pressureTerm{"pressureTerm", hybrid, HybridQuantity::Vector::E}
         , E{"E", hybrid, HybridQuantity::Vector::E}
     {
@@ -157,40 +156,33 @@ struct Patch
         };
     }
 
-    void evaluate(bool const hall, bool const pressure, OhmInfo const& info)
+    void evaluate(bool const pressure, OhmInfo const& info, double const floor = noFloor)
     {
-        OhmFromFluid<HybridLayout, FluidLayout>{hybrid, fluid, chargePerMass, hall, info}(
-            rho, rhoV.super(), Bf.super(), Bh.super(), Jh.super(), ne, Ve.super(),
-            pressureTerm.super(), pressureFn(pressure), E.super());
+        HallDensity const hallDensity{ElectronDensityFloor{floor}};
+        OhmFromFluid<HybridLayout, FluidLayout>{hybrid, fluid, chargePerMass, info, hallDensity}(
+            rho, rhoV.super(), Bf.super(), Bh.super(), Jh.super(), ne, chargeFlux.super(),
+            Ji.super(), pressureTerm.super(), pressureFn(pressure), E.super());
     }
 
     /**
      * The Ohm's law of a hybrid level on the same state, as its solver evaluates it
-     * (SolverPPC, the hybrid Ampere and Ohm): B on its faces, J = curl B on the domain grown by
-     * one, ne and Ve = V - J / ne on the nodes, the moments here exact at the nodes.
+     * (SolverPPC, the hybrid Ampere, Ions::computeChargeFluxOnENodes and Ohm): B on its faces,
+     * J = curl B on the domain grown by one, the charge density and flux here exact at the nodes.
      */
     void evaluateHybrid(OhmInfo const& info)
     {
         for (int c = 0; c < 3; ++c)
+        {
             set(hybrid, Bh[c], [c](double x, double y) { return ::B(x, y)[c]; });
+            set(hybrid, chargeFlux[c],
+                [c](double x, double y) { return chargePerMass * ::rho(x, y) * V(x, y)[c]; });
+        }
+        set(hybrid, ne, [](double x, double y) { return chargePerMass * ::rho(x, y); });
         Ampere<HybridLayout, AmpereBox{AmpereMode::GrownPhysical, 1}>{hybrid}(Bh.super(),
                                                                               Jh.super());
-        hybrid.domain_amr_lcl_idx(ne, [&](auto const& amr, auto const& local) {
-            double const x = amr[0] * h(), y = amr[1] * h();
-            ne(local) = chargePerMass * ::rho(x, y);
-            MeshIndex<2> const index{local[0], local[1]};
-            std::array const j{
-                HybridLayout::project<HybridQuantity::Scalar::Jx, HybridQuantity::Scalar::Vx>(
-                    Jh[0], index),
-                HybridLayout::project<HybridQuantity::Scalar::Jy, HybridQuantity::Scalar::Vy>(
-                    Jh[1], index),
-                HybridLayout::project<HybridQuantity::Scalar::Jz, HybridQuantity::Scalar::Vz>(
-                    Jh[2], index)};
-            for (int c = 0; c < 3; ++c)
-                Ve[c](local) = V(x, y)[c] - j[c] / ne(local);
-        });
+        averageChargeFluxToENodes(hybrid, chargeFlux.super(), Ji.super());
         pressureFn(true)(hybrid, ne, pressureTerm.super());
-        Ohm<HybridLayout>{info, hybrid}(ne, Ve.super(), pressureTerm.super(), Bh.super(),
+        Ohm<HybridLayout>{info, hybrid}(ne, Ji.super(), pressureTerm.super(), Bh.super(),
                                         Jh.super(), E.super());
     }
 
@@ -200,18 +192,22 @@ struct Patch
     double b(int c, int i, int j) const { return Bf[c](fluid.AMRToLocal(Point{i, j})); }
     double e(int c, int i, int j) const { return E[c](hybrid.AMRToLocal(Point{i, j})); }
 
-    // the discrete formula, at node (i, j): ne, V and J
+    // the discrete formula, at node (i, j): ne and the charge flux
     double neAt(int i, int j) const
     {
         return chargePerMass * 0.25 * (r(i - 1, j - 1) + r(i, j - 1) + r(i - 1, j) + r(i, j));
     }
-    std::array<double, 3> VAt(int i, int j) const
+    double fluxAt(int c, int i, int j) const
     {
-        double const rn = r(i - 1, j - 1) + r(i, j - 1) + r(i - 1, j) + r(i, j);
-        std::array<double, 3> v;
-        for (int c = 0; c < 3; ++c)
-            v[c] = (mom(c, i - 1, j - 1) + mom(c, i, j - 1) + mom(c, i - 1, j) + mom(c, i, j)) / rn;
-        return v;
+        return chargePerMass * 0.25
+               * (mom(c, i - 1, j - 1) + mom(c, i, j - 1) + mom(c, i - 1, j) + mom(c, i, j));
+    }
+    // the ion current on the edge of the E component c: the mean of the charge flux of its nodes
+    double jiAt(int c, int i, int j) const
+    {
+        return c == 0   ? 0.5 * (fluxAt(0, i, j) + fluxAt(0, i + 1, j))
+               : c == 1 ? 0.5 * (fluxAt(1, i, j) + fluxAt(1, i, j + 1))
+                        : fluxAt(2, i, j);
     }
     // J on its edges, from the faces: Jx(i,j) at (cell i, node j), Jy at (node i, cell j), Jz at
     // node (i, j), each on the edge of the E component it enters
@@ -232,17 +228,37 @@ struct Patch
                 - 4 * jc(c, i, j))
                / (h() * h());
     }
-    std::array<double, 3> JAt(int i, int j) const
+    // B Ve on a node of the B component b, of AMR index (i, j): B times the velocity along v,
+    // Ve = Ji / n - J / max(n, floor), Ji, J and n averaged to that node
+    double BVe(int const b, int const v, int i, int j, bool const hall, double const floor) const
     {
-        return {0.5 * (jx(i - 1, j) + jx(i, j)), 0.5 * (jy(i, j - 1) + jy(i, j)), jz(i, j)};
-    }
-    std::array<double, 3> velocityAt(int i, int j, bool hall) const
-    {
-        auto v = VAt(i, j);
-        if (hall)
-            for (int c = 0; c < 3; ++c)
-                v[c] -= JAt(i, j)[c] / neAt(i, j);
-        return v;
+        // the nodes n is averaged from, then the edges of the v component Ji and J are
+        std::vector<std::array<int, 2>> nodes, edges;
+        if (b == 0) // Bx at (node i, cell j)
+        {
+            nodes = {{i, j}, {i, j + 1}};
+            edges = v == 1 ? std::vector<std::array<int, 2>>{{i, j}} : nodes;
+        }
+        else if (b == 1) // By at (cell i, node j)
+        {
+            nodes = {{i, j}, {i + 1, j}};
+            edges = v == 0 ? std::vector<std::array<int, 2>>{{i, j}} : nodes;
+        }
+        else // Bz at (cell i, cell j)
+        {
+            nodes = {{i, j}, {i + 1, j}, {i, j + 1}, {i + 1, j + 1}};
+            edges = v == 0 ? std::vector<std::array<int, 2>>{{i, j}, {i, j + 1}}
+                           : std::vector<std::array<int, 2>>{{i, j}, {i + 1, j}};
+        }
+        double n = 0, ji = 0, jt = 0;
+        for (auto const& [a, k] : nodes)
+            n += neAt(a, k) / static_cast<double>(nodes.size());
+        for (auto const& [a, k] : edges)
+        {
+            ji += jiAt(v, a, k) / static_cast<double>(edges.size());
+            jt += jc(v, a, k) / static_cast<double>(edges.size());
+        }
+        return this->b(b, i, j) * (ji / n - (hall ? jt / std::max(n, floor) : 0.));
     }
     double h() const { return hybrid.meshSize()[0]; }
 
@@ -273,34 +289,26 @@ struct Patch
         return {std::sqrt(bb[0] * bb[0] + bb[1] * bb[1] + bb[2] * bb[2]), n};
     }
 
-    // E at the edge of component c with AMR index (i, j)
-    double formula(int c, int i, int j, bool hall, bool pressure, OhmInfo const& info) const
+    // E at the edge of component c with AMR index (i, j): -Ve x B, each product B Ve made on the
+    // node of its B component then averaged to the edge
+    double formula(int c, int i, int j, bool pressure, OhmInfo const& info,
+                   double const floor = noFloor, bool const hall = true) const
     {
-        auto const mean = [](auto const& a, auto const& b) {
-            return std::array{0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])};
-        };
+        auto const bv = [&](int bc, int v, int a, int k) { return BVe(bc, v, a, k, hall, floor); };
         double ideal = 0, pe = 0;
         if (c == 0) // (cell i, node j)
         {
-            auto const v    = mean(velocityAt(i, j, hall), velocityAt(i + 1, j, hall));
-            double const by = b(1, i, j), bz = 0.5 * (b(2, i, j - 1) + b(2, i, j));
-            ideal = -v[1] * bz + v[2] * by;
+            ideal = -0.5 * (bv(2, 1, i, j - 1) + bv(2, 1, i, j)) + bv(1, 2, i, j);
             pe    = -Te * (std::log(neAt(i + 1, j)) - std::log(neAt(i, j))) / h();
         }
         else if (c == 1) // (node i, cell j)
         {
-            auto const v    = mean(velocityAt(i, j, hall), velocityAt(i, j + 1, hall));
-            double const bx = b(0, i, j), bz = 0.5 * (b(2, i - 1, j) + b(2, i, j));
-            ideal = -v[2] * bx + v[0] * bz;
+            ideal = 0.5 * (bv(2, 0, i - 1, j) + bv(2, 0, i, j)) - bv(0, 2, i, j);
             pe    = -Te * (std::log(neAt(i, j + 1)) - std::log(neAt(i, j))) / h();
         }
         else // node (i, j)
-        {
-            auto const v    = velocityAt(i, j, hall);
-            double const bx = 0.5 * (b(0, i, j - 1) + b(0, i, j));
-            double const by = 0.5 * (b(1, i - 1, j) + b(1, i, j));
-            ideal           = -v[0] * by + v[1] * bx;
-        }
+            ideal = -0.5 * (bv(1, 0, i - 1, j) + bv(1, 0, i, j))
+                    + 0.5 * (bv(0, 1, i, j - 1) + bv(0, 1, i, j));
 
         // eta J - nu' laplacian(J), nu' = nu, or nu (|B| / (ne + 0.1) + 1) / 4^level in the
         // spatial mode (the patch is on level 0)
@@ -350,52 +358,54 @@ struct Patch
     UsableVecFieldMHD<2> rhoV, Bf;
     UsableVecField<2> Bh, Jh;
     HybridGrid ne;
-    UsableVecField<2> Ve, pressureTerm, E;
+    UsableVecField<2> chargeFlux, Ji, pressureTerm, E;
 };
 
 } // namespace
 
 
-// each term against the discrete formula: ideal, Hall, electron pressure, resistive and
+// each term against the discrete formula: ideal and Hall, electron pressure, resistive and
 // hyper-resistive (constant and spatial)
 TEST(OhmFromFluid, EachTermIsTheDiscreteFormula)
 {
     struct Case
     {
-        bool hall, pressure;
+        bool pressure;
         OhmInfo info;
         char const* name;
     };
     std::vector<Case> const cases{
-        {false, false, ideal, "ideal"},
-        {true, false, ideal, "Hall"},
-        {false, true, ideal, "pressure"},
-        {true, true, ideal, "Hall + pressure"},
-        {false, false, resistive, "resistive"},
-        {false, false, hyperResistive, "hyper-resistive"},
-        {false, false, spatialHyperResistive, "spatial hyper-resistive"},
-        {true, true, bothResistive, "all terms"},
+        {false, ideal, "ideal + Hall"},
+        {true, ideal, "pressure"},
+        {false, resistive, "resistive"},
+        {false, hyperResistive, "hyper-resistive"},
+        {false, spatialHyperResistive, "spatial hyper-resistive"},
+        {true, bothResistive, "all terms"},
     };
 
     Patch patch{0.1};
-    for (auto const& [hall, pressure, info, name] : cases)
+    for (auto const& [pressure, info, name] : cases)
     {
-        patch.evaluate(hall, pressure, info);
+        patch.evaluate(pressure, info);
         auto const [diff, norm] = patch.maxDiff([&](int c, int i, int j, double, double) {
-            return patch.formula(c, i, j, hall, pressure, info);
+            return patch.formula(c, i, j, pressure, info);
         });
         EXPECT_GT(norm, 0.1) << name;
         EXPECT_LT(diff, 1e-13) << name;
     }
 
-    // no term is small next to the ideal one
-    patch.evaluate(false, false, ideal);
+    // no term is small next to the ideal one: the Hall one, from the formula without it
+    patch.evaluate(false, ideal);
+    EXPECT_GT(patch.maxDiff([&](int c, int i, int j, double, double) {
+        return patch.formula(c, i, j, false, ideal, noFloor, /*hall=*/false);
+    })[0],
+              0.01);
     auto const idealE = patch.saveE();
-    for (auto const& [hall, pressure, info, name] : cases)
+    for (auto const& [pressure, info, name] : cases)
     {
-        if (!hall and !pressure and info.eta == 0 and info.nu == 0)
+        if (!pressure and info.eta == 0 and info.nu == 0)
             continue;
-        patch.evaluate(hall, pressure, info);
+        patch.evaluate(pressure, info);
         double change = 0;
         for (int c = 0; c < 3; ++c)
             patch.hybrid.domain_amr_lcl_idx(patch.E[c], [&](auto const&, auto const& lcl) {
@@ -404,6 +414,51 @@ TEST(OhmFromFluid, EachTermIsTheDiscreteFormula)
             });
         EXPECT_GT(change, 0.01) << name;
     }
+}
+
+
+// the density floor of the hybrid electrons acts on the Hall current only, as in the hybrid Ohm
+TEST(OhmFromFluid, TheDensityFloorIsUnderTheHallCurrent)
+{
+    double constexpr floor = 0.8; // the electron density goes from 0.56 to 1.04
+    Patch patch{0.1};
+    patch.evaluate(false, ideal, floor);
+    auto const [diff, norm] = patch.maxDiff([&](int c, int i, int j, double, double) {
+        return patch.formula(c, i, j, false, ideal, floor);
+    });
+    EXPECT_GT(norm, 0.1);
+    EXPECT_LT(diff, 1e-13);
+    EXPECT_GT(patch.maxDiff([&](int c, int i, int j, double, double) {
+        return patch.formula(c, i, j, false, ideal);
+    })[0],
+              1e-3); // the floor acts
+}
+
+
+// the charge density and flux, which the ion moments of the next level are refined from, are the
+// means of the cells around each node, and the ion current their mean on each edge, up to one node
+// beyond the patch
+TEST(OhmFromFluid, TheMomentsAreTheMeansOfTheCellsOneNodeBeyondThePatchToo)
+{
+    Patch patch{0.1};
+    patch.evaluate(true, bothResistive);
+
+    double diff      = 0;
+    auto const check = [&](auto const& field, auto&& expected) {
+        patch.hybrid.amr_lcl_idx(
+            grow(patch.hybrid.AMRBoxFor(field), 1), [&](auto const& amr, auto const& lcl) {
+                // a NaN is a difference
+                double const d = std::abs(field(lcl) - expected(amr[0], amr[1]));
+                diff = std::isnan(d) ? std::numeric_limits<double>::infinity() : std::max(diff, d);
+            });
+    };
+    check(patch.ne, [&](int i, int j) { return patch.neAt(i, j); });
+    for (int c = 0; c < 3; ++c)
+    {
+        check(patch.chargeFlux[c], [&](int i, int j) { return patch.fluxAt(c, i, j); });
+        check(patch.Ji[c], [&](int i, int j) { return patch.jiAt(c, i, j); });
+    }
+    EXPECT_LT(diff, 1e-14);
 }
 
 
@@ -417,10 +472,9 @@ TEST(OhmFromFluid, ConvergesToTheContinuousFieldAtSecondOrder)
         for (double const dx : {0.1, 0.05})
         {
             Patch patch{dx};
-            patch.evaluate(true, true, info);
-            errors[k++] = patch.maxDiff([&](int c, int, int, double x, double y) {
-                return exactE(x, y, true, true, info)[c];
-            })[0];
+            patch.evaluate(true, info);
+            errors[k++] = patch.maxDiff(
+                [&](int c, int, int, double x, double y) { return exactE(x, y, info)[c]; })[0];
         }
         double const order = std::log2(errors[0] / errors[1]);
         EXPECT_GT(order, 1.8) << "eta " << info.eta << " nu " << info.nu << ": " << errors[0] << " "
@@ -517,9 +571,9 @@ TEST(OhmFromFluid, RefinedOntoAFinerHybridLevelAgreesWithItsOhmAtSecondOrder)
     {
         Patch coarse{dx}, fine{dx / 2};
 
-        coarse.evaluate(true, true, bothResistive);
+        coarse.evaluate(true, bothResistive);
         auto const coarseE = coarse.saveE();
-        coarse.evaluate(true, true, ideal);
+        coarse.evaluate(true, ideal);
         auto const coarseIdealE = coarse.saveE();
 
         fine.evaluateHybrid(bothResistive);

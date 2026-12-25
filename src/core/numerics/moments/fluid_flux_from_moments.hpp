@@ -19,7 +19,8 @@ struct HybridFluidPoint
     double rho = 0;                       //!< sum_s m_s n_s
     std::array<double, 3> massFlux{};     //!< sum_s m_s F_s
     std::array<double, 6> momentumFlux{}; //!< sum_s m_s T_s, as xx, xy, xz, yy, yz, zz
-    double ne = 0;                        //!< electron density, sum_s q_s n_s
+    double ne    = 0;                     //!< electron density, sum_s q_s n_s
+    double nHall = 0; //!< density under the Hall current (HallDensity), ne above its floor
     std::array<double, 3> chargeFlux{};   //!< sum_s q_s F_s
     std::array<double, 3> B{};
     std::array<double, 3> J{};
@@ -82,8 +83,8 @@ struct FluidFluxTerms
  * deposited: it holds for any ion distribution whose heat flux vanishes (a drifting Maxwellian,
  * isotropic or not). Its internal energy is Pi / (gamma - 1), which is tr(P) / 2 at the gamma of
  * the particles (5/3, the value coupled runs require).
- * The electron internal energy is Pe / (gamma - 1), carried at the electron velocity
- * ue = (chargeFlux - J) / ne: with the electric field of the hybrid model
+ * The electron internal energy is Pe / (gamma - 1), carried at the electron velocity of the
+ * hybrid Ohm's law, ue = chargeFlux / ne - J / nHall: with the electric field of the hybrid model
  * E = -ue x B - grad(Pe) / ne (+ resistive terms) in the Poynting flux, the sum is the energy
  * flux of the hybrid model whose electrons are polytropic of index gamma (the work of the
  * electron pressure is in E x B, the transport of their enthalpy in the last term).
@@ -120,7 +121,8 @@ FluidFluxTerms fluidFluxFromMoments(HybridFluidPoint const& p, double const gamm
         Pdotu += P[symmetricIndex(d, j)] * u[j];
     }
 
-    double const ued         = (p.chargeFlux[d] - p.J[d]) / p.ne;
+    // as Ohm writes it, over the common ne: chargeFlux - J where nHall = ne
+    double const ued         = (p.chargeFlux[d] - p.ne / p.nHall * p.J[d]) / p.ne;
     f.energyKinetic          = 0.5 * p.rho * u2 * u[d];
     f.energyIonEnthalpy      = Pdotu + Pi / (gamma - 1.) * u[d];
     f.energyElectronEnthalpy = gamma / (gamma - 1.) * p.Pe * ued;

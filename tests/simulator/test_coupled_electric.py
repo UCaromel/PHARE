@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 #
 # The E of a run with MHD on level 0 and hybrid on level 1: level 0 holds, in the hybrid form,
-# the hybrid Ohm's law on its state (Hall MHD here), with the resistivities of the hybrid level,
+# the hybrid Ohm's law on its state (Hall MHD), with the resistivities of the hybrid level,
 # E = -(V - J/ne) x B - Te grad(ln ne) + eta J - nu laplacian(J), which level 1 refines its E
 # from. Checked against the formula written out here on the edges of every patch of level 0, and
 # E of level 1 finite on its ghost box after initialization and one step.
 
 import unittest
+from functools import cache
 
 import numpy as np
 
@@ -42,22 +43,12 @@ def formula(patch, pops, dx, dy, eta, nu):
     qbar = sum(p["fraction"] * p["charge"] for p in pops.values())
     rho, B = patch["rho"], {c: patch["B" + c] for c in "xyz"}
 
+    @cache
     def node(i, j):
+        """charge density and flux at a node: the means of the cells around it"""
         cells = [(i - 1, j - 1), (i, j - 1), (i - 1, j), (i, j)]
-        r = sum(rho.at(*c) for c in cells)
-        V = np.array([sum(patch["rhoV" + k].at(*c) for c in cells) for k in "xyz"]) / r
-        ne = qbar / mbar * r / 4
-        jx = lambda a, b: (B["z"].at(a, b) - B["z"].at(a, b - 1)) / dy
-        jy = lambda a, b: -(B["z"].at(a, b) - B["z"].at(a - 1, b)) / dx
-        J = np.array(
-            [
-                0.5 * (jx(i - 1, j) + jx(i, j)),
-                0.5 * (jy(i, j - 1) + jy(i, j)),
-                (B["y"].at(i, j) - B["y"].at(i - 1, j)) / dx
-                - (B["x"].at(i, j) - B["x"].at(i, j - 1)) / dy,
-            ]
-        )
-        return ne, V - J / ne
+        mean = lambda q: sum(patch[q].at(*c) for c in cells) / 4
+        return qbar / mbar * np.array([mean(q) for q in ("rho", "rhoVx", "rhoVy", "rhoVz")])
 
     # J = curl B on the edges of the E component it enters, and its 5-point laplacian there
     J_edge = {
@@ -74,34 +65,55 @@ def formula(patch, pops, dx, dy, eta, nu):
         ) / dy**2
         return eta * f(i, j) - nu * lap
 
+    # the ion current minus J, on the edges of the E component c: the charge flux averaged from
+    # the nodes of the edge
+    def G(c, i, j):
+        ends = {"x": [(i, j), (i + 1, j)], "y": [(i, j), (i, j + 1)], "z": [(i, j)]}[c]
+        flux = np.mean([node(*n)["xyz".index(c) + 1] for n in ends])
+        return flux - J_edge[c](i, j)
+
+    # B times the electron velocity along v, on a node of the B component b: G and the density are
+    # averaged there. Bx is at (node i, cell j), By at (cell i, node j), Bz at (cell i, cell j)
+    def BVe(b, v, i, j):
+        along_x, along_y = [(i, j), (i + 1, j)], [(i, j), (i, j + 1)]
+        nodes = {"x": along_y, "y": along_x, "z": along_x + [(i, j + 1), (i + 1, j + 1)]}[b]
+        edges = {
+            "xy": [(i, j)],
+            "xz": along_y,
+            "yx": [(i, j)],
+            "yz": along_x,
+            "zx": along_y,
+            "zy": along_x,
+        }[b + v]
+        n = np.mean([node(*p)[0] for p in nodes])
+        return B[b].at(i, j) * np.mean([G(v, *e) for e in edges]) / n
+
+    def log_n(i, j):
+        return np.log(node(i, j)[0])
+
     lo, up = rho.lower, rho.upper
     E = {c: {} for c in "xyz"}
     for i in range(lo[0], up[0] + 2):
         for j in range(lo[1], up[1] + 2):
-            ne, ve = node(i, j)
             if i <= up[0]:  # Ex at (cell i, node j)
-                ne1, ve1 = node(i + 1, j)
-                v = 0.5 * (ve + ve1)
-                bz = 0.5 * (B["z"].at(i, j - 1) + B["z"].at(i, j))
                 E["x"][i, j] = (
-                    -v[1] * bz
-                    + v[2] * B["y"].at(i, j)
-                    - cu.Te * (np.log(ne1) - np.log(ne)) / dx
+                    -0.5 * (BVe("z", "y", i, j - 1) + BVe("z", "y", i, j))
+                    + BVe("y", "z", i, j)
+                    - cu.Te * (log_n(i + 1, j) - log_n(i, j)) / dx
                     + resistive("x", i, j)
                 )
             if j <= up[1]:  # Ey at (node i, cell j)
-                ne1, ve1 = node(i, j + 1)
-                v = 0.5 * (ve + ve1)
-                bz = 0.5 * (B["z"].at(i - 1, j) + B["z"].at(i, j))
                 E["y"][i, j] = (
-                    -v[2] * B["x"].at(i, j)
-                    + v[0] * bz
-                    - cu.Te * (np.log(ne1) - np.log(ne)) / dy
+                    0.5 * (BVe("z", "x", i - 1, j) + BVe("z", "x", i, j))
+                    - BVe("x", "z", i, j)
+                    - cu.Te * (log_n(i, j + 1) - log_n(i, j)) / dy
                     + resistive("y", i, j)
                 )
-            bx = 0.5 * (B["x"].at(i, j - 1) + B["x"].at(i, j))
-            by = 0.5 * (B["y"].at(i - 1, j) + B["y"].at(i, j))
-            E["z"][i, j] = -ve[0] * by + ve[1] * bx + resistive("z", i, j)
+            E["z"][i, j] = (  # at the node
+                -0.5 * (BVe("y", "x", i - 1, j) + BVe("y", "x", i, j))
+                + 0.5 * (BVe("x", "y", i, j - 1) + BVe("x", "y", i, j))
+                + resistive("z", i, j)
+            )
     return E
 
 

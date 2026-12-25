@@ -31,7 +31,9 @@
  * - the Poynting flux added to the energy flux sums, with the B of level 1 and the E of its
  *   Faraday law set over the substeps: (E x B)_d for uniform fields, the midpoint rule in time,
  *   exact at the face centres for fields linear in space, and the Poynting part of the MHD
- *   energy flux for the ideal E of a uniform state.
+ *   energy flux for the ideal E of a uniform state;
+ * - the level ghosts of the total ion charge density and flux of level 1 are those of level 0 (the
+ *   mirror) refined, linearly interpolated in time over the MHD step.
  */
 
 using CoupledSimulator = SimulatorTestParam<SimOpts{2, 1, 4, MHDOpts::ReconstructionType::WENOZ,
@@ -677,6 +679,149 @@ TEST(MHDHybridReflux, PoyntingFluxIsThePoyntingPartOfTheMHDEnergyFlux)
     EXPECT_GT(std::abs(mhd[0]), 1e-2);
     EXPECT_GT(std::abs(mhd[1]), 1e-2);
     EXPECT_LT(maxError, 1e-14);
+}
+
+
+/*
+ * With the charge density and flux of the mirror on level 0 linear in space, other ones at the
+ * start and at the end of the MHD step, the refinement and the time interpolation are exact: the
+ * level ghosts of level 1 are the same functions, their mean weighted by the time elapsed. The
+ * nodes of level 1 are left as they were, the patch ghosts are those of the other patch, and the
+ * ion current Ohm reads is the average of the flux, one node beyond the patch too.
+ */
+TEST(MHDHybridIonMoments, LevelGhostsAreThoseOfTheMirrorLinearInSpaceAndTime)
+{
+    using HQ = PHARE::core::HybridQuantity;
+    using PHARE::amr::HybridSubstepStartNames;
+    using HybVecField = HybridModel::vecfield_type;
+    using HybField    = HybVecField::field_type;
+
+    CoupledSimulator sim{PHARE_TEST_JOB};
+    auto& hyb       = *sim.getHybridModel();
+    auto& mhd       = *sim.getMHDModel();
+    auto& rm        = *hyb.resourcesManager;
+    auto& ions      = hyb.state.ions;
+    auto& level0    = *sim.hierarchy->getPatchLevel(0);
+    auto& level1    = *sim.hierarchy->getPatchLevel(1);
+    auto& strategy  = coupledStrategy(sim);
+    double const t0 = sim.currentTime();
+    double const dt = sim.timeStep();
+
+    // the MHD state at the end of a step, the mirrors made from it
+    auto& s = mhd.state;
+    for (auto& patch : mhd.resourcesManager->enumerate(level0, s.rho, s.rhoV, s.Etot, s.B))
+    {
+        mhd.resourcesManager->setTime(s.rho, *patch, t0 + dt);
+        mhd.resourcesManager->setTime(s.rhoV, *patch, t0 + dt);
+        mhd.resourcesManager->setTime(s.Etot, *patch, t0 + dt);
+        mhd.resourcesManager->setTime(s.B, *patch, t0 + dt);
+    }
+    strategy.firstStep(hyb, level1, t0, t0, t0 + dt);
+
+    // the density (q = 0) and the three components of the flux at (x, y)
+    auto const atStart = [](int const q, double const x, double const y) {
+        return 1. + 0.1 * q + 0.01 * (1 + q) * x - 0.02 * y;
+    };
+    auto const atEnd = [](int const q, double const x, double const y) {
+        return 1.5 - 0.2 * q - 0.03 * x + 0.01 * (2 + q) * y;
+    };
+
+    HybField density{ions.chargeDensity().name(), HQ::Scalar::rho};
+    HybVecField flux{ions.chargeFlux().name(), HQ::Vector::V};
+    HybField densityAtStart{HybridSubstepStartNames::chargeDensity, HQ::Scalar::rho};
+    HybVecField fluxAtStart{HybridSubstepStartNames::chargeFlux, HQ::Vector::V};
+    for (auto& patch : rm.enumerate(level0, density, flux, densityAtStart, fluxAtStart))
+    {
+        auto const layout = PHARE::amr::layoutFromPatch<HybridLayout>(*patch);
+        layout.ghost_amr_lcl_idx(density, [&](auto const& amr, auto const& l) {
+            double const x = amr[0] * dx, y = amr[1] * dy;
+            density(l)        = atEnd(0, x, y);
+            densityAtStart(l) = atStart(0, x, y);
+            for (int c = 0; c < 3; ++c)
+            {
+                flux(components[c])(l)        = atEnd(1 + c, x, y);
+                fluxAtStart(components[c])(l) = atStart(1 + c, x, y);
+            }
+        });
+    }
+
+    // the values on the nodes of level 1, by quantity and AMR index
+    auto const levelNodes = [&]() {
+        std::map<std::array<int, 3>, double> values;
+        for (auto& patch : rm.enumerate(level1, ions))
+        {
+            auto const layout = PHARE::amr::layoutFromPatch<HybridLayout>(*patch);
+            layout.domain_amr_lcl_idx(ions.chargeDensity(), [&](auto const& amr, auto const& l) {
+                values[{0, amr[0], amr[1]}] = ions.chargeDensity()(l);
+                for (int c = 0; c < 3; ++c)
+                    values[{1 + c, amr[0], amr[1]}] = ions.chargeFlux()(components[c])(l);
+            });
+        }
+        return values;
+    };
+    auto const before = levelNodes();
+
+    for (double const alpha : {0., 0.25, 1.})
+    {
+        double const time = t0 + alpha * dt;
+        for (auto& patch : level1)
+        {
+            rm.setTime(ions.chargeDensity(), *patch, time);
+            rm.setTime(ions.chargeFlux(), *patch, time);
+        }
+        strategy.fillIonMomentGhosts(ions, level1, time);
+
+        EXPECT_EQ(levelNodes(), before) << "alpha = " << alpha;
+
+        double maxLevelGhost = 0, maxPatchGhost = 0, maxCurrent = 0;
+        std::size_t levelGhosts = 0, patchGhosts = 0;
+        for (auto& patch : rm.enumerate(level1, ions))
+        {
+            auto const layout = PHARE::amr::layoutFromPatch<HybridLayout>(*patch);
+            auto const& n     = ions.chargeDensity();
+            auto const inside = layout.AMRBoxFor(n);
+            layout.ghost_amr_lcl_idx(n, [&](auto const& amr, auto const& l) {
+                if (PHARE::core::isIn(amr, inside))
+                    return;
+                for (int q = 0; q < 4; ++q)
+                {
+                    double const value = q == 0 ? n(l) : ions.chargeFlux()(components[q - 1])(l);
+                    ASSERT_TRUE(std::isfinite(value));
+                    if (auto const node = before.find({q, amr[0], amr[1]}); node != before.end())
+                    {
+                        maxPatchGhost = std::max(maxPatchGhost, std::abs(value - node->second));
+                        ++patchGhosts;
+                        continue;
+                    }
+                    double const x = amr[0] * dx / 2, y = amr[1] * dy / 2;
+                    double const expected
+                        = (1. - alpha) * atStart(q, x, y) + alpha * atEnd(q, x, y);
+                    maxLevelGhost = std::max(maxLevelGhost, std::abs(value - expected));
+                    ++levelGhosts;
+                }
+            });
+
+            for (int c = 0; c < 3; ++c)
+            {
+                auto const& current = ions.chargeFluxE()(components[c]);
+                auto const& f       = ions.chargeFlux()(components[c]);
+                layout.amr_lcl_idx(
+                    PHARE::core::grow(layout.AMRBoxFor(current), 1),
+                    [&](auto const& amr, auto const& l) {
+                        auto next = amr; // the other node of the edge, itself along z
+                        if (c < 2)
+                            next[c] += 1;
+                        double const mean = 0.5 * (f(l) + f(layout.AMRToLocal(next)));
+                        maxCurrent        = std::max(maxCurrent, std::abs(current(l) - mean));
+                    });
+            }
+        }
+        EXPECT_GT(levelGhosts, 0u);
+        EXPECT_GT(patchGhosts, 0u);
+        EXPECT_LT(maxLevelGhost, 1e-13) << "alpha = " << alpha;
+        EXPECT_LT(maxPatchGhost, 1e-13) << "alpha = " << alpha;
+        EXPECT_LT(maxCurrent, 1e-14) << "alpha = " << alpha;
+    }
 }
 
 

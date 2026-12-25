@@ -22,14 +22,17 @@ namespace PHARE
 namespace amr
 {
     /**
-     * @brief The B and E of a hybrid level at the start of its substep, which the ghosts of the
-     * next finer hybrid level are interpolated from in time. The messenger of the level, whatever
-     * the model of the level below it, keeps them under these names.
+     * @brief The B, E, total ion charge density and charge flux of a hybrid level at the start of
+     * its substep, which the ghosts of the next finer hybrid level are interpolated from in time.
+     * The messenger of the level, whatever the model of the level below it, keeps them under these
+     * names.
      */
     struct HybridSubstepStartNames
     {
         static inline std::string const B = "HybridModel-HybridModel_Bold";
         static inline std::string const E = "HybridModel-HybridModel_Eold";
+        static inline std::string const chargeDensity = "HybridModel-HybridModel_chargeDensityOld";
+        static inline std::string const chargeFlux    = "HybridModel-HybridModel_chargeFluxOld";
     };
 
 

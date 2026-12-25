@@ -12,6 +12,7 @@
 #include "core/numerics/moments/moments.hpp"
 #include "core/numerics/primite_conservative_converter/to_conservative_converter.hpp"
 #include "core/numerics/ohm/ohm_from_fluid.hpp"
+#include "core/utilities/logic.hpp"
 #include "core/utilities/random.hpp"
 
 #include "amr/messengers/hybrid_messenger_info.hpp"
@@ -173,17 +174,21 @@ namespace amr
      *   start and at the end of its step, with the Hall term: the MHD levels solve Hall
      *   MHD. The level ghosts of E are interpolated linearly in time between the two, and
      *   the whole E of a new level, or where the level is new at regrid, is refined from the one
-     *   at the time of the fill.
+     *   at the time of the fill;
+     * - the ghosts of the total ion charge density and charge flux, which the hybrid Ohm reads one
+     *   node beyond the level (fillIonMomentGhosts), are refined, as between two hybrid levels,
+     *   from those of the mirror, the MHD c rho and c rhoV on the moment nodes, interpolated in
+     *   time like E.
      * Same-level communications are those of two hybrid levels.
      *
      * The fills of the finer hybrid levels, between two hybrid levels, read below the first
      * hybrid level where it does not cover them (SAMRAI's recursive coarse interpolation). The
      * last MHD level therefore holds, under the names a hybrid level holds them, what those fills
-     * read: the mirror B (the MHD B, same staggering) and E, at the end of its step as the
-     * hybrid model's B and E, at its start as the substep start copies (HybridSubstepStartNames),
-     * and empty particle arrays of each population. The level ghost particles of the second
-     * hybrid level are made, in the cells the first hybrid level does not cover, by the same
-     * spawn from the MHD state refined there (the level ghost particle source,
+     * read: the mirror B (the MHD B, same staggering), E, charge density and charge flux, at the
+     * end of its step as those of the hybrid model, at its start as the substep start copies
+     * (HybridSubstepStartNames), and empty particle arrays of each population. The level ghost
+     * particles of the second hybrid level are made, in the cells the first hybrid level does not
+     * cover, by the same spawn from the MHD state refined there (the level ghost particle source,
      * levelGhostParticleSource()).
      *
      * Back from the first hybrid level to the last MHD level, at the end of each step of the MHD
@@ -274,6 +279,10 @@ namespace amr
             , B_{mhdModel.state.B.name(), core::MHDQuantity::Vector::B}
             , modelB_{hybridModel.state.electromag.B.name(), core::HybridQuantity::Vector::B}
             , modelE_{hybridModel.state.electromag.E.name(), core::HybridQuantity::Vector::E}
+            , modelChargeDensity_{hybridModel.state.ions.chargeDensity().name(),
+                                  core::HybridQuantity::Scalar::rho}
+            , modelChargeFlux_{hybridModel.state.ions.chargeFlux().name(),
+                               core::HybridQuantity::Vector::V}
             , gamma_{mhdModel.gamma_}
             , mhdState_{mhdModel.state}
         {
@@ -299,9 +308,10 @@ namespace amr
 
             hybRM_->registerResources(substepStartB_);
             hybRM_->registerResources(substepStartE_);
+            hybRM_->registerResources(substepStartChargeDensity_);
+            hybRM_->registerResources(substepStartChargeFlux_);
             hybRM_->registerResources(mirrorJ_);
-            hybRM_->registerResources(mirrorNe_);
-            hybRM_->registerResources(mirrorVe_);
+            hybRM_->registerResources(mirrorJi_);
             hybRM_->registerResources(mirrorPressureTerm_);
             hybRM_->registerResources(diagnosticsField_);
             hybRM_->registerResources(diagnosticsVec_);
@@ -329,6 +339,8 @@ namespace amr
         {
             hybRM_->allocate(substepStartB_, patch, allocateTime);
             hybRM_->allocate(substepStartE_, patch, allocateTime);
+            hybRM_->allocate(substepStartChargeDensity_, patch, allocateTime);
+            hybRM_->allocate(substepStartChargeFlux_, patch, allocateTime);
             hybRM_->allocate(diagnosticsField_, patch, allocateTime);
             hybRM_->allocate(diagnosticsVec_, patch, allocateTime);
             hybRM_->allocate(diagnosticsTensor_, patch, allocateTime);
@@ -373,10 +385,7 @@ namespace amr
             assertFirstLevel_(levelNumber);
             hierarchy_ = hierarchy;
             interLevelBuiltOn_.reset();
-            shadowGhostRefiners_.removeLevel(levelNumber);
-            elecGhostsRefiners_.removeLevel(levelNumber);
-            refluxSchedule_.reset();
-            syncSchedule_.reset();
+            removeInterLevelSchedules_(levelNumber);
             buildSameLevelSchedules_(hierarchy, levelNumber);
             sameLevelBuiltOn_ = levelsOf_(hierarchy, levelNumber, levelNumber);
             // the schedules from the MHD level are built by onHierarchyChanged, once the
@@ -398,10 +407,10 @@ namespace amr
             if (!builtOnCurrentLevels_(interLevelBuiltOn_, hierarchy, 0, levelNumber))
             {
                 auto const level = hierarchy->getPatchLevel(levelNumber);
-                shadowGhostRefiners_.removeLevel(levelNumber);
+                removeInterLevelSchedules_(levelNumber);
                 shadowGhostRefiners_.registerLevel(hierarchy, level);
-                elecGhostsRefiners_.removeLevel(levelNumber);
                 elecGhostsRefiners_.registerLevel(hierarchy, level);
+                momentGhostsRefiners_.registerLevel(hierarchy, level);
                 auto const mhdLevel = hierarchy->getPatchLevel(levelNumber - 1);
                 refluxSchedule_     = mhdMessenger_->makeRefluxSchedule(mhdLevel, level);
                 syncSchedule_       = syncAlgo_.createSchedule(mhdLevel, level);
@@ -418,10 +427,7 @@ namespace amr
             interLevelBuiltOn_.reset();
 
             // from the MHD level
-            shadowGhostRefiners_.removeLevel(levelNumber);
-            elecGhostsRefiners_.removeLevel(levelNumber);
-            refluxSchedule_.reset();
-            syncSchedule_.reset();
+            removeInterLevelSchedules_(levelNumber);
 
             // same level, what buildSameLevelSchedules_ made
             levelGhostOwnership_.clear();
@@ -438,6 +444,7 @@ namespace amr
             for (auto& refiner : depositVecBorderSums_)
                 refiner.removeLevel(levelNumber);
             chargeDensityPatchGhostsRefiners_.removeLevel(levelNumber);
+            chargeFluxPatchGhostsRefiners_.removeLevel(levelNumber);
         }
 
         std::unique_ptr<IMessengerInfo> emptyInfoFromCoarser() override
@@ -483,21 +490,6 @@ namespace amr
             copyLevelGhostOldToPushable_(level, ions);
             levelAt_(hybridModel, initDataTime);
         }
-        void fillIonMomentGhosts(IonsT& /*ions*/, level_t& /*level*/,
-                                 double const /*fillTime*/) override
-        {
-        }
-        void fillIonMomentGhosts(hierarchy_ptr const& /*hierarchy*/, IonsT& /*ions*/,
-                                 level_t& /*level*/, double const /*fillTime*/) override
-        {
-        }
-
-        void applyParticleBoundaryConditions(IonsT& /*ions*/, level_t& /*level*/,
-                                             double const /*time*/,
-                                             core::ParticleBoundaryStage const /*stage*/) override
-        {
-        }
-
 
         /**
          * @brief The first hybrid level on new boxes: what the old level covered is copied from
@@ -575,6 +567,46 @@ namespace amr
             setNaNsOnVecfieldGhosts_(*hybRM_, E, level);
             elecGhostsRefiners_.fillByKey(E.name(), level.getLevelNumber(), fillTime);
         }
+
+
+        /**
+         * @brief The ghost nodes of the total ion charge density and charge flux, then this flux
+         * averaged to the E nodes: Ohm reads both one node beyond the patch. As between two
+         * hybrid levels (HybridHybridMessengerStrategy::fillIonMomentGhosts): patch ghosts copied
+         * from the same level, level ghosts refined from the mirror of the MHD level (its charge
+         * density c rho and charge flux c rhoV on the moment nodes, see OhmFromFluid) and
+         * interpolated linearly in time between the start and the end of its step, like E. The
+         * domain nodes, which the level ghost particles complete, are not touched.
+         */
+        void fillIonMomentGhosts(IonsT& ions, level_t& level, double const fillTime) override
+        {
+            PHARE_LOG_SCOPE(1, "MHDHybridMessengerStrategy::fillIonMomentGhosts");
+            assertFirstLevel_(level.getLevelNumber());
+            fillIonMomentGhosts_(ions, level, [&]() {
+                momentGhostsRefiners_.fill(level.getLevelNumber(), fillTime);
+            });
+        }
+
+        // same, on a level being made or regridded, whose schedules are not built yet
+        void fillIonMomentGhosts(hierarchy_ptr const& hierarchy, IonsT& ions, level_t& level,
+                                 double const fillTime) override
+        {
+            PHARE_LOG_SCOPE(1, "MHDHybridMessengerStrategy::fillIonMomentGhosts(transient)");
+            assertFirstLevel_(level.getLevelNumber());
+            fillIonMomentGhosts_(ions, level, [&]() {
+                momentGhostsRefiners_.fillTransient(
+                    hierarchy, hierarchy->getPatchLevel(level.getLevelNumber()), fillTime);
+            });
+        }
+
+
+        // nothing to apply: a run with both models has no physical face (MHDHybridConfig)
+        void applyParticleBoundaryConditions(IonsT& /*ions*/, level_t& /*level*/,
+                                             double const /*time*/,
+                                             core::ParticleBoundaryStage const /*stage*/) override
+        {
+        }
+
 
 
         // particles leaving a patch into its same-level neighbours, as between hybrid levels
@@ -669,9 +701,8 @@ namespace amr
                               SpawnSet::levelGhostNew, newCoarserTime, /*transient=*/false);
 
             auto& mhdLevel = *mhdLevel_(levelHierarchy_(level));
-            computeMirror_(mhdLevel, rhoOld_, rhoVOld_, BOld_, substepStartB_, substepStartE_,
-                           prevCoarserTime);
-            computeMirror_(mhdLevel, rho_, rhoV_, B_, modelB_, modelE_, newCoarserTime);
+            computeMirror_(mhdLevel, rhoOld_, rhoVOld_, BOld_, mirrorAtStart_(), prevCoarserTime);
+            computeMirror_(mhdLevel, rho_, rhoV_, B_, mirrorAtEnd_(), newCoarserTime);
 
             beforePushCoarseTime_ = prevCoarserTime;
             afterPushCoarseTime_  = newCoarserTime;
@@ -702,8 +733,9 @@ namespace amr
         }
 
 
-        // B and E at the substep start, for the time interpolation of the ghosts of a finer
-        // hybrid level, as HybridHybridMessengerStrategy::prepareStep
+        // B, E and the total ion charge density and flux at the substep start, for the time
+        // interpolation of the ghosts of a finer hybrid level, as
+        // HybridHybridMessengerStrategy::prepareStep
         void prepareStep(IPhysicalModel& model, level_t& level, double const currentTime) final
         {
             // the state at the substep start is the end of the previous substep, after the
@@ -712,13 +744,20 @@ namespace amr
             hybridModel_ = &static_cast<HybridModel&>(model);
             accumulateFluxes_(*hybridModel_, level, currentTime);
 
-            auto& electromag = static_cast<HybridModel&>(model).state.electromag;
-            for (auto& patch : hybRM_->enumerate(level, electromag, substepStartB_, substepStartE_))
+            auto& electromag = hybridModel_->state.electromag;
+            auto& ions       = hybridModel_->state.ions;
+            for (auto& patch :
+                 hybRM_->enumerate(level, electromag, ions, substepStartB_, substepStartE_,
+                                   substepStartChargeDensity_, substepStartChargeFlux_))
             {
-                hybRM_->setTime(substepStartB_, *patch, currentTime);
-                hybRM_->setTime(substepStartE_, *patch, currentTime);
-                substepStartB_.copyData(electromag.B);
-                substepStartE_.copyData(electromag.E);
+                auto const keepCopy = [&](auto& atStart, auto const& current) {
+                    hybRM_->setTime(atStart, *patch, currentTime);
+                    atStart.copyData(current);
+                };
+                keepCopy(substepStartB_, electromag.B);
+                keepCopy(substepStartE_, electromag.E);
+                keepCopy(substepStartChargeDensity_, ions.chargeDensity());
+                keepCopy(substepStartChargeFlux_, ions.chargeFlux());
             }
         }
 
@@ -734,7 +773,7 @@ namespace amr
          * mirror at the end of the step is computed again from the new state, the old level
          * ghost particles of the next step are made again from it, and with them the moments of
          * the hybrid level are deposited again where these particles reach, and the level ghosts
-         * of its B and E filled again.
+         * of its B, E and total ion charge density and flux filled again.
          */
         void synchronize(level_t& level) final
         {
@@ -748,13 +787,15 @@ namespace amr
             coarsenStateOntoMHD_(model, level, mhdLevel, time);
 
             mhdMessenger_->fillStateGhosts(mhdState_, mhdLevel, time);
-            computeMirror_(mhdLevel, rho_, rhoV_, B_, modelB_, modelE_, time);
+            computeMirror_(mhdLevel, rho_, rhoV_, B_, mirrorAtEnd_(), time);
+            copyMomentMirrorToStart_(mhdLevel, time);
 
             // What the hybrid level holds at `time` from the MHD state before it was corrected,
             // and the next step reads before any fill: the moments of the nodes its level ghost
-            // particles reach (read by the first Ohm's law of the next step), and the level
-            // ghosts of B (SolverPPC::average_ averages B, ghosts included, into the B that
-            // pushes the particles). Both, and E, again from the corrected state.
+            // particles reach and the level ghosts of the total ones (read by the first Ohm's law
+            // of the next step), and the level ghosts of B (SolverPPC::average_ averages B, ghosts
+            // included, into the B that pushes the particles). All, and E, again from the
+            // corrected state.
             auto& ions = model.state.ions;
             if (beforeMomentRefresh_)
                 beforeMomentRefresh_(model, level);
@@ -768,6 +809,7 @@ namespace amr
             addReach_(reach, levelGhostReach_(level, ions, time));
             depositMoments_(model, level, time);
             keepRefreshedMomentsOnly_(level, ions, before, reach);
+            fillIonMomentGhosts(ions, level, time);
 
             fillMagneticGhosts(model.state.electromag.B, level, time);
             fillElectricGhosts(model.state.electromag.E, level, time);
@@ -804,7 +846,8 @@ namespace amr
          * @brief After a finer hybrid level synchronized onto the first hybrid level and that
          * level redid its Faraday step (SolverPPC::reflux), the ghosts of what changed are
          * refilled, as HybridHybridMessengerStrategy::postSynchronize does for its levels: E, and
-         * the patch ghosts of the ion charge density.
+         * the patch ghosts of the total ion charge density and flux, this flux being averaged to
+         * the E nodes again.
          */
         void postSynchronize(IPhysicalModel& model, level_t& level, double const time) override
         {
@@ -812,6 +855,8 @@ namespace amr
             auto& hybridModel = static_cast<HybridModel&>(model);
             fillElectricGhosts(hybridModel.state.electromag.E, level, time);
             chargeDensityPatchGhostsRefiners_.fill(level.getLevelNumber(), time);
+            chargeFluxPatchGhostsRefiners_.fill(level.getLevelNumber(), time);
+            averageChargeFluxToENodes_(hybridModel.state.ions, level);
         }
 
 
@@ -1010,6 +1055,11 @@ namespace amr
             // as HybridHybridMessengerStrategy::makeRefineOperators_
             EfieldRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<HybVecFieldData>>(
                 makeRefineKernel<GridLayoutT, GridT>(config.order));
+            chargeDensityRefineOp_
+                = std::make_shared<KernelFieldRefineOperator<GridLayoutT, GridT>>(
+                    makeRefineKernel<GridLayoutT, GridT>(config.order));
+            chargeFluxRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<HybVecFieldData>>(
+                makeRefineKernel<GridLayoutT, GridT>(config.order));
         }
 
 
@@ -1108,6 +1158,17 @@ namespace amr
                 electricInitRefiners_.addTimeRefiner(name, info.modelElectric, info.modelElectric,
                                                      EfieldRefineOp_, hybVecFieldTimeOp_, name);
 
+            // the total ion moments Ohm reads beyond the patch, from those of the mirror, as
+            // between two hybrid levels (HybridHybridMessengerStrategy::registerGhostComms_)
+            momentGhostsRefiners_.addTimeRefiner(
+                info.modelIonDensity, info.modelIonDensity, substepStartChargeDensity_.name(),
+                chargeDensityRefineOp_, hybFieldTimeOp_, info.modelIonDensity,
+                nonOverwriteFieldFillPattern_);
+            momentGhostsRefiners_.addTimeRefiner(
+                info.modelIonChargeFlux, info.modelIonChargeFlux, substepStartChargeFlux_.name(),
+                chargeFluxRefineOp_, hybVecFieldTimeOp_, info.modelIonChargeFlux,
+                nonOverwriteInteriorTFfillPattern_);
+
             domainGhostPartRefiners_.addStaticRefiners(
                 info.patchGhostParticles, nullptr, info.patchGhostParticles,
                 std::make_shared<ParticleDomainFromGhostFillPattern<GridLayoutT>>());
@@ -1164,6 +1225,17 @@ namespace amr
             for (auto& refiner : depositVecBorderSums_)
                 refiner.registerLevel(hierarchy, level);
             chargeDensityPatchGhostsRefiners_.registerLevel(hierarchy, level);
+            chargeFluxPatchGhostsRefiners_.registerLevel(hierarchy, level);
+        }
+
+        // the schedules built from the MHD level
+        void removeInterLevelSchedules_(int const levelNumber)
+        {
+            shadowGhostRefiners_.removeLevel(levelNumber);
+            elecGhostsRefiners_.removeLevel(levelNumber);
+            momentGhostsRefiners_.removeLevel(levelNumber);
+            refluxSchedule_.reset();
+            syncSchedule_.reset();
         }
 
 
@@ -1310,24 +1382,44 @@ namespace amr
         }
 
 
+        // the hybrid fields of the mirror at one time, on the last MHD level
+        struct Mirror
+        {
+            VecFieldT& B;
+            VecFieldT& E;
+            FieldT& chargeDensity;
+            VecFieldT& chargeFlux;
+        };
+        //! at the start of the step of the MHD level
+        Mirror mirrorAtStart_()
+        {
+            return {substepStartB_, substepStartE_, substepStartChargeDensity_,
+                    substepStartChargeFlux_};
+        }
+        //! at its end
+        Mirror mirrorAtEnd_() { return {modelB_, modelE_, modelChargeDensity_, modelChargeFlux_}; }
+
         /**
          * @brief The mirror of the MHD state (rho, rhoV, B) of the MHD level, stamped at `time`,
-         * on each of its patches: Bh := B on the hybrid ghost box, E := the hybrid Ohm's law on
+         * on each of its patches: B := the MHD B on the hybrid ghost box, charge density and
+         * flux := those of the fluid on the domain grown by one node, E := the hybrid Ohm's law on
          * the state. The mirror, its scratch and the empty particle arrays are allocated on the
          * level's patches the first time (and on the new patches of a regridded level).
          * An error stops every rank (stopCoupledRun): the ranks fill schedules right after.
          */
         void computeMirror_(level_t& mhdLevel, MHDField& rho, MHDVecField& rhoV, MHDVecField& B,
-                            VecFieldT& Bh, VecFieldT& E, double const time)
+                            Mirror mirror, double const time)
         {
             PHARE_LOG_SCOPE(3, "MHDHybridMessengerStrategy::computeMirror_");
 
             for (auto& patch : mhdLevel)
             {
-                for (auto* vecfield : {&modelB_, &modelE_, &substepStartB_, &substepStartE_,
-                                       &mirrorJ_, &mirrorVe_, &mirrorPressureTerm_})
+                for (auto* vecfield :
+                     {&modelB_, &modelE_, &modelChargeFlux_, &substepStartB_, &substepStartE_,
+                      &substepStartChargeFlux_, &mirrorJ_, &mirrorJi_, &mirrorPressureTerm_})
                     hybRM_->allocate(*vecfield, *patch, time);
-                hybRM_->allocate(mirrorNe_, *patch, time);
+                for (auto* field : {&modelChargeDensity_, &substepStartChargeDensity_})
+                    hybRM_->allocate(*field, *patch, time);
                 for (auto const& name : populationNames_)
                     if (auto const id = *hybRM_->getID(name); !patch->checkAllocated(id))
                         patch->allocatePatchData(id, time);
@@ -1338,19 +1430,21 @@ namespace amr
             };
             try
             {
-                for (auto& patch : hybRM_->enumerate(mhdLevel, E, Bh, mirrorJ_, mirrorNe_,
-                                                     mirrorVe_, mirrorPressureTerm_))
+                for (auto& patch :
+                     hybRM_->enumerate(mhdLevel, mirror.B, mirror.E, mirror.chargeDensity,
+                                       mirror.chargeFlux, mirrorJ_, mirrorJi_, mirrorPressureTerm_))
                 {
                     auto const onPatch   = mhdRM_->setOnPatch(*patch, rho, rhoV, B);
                     auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
                     auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
-                    // the MHD levels solve Hall MHD, see MHDHybridConfig
-                    constexpr bool hall = true;
-                    MHDLevelOhm{hybLayout, mhdLayout, spawn_->chargePerMass(), hall,
-                                hybridOhm_}(rho, rhoV, B, Bh, mirrorJ_, mirrorNe_, mirrorVe_,
-                                            mirrorPressureTerm_, pressureTerm, E);
-                    hybRM_->setTime(Bh, *patch, time);
-                    hybRM_->setTime(E, *patch, time);
+                    MHDLevelOhm{hybLayout, mhdLayout, spawn_->chargePerMass(), hybridOhm_,
+                                electrons_.hallDensity()}(
+                        rho, rhoV, B, mirror.B, mirrorJ_, mirror.chargeDensity, mirror.chargeFlux,
+                        mirrorJi_, mirrorPressureTerm_, pressureTerm, mirror.E);
+                    hybRM_->setTime(mirror.B, *patch, time);
+                    hybRM_->setTime(mirror.E, *patch, time);
+                    hybRM_->setTime(mirror.chargeDensity, *patch, time);
+                    hybRM_->setTime(mirror.chargeFlux, *patch, time);
                 }
             }
             catch (std::exception const& e)
@@ -1364,8 +1458,63 @@ namespace amr
         // interpolated in time
         void computeMirrorNow_(level_t& mhdLevel, double const time)
         {
-            computeMirror_(mhdLevel, rho_, rhoV_, B_, substepStartB_, substepStartE_, time);
-            computeMirror_(mhdLevel, rho_, rhoV_, B_, modelB_, modelE_, time);
+            computeMirror_(mhdLevel, rho_, rhoV_, B_, mirrorAtStart_(), time);
+            computeMirror_(mhdLevel, rho_, rhoV_, B_, mirrorAtEnd_(), time);
+        }
+
+        // The charge density and flux of the mirror at the start of the step := those at its end,
+        // at `time`. After a synchronization those at the start are of a state the MHD level no
+        // longer holds: the fills until the next step, all at the end of this one, do not read them
+        void copyMomentMirrorToStart_(level_t& mhdLevel, double const time)
+        {
+            for (auto& patch :
+                 hybRM_->enumerate(mhdLevel, modelChargeDensity_, modelChargeFlux_,
+                                   substepStartChargeDensity_, substepStartChargeFlux_))
+            {
+                substepStartChargeDensity_.copyData(modelChargeDensity_);
+                substepStartChargeFlux_.copyData(modelChargeFlux_);
+                hybRM_->setTime(substepStartChargeDensity_, *patch, time);
+                hybRM_->setTime(substepStartChargeFlux_, *patch, time);
+            }
+        }
+
+
+        // `fill` writes the ghosts still NaN after its copy from the same level, as
+        // HybridHybridMessengerStrategy::fillIonMomentGhostsCheckingNaN_
+        void fillIonMomentGhosts_(IonsT& ions, level_t& level, auto&& fill)
+        {
+            for ([[maybe_unused]] auto& patch : hybRM_->enumerate(level, ions))
+                for (auto* moment : ohmMoments_(ions))
+                    setNaNsOnFieldGhosts_<GridLayoutT>(*moment);
+            fill();
+            PHARE_DEBUG_DO(throwIfNaNLeftInOhmMoments_(ions, level);)
+            averageChargeFluxToENodes_(ions, level);
+        }
+
+        // the ion current Ohm reads, once the ghosts of the charge flux are filled
+        void averageChargeFluxToENodes_(IonsT& ions, level_t& level)
+        {
+            for (auto& patch : hybRM_->enumerate(level, ions))
+                ions.computeChargeFluxOnENodes(layoutFromPatch<GridLayoutT>(*patch));
+        }
+
+        // the total ion moments Ohm needs beyond the patch
+        static auto ohmMoments_(IonsT& ions)
+        {
+            auto& flux = ions.chargeFlux();
+            return std::array<FieldT*, 4>{&ions.chargeDensity(), &flux[0], &flux[1], &flux[2]};
+        }
+
+        void throwIfNaNLeftInOhmMoments_(IonsT& ions, level_t& level)
+        {
+            auto const hasNaN = [](FieldT const* moment) {
+                return core::any(*moment, [](auto const value) { return std::isnan(value); });
+            };
+            for ([[maybe_unused]] auto& patch : hybRM_->enumerate(level, ions))
+                if (core::any(ohmMoments_(ions), hasNaN))
+                    throw std::runtime_error(
+                        "fillIonMomentGhosts: NaN left in the ion moment ghosts of level "
+                        + std::to_string(level.getLevelNumber()));
         }
 
 
@@ -1444,18 +1593,14 @@ namespace amr
             depositLevelGhostParticlesOld(ions, level);
             fillFluxBorders(ions, level, time);
             fillDensityBorders(ions, level, time);
-            for (auto& patch : hybRM_->enumerate(level, ions))
-            {
-                ions.computeChargeDensity();
-                ions.computeBulkVelocity();
-                ions.computeChargeFlux();
-            }
+            for ([[maybe_unused]] auto& patch : hybRM_->enumerate(level, ions))
+                ions.computeDensitiesAndFluxes();
         }
 
-        // the nodes of a moment the synchronization of a finer hybrid level writes: none, the
-        // nodes of the patch (the coarsening, HybridHybridMessengerStrategy::synchronize), or
-        // those and the patch ghost nodes (postSynchronize refills the charge density's)
-        enum class FinerWrites { none, patchNodes, allNodes };
+        // the nodes of a moment the synchronization of a finer hybrid level writes: none, or
+        // those of the patch (the coarsening, HybridHybridMessengerStrategy::synchronize) and its
+        // patch ghost nodes (postSynchronize refills them)
+        enum class FinerWrites { none, allNodes };
 
         // fn(field, FinerWrites) for each moment the deposit computes, populations first
         template<typename Fn>
@@ -1473,7 +1618,7 @@ namespace amr
                 fn(ions.velocity()[c], FinerWrites::none);
             fn(ions.chargeDensity(), FinerWrites::allNodes);
             for (std::size_t c = 0; c < ions.chargeFlux().size(); ++c)
-                fn(ions.chargeFlux()[c], FinerWrites::patchNodes);
+                fn(ions.chargeFlux()[c], FinerWrites::allNodes);
         }
 
         // per patch, the values of each moment of forEachMoment_
@@ -1564,12 +1709,9 @@ namespace amr
                 auto const layout = layoutFromPatch<GridLayoutT>(*patch);
                 auto const& rho   = ions.chargeDensity();
 
-                // per node: under the finer level as a ghost node (1) or a patch node (2)
-                std::vector<std::uint8_t> under(rho.size(), 0);
-                auto const patchNodes = layout.AMRBoxFor(rho);
+                std::vector<bool> underFiner(rho.size(), false); // per node, ghosts included
                 layout.ghost_amr_lcl_idx(rho, [&](auto const& amr, auto const& lcl) {
-                    if (core::isIn(amr, finerBoxes))
-                        under[&rho(lcl) - rho.data()] = core::isIn(amr, patchNodes) ? 2 : 1;
+                    underFiner[&rho(lcl) - rho.data()] = core::isIn(amr, finerBoxes);
                 });
 
                 auto const& reached = reach[p];
@@ -1580,9 +1722,7 @@ namespace amr
                     auto const& old = saved[k++];
                     for (std::size_t i = 0; i < field.size(); ++i)
                     {
-                        bool const finerWrote
-                            = (writes == FinerWrites::allNodes and under[i] > 0)
-                              or (writes == FinerWrites::patchNodes and under[i] == 2);
+                        bool const finerWrote = writes == FinerWrites::allNodes and underFiner[i];
                         if (!reached[i] or finerWrote)
                             field.data()[i] = old[i];
                     }
@@ -1683,7 +1823,10 @@ namespace amr
             // as HybridHybridMessengerStrategy, after a finer hybrid level synchronized
             chargeDensityPatchGhostsRefiners_.addStaticRefiner(hybridInfo.modelIonDensity, nullptr,
                                                                hybridInfo.modelIonDensity,
-                                                               nonOverwriteMHDFieldFillPattern_);
+                                                               nonOverwriteFieldFillPattern_);
+            chargeFluxPatchGhostsRefiners_.addStaticRefiner(hybridInfo.modelIonChargeFlux, nullptr,
+                                                            hybridInfo.modelIonChargeFlux,
+                                                            nonOverwriteInteriorTFfillPattern_);
 
             // the cell averages of the moments, coarsened as cell averages
             for (auto const* field : {&cellRho_, &cellNe_})
@@ -1907,6 +2050,8 @@ namespace amr
                         p.B            = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B, i);
                         p.J            = toFace3_<HQ::Jx, HQ::Jy, HQ::Jz, d>(depJ_, i);
                         p.Pe           = electrons_.pressureAt(p.ne);
+                        p.nHall        = electrons_.hallDensity()(
+                            p.ne, std::sqrt(p.B[0] * p.B[0] + p.B[1] * p.B[1] + p.B[2] * p.B[2]));
                         fn(*patch, direction, amr, local, p);
                     });
                 });
@@ -2264,18 +2409,23 @@ namespace amr
         // the fields at the substep start, for a finer hybrid level
         VecFieldT substepStartB_{HybridSubstepStartNames::B, core::HybridQuantity::Vector::B};
         VecFieldT substepStartE_{HybridSubstepStartNames::E, core::HybridQuantity::Vector::E};
+        FieldT substepStartChargeDensity_{HybridSubstepStartNames::chargeDensity,
+                                          core::HybridQuantity::Scalar::rho};
+        VecFieldT substepStartChargeFlux_{HybridSubstepStartNames::chargeFlux,
+                                          core::HybridQuantity::Vector::V};
 
-        // on the last MHD level, the mirror: the hybrid model's B and E (the end of its step) and
-        // the substep start copies above (its start), and the hybrid fields the evaluation of E
-        // works with (OhmFromFluid)
+        // on the last MHD level, the mirror: the hybrid model's B, E, charge density and charge
+        // flux (the end of its step) and the substep start copies above (its start), and the
+        // hybrid fields the evaluation of E works with (OhmFromFluid)
         VecFieldT modelB_;
         VecFieldT modelE_;
+        FieldT modelChargeDensity_;
+        VecFieldT modelChargeFlux_;
 
         double const gamma_; //!< the MHD model's, which coupled runs require to be the particles'
         MHDStateT mhdState_; //!< views of the MHD model's state, for the ghost fills of its level
         VecFieldT mirrorJ_{stratName + "_mirrorJ", core::HybridQuantity::Vector::J};
-        FieldT mirrorNe_{stratName + "_mirrorNe", core::HybridQuantity::Scalar::rho};
-        VecFieldT mirrorVe_{stratName + "_mirrorVe", core::HybridQuantity::Vector::V};
+        VecFieldT mirrorJi_{stratName + "_mirrorJi", core::HybridQuantity::Vector::J};
         VecFieldT mirrorPressureTerm_{stratName + "_mirrorPressureTerm",
                                       core::HybridQuantity::Vector::E};
 
@@ -2357,6 +2507,10 @@ namespace amr
         RefOp_ptr mhdVecFieldRefineOp_;
         RefOp_ptr mhdBRefineOp_;
         RefOp_ptr EfieldRefineOp_;
+        RefOp_ptr chargeDensityRefineOp_;
+        RefOp_ptr chargeFluxRefineOp_; //!< same weights as chargeDensityRefineOp_
+        TimeOp_ptr hybFieldTimeOp_{
+            std::make_shared<FieldLinearTimeInterpolate<GridLayoutT, GridT>>()};
         TimeOp_ptr hybVecFieldTimeOp_{std::make_shared<
             VecFieldLinearTimeInterpolate<GridLayoutT, GridT, core::HybridQuantity>>()};
         TimeOp_ptr mhdFieldTimeOp_{
@@ -2365,6 +2519,8 @@ namespace amr
             VecFieldLinearTimeInterpolate<MHDLayout, MHDGrid, core::MHDQuantity>>()};
 
         std::shared_ptr<FieldFillPattern<dimension>> nonOverwriteMHDFieldFillPattern_
+            = std::make_shared<FieldFillPattern<dimension>>();
+        std::shared_ptr<FieldFillPattern<dimension>> nonOverwriteFieldFillPattern_
             = std::make_shared<FieldFillPattern<dimension>>();
         std::shared_ptr<TensorFieldFillPattern<dimension>> nonOverwriteInteriorMHDTFfillPattern_
             = std::make_shared<TensorFieldFillPattern<dimension>>();
@@ -2378,8 +2534,10 @@ namespace amr
         RefinerPool<MHDResMan, RefinerType::InitField> shadowInitRefiners_{mhdRM_};
         RefinerPool<MHDResMan, RefinerType::GhostField> shadowGhostRefiners_{mhdRM_};
 
-        // E from the mirror on the MHD level: ghosts (with the same-level copy), new level
+        // E and the total ion charge density and flux from the mirror on the MHD level: ghosts
+        // (with the same-level copy), new level (E)
         RefinerPool<HybResMan, RefinerType::GhostField> elecGhostsRefiners_{hybRM_};
+        RefinerPool<HybResMan, RefinerType::GhostField> momentGhostsRefiners_{hybRM_};
         RefinerPool<HybResMan, RefinerType::InitField> electricInitRefiners_{hybRM_};
 
         // same level
@@ -2456,6 +2614,7 @@ namespace amr
         std::shared_ptr<SAMRAI::xfer::CoarsenSchedule> syncSchedule_;
         RefinerPool<HybResMan, RefinerType::PatchGhostField> chargeDensityPatchGhostsRefiners_{
             hybRM_};
+        RefinerPool<HybResMan, RefinerType::PatchGhostField> chargeFluxPatchGhostsRefiners_{hybRM_};
 
         std::optional<std::vector<std::weak_ptr<level_t>>> sameLevelBuiltOn_;
         std::optional<std::vector<std::weak_ptr<level_t>>> interLevelBuiltOn_;

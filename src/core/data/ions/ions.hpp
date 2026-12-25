@@ -13,6 +13,7 @@
 
 
 #include "core/def.hpp"
+#include "core/data/ions/charge_flux_on_e_nodes.hpp"
 #include "core/models/quantities/hybrid_quantities.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "initializer/data_provider.hpp"
@@ -209,10 +210,7 @@ namespace core
         // (HybridMessenger::fillIonMomentGhosts, which calls this)
         void computeChargeFluxOnENodes(GridLayout const& layout)
         {
-            using enum HybridQuantity::Scalar;
-            averageChargeFluxToENodes_<Vx, Jx>(layout, Component::X);
-            averageChargeFluxToENodes_<Vy, Jy>(layout, Component::Y);
-            averageChargeFluxToENodes_<Vz, Jz>(layout, Component::Z);
+            averageChargeFluxToENodes(layout, chargeFlux_, chargeFluxE_);
         }
 
         void computeFullMomentumTensor()
@@ -323,19 +321,6 @@ namespace core
         auto& operator[](std::size_t const i) { return population(i); }
 
     private:
-        template<auto fluxQty, auto ionCurrentQty>
-        void averageChargeFluxToENodes_(GridLayout const& layout, Component const component)
-        {
-            auto const& chargeFluxComp = chargeFlux_(component);
-            auto& ionCurrentComp       = chargeFluxE_(component);
-            auto const oneNodeBeyond
-                = Point<std::uint32_t, dimension>{ConstArray<std::uint32_t, dimension>(1)};
-            layout.evalOnBiggerBox(ionCurrentComp, oneNodeBeyond, [&](auto const&... node) {
-                ionCurrentComp(node...) = GridLayout::template project<fluxQty, ionCurrentQty>(
-                    chargeFluxComp, std::array{node...});
-            });
-        }
-
         field_type massDensity_;
         field_type chargeDensity_;
         vecfield_type bulkVelocity_;

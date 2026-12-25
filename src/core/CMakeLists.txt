@@ -16,6 +16,7 @@ set( SOURCES_INC
      data/particles/particle_array.hpp
      data/ions/ion_population/particle_pack.hpp
      data/ions/ion_population/ion_population.hpp
+     data/ions/charge_flux_on_e_nodes.hpp
      data/ions/ions.hpp
      data/ions/ion_source.hpp
      data/ions/ion_tally.hpp

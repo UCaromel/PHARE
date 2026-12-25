@@ -815,9 +815,10 @@ TEST(MHDHybridThreeLevels, TwoCoarseStepsLeaveLevel2FiniteAndTheDataWhereItBelon
             finite(s.electromag.B(c), true);
             finite(s.electromag.E(c), true);
             finite(s.J(c), false);
-            finite(s.ions.chargeFlux()(c), false);
+            finite(s.ions.chargeFlux()(c), true);
+            finite(s.ions.chargeFluxE()(c), false);
         }
-        finite(s.ions.chargeDensity(), false);
+        finite(s.ions.chargeDensity(), true);
         for (auto& pop : s.ions)
         {
             finite(pop.particleDensity(), false);
@@ -853,11 +854,14 @@ TEST(MHDHybridThreeLevels, TwoCoarseStepsLeaveLevel2FiniteAndTheDataWhereItBelon
 
     std::set<int> mirror{idOf(hybRM, s.electromag.B.name()),
                          idOf(hybRM, s.electromag.E.name()),
+                         idOf(hybRM, s.ions.chargeDensity().name()),
+                         idOf(hybRM, s.ions.chargeFlux().name()),
                          idOf(hybRM, PHARE::amr::HybridSubstepStartNames::B),
                          idOf(hybRM, PHARE::amr::HybridSubstepStartNames::E),
+                         idOf(hybRM, PHARE::amr::HybridSubstepStartNames::chargeDensity),
+                         idOf(hybRM, PHARE::amr::HybridSubstepStartNames::chargeFlux),
                          idOf(hybRM, Strategy::stratName + "_mirrorJ"),
-                         idOf(hybRM, Strategy::stratName + "_mirrorNe"),
-                         idOf(hybRM, Strategy::stratName + "_mirrorVe"),
+                         idOf(hybRM, Strategy::stratName + "_mirrorJi"),
                          idOf(hybRM, Strategy::stratName + "_mirrorPressureTerm")};
     for (auto const& pop : s.ions)
         mirror.insert(idOf(hybRM, pop.name()));
@@ -1236,12 +1240,12 @@ TEST(MHDHybridThreeLevels, NextStepFillsLevel1FromTheCorrectedLevel0)
 }
 
 
-// the hybrid data of the mirror on level 0: B and E at the end and at the start of the step,
-// and the intermediate quantities of its Ohm's law
+// the hybrid data of the mirror on level 0: B, E, charge density and charge flux at the end and at
+// the start of the step, and the intermediate quantities of its Ohm's law
 struct Mirror
 {
-    HybVecField B, E, startB, startE, J, Ve, pressureTerm;
-    HybField Ne;
+    HybVecField B, E, startB, startE, J, Ji, pressureTerm, chargeFlux, startChargeFlux;
+    HybField chargeDensity, startChargeDensity;
 
     explicit Mirror(HybridModel& hyb)
         : B{hyb.state.electromag.B.name(), PHARE::core::HybridQuantity::Vector::B}
@@ -1249,10 +1253,16 @@ struct Mirror
         , startB{PHARE::amr::HybridSubstepStartNames::B, PHARE::core::HybridQuantity::Vector::B}
         , startE{PHARE::amr::HybridSubstepStartNames::E, PHARE::core::HybridQuantity::Vector::E}
         , J{Strategy::stratName + "_mirrorJ", PHARE::core::HybridQuantity::Vector::J}
-        , Ve{Strategy::stratName + "_mirrorVe", PHARE::core::HybridQuantity::Vector::V}
+        , Ji{Strategy::stratName + "_mirrorJi", PHARE::core::HybridQuantity::Vector::J}
         , pressureTerm{Strategy::stratName + "_mirrorPressureTerm",
                        PHARE::core::HybridQuantity::Vector::E}
-        , Ne{Strategy::stratName + "_mirrorNe", PHARE::core::HybridQuantity::Scalar::rho}
+        , chargeFlux{hyb.state.ions.chargeFlux().name(), PHARE::core::HybridQuantity::Vector::V}
+        , startChargeFlux{PHARE::amr::HybridSubstepStartNames::chargeFlux,
+                          PHARE::core::HybridQuantity::Vector::V}
+        , chargeDensity{hyb.state.ions.chargeDensity().name(),
+                        PHARE::core::HybridQuantity::Scalar::rho}
+        , startChargeDensity{PHARE::amr::HybridSubstepStartNames::chargeDensity,
+                             PHARE::core::HybridQuantity::Scalar::rho}
     {
     }
 
@@ -1263,9 +1273,12 @@ struct Mirror
         fn("start B", startB);
         fn("start E", startE);
         fn("J", J);
-        fn("Ve", Ve);
+        fn("Ji", Ji);
         fn("pressure term", pressureTerm);
-        fn("Ne", Ne);
+        fn("charge flux", chargeFlux);
+        fn("start charge flux", startChargeFlux);
+        fn("charge density", chargeDensity);
+        fn("start charge density", startChargeDensity);
     }
 };
 
@@ -1338,9 +1351,9 @@ void setLevel1LevelGhostsNaN(CoupledSimulator& sim, HybVecField& field)
     }
 }
 
-// the non finite values, ghosts included, of the fields of the hybrid levels and of the MHD
-// state of level 0, and of the moments of the hybrid levels on their domain: what the next step
-// reads
+// the non finite values, ghosts included, of the fields and of the total charge density and flux
+// of the hybrid levels and of the MHD state of level 0, and of the other moments of the hybrid
+// levels on their domain: what the next step reads
 std::map<std::string, std::size_t> nonFinite(CoupledSimulator& sim)
 {
     std::map<std::string, std::size_t> bad;
@@ -1369,9 +1382,10 @@ std::map<std::string, std::size_t> nonFinite(CoupledSimulator& sim)
                 count(tag + "B", layout, s.electromag.B(c), true);
                 count(tag + "E", layout, s.electromag.E(c), true);
                 count(tag + "J", layout, s.J(c), false);
-                count(tag + "charge flux", layout, s.ions.chargeFlux()(c), false);
+                count(tag + "charge flux", layout, s.ions.chargeFlux()(c), true);
+                count(tag + "charge flux on the E nodes", layout, s.ions.chargeFluxE()(c), false);
             }
-            count(tag + "charge density", layout, s.ions.chargeDensity(), false);
+            count(tag + "charge density", layout, s.ions.chargeDensity(), true);
             for (auto& pop : s.ions)
             {
                 count(tag + pop.name() + " density", layout, pop.particleDensity(), false);
@@ -1410,9 +1424,10 @@ std::string describe(std::map<std::string, std::size_t> const& bad)
  * is allocated NaN (FieldData, TensorFieldData), so that an unfilled read shows; to show a stale
  * read, at the hand-back (the reflux of level 1, before the step of level 0 is redone and level 1
  * synchronizes onto it) the mirror on level 0 and the ghosts of the MHD state of level 0 are set
- * to NaN. After the step, the ghosts of the MHD state and the end mirror are refilled where they
- * were; after the next step (fluxes of the moments again), the start mirror too, and the fields
- * of levels 0, 1 and 2, ghosts included, and the moments are finite.
+ * to NaN. After the step, the ghosts of the MHD state, the end mirror, and the charge density and
+ * flux of the start mirror, are refilled where they were; after the next step (fluxes of the
+ * moments again), the start mirror too, and the fields of levels 0, 1 and 2, ghosts included, and
+ * the moments are finite.
  */
 TEST(MHDHybridThreeLevels, HandBackRefillsLevel0ForTheNextStepNoStaleRead)
 {
@@ -1451,12 +1466,13 @@ TEST(MHDHybridThreeLevels, HandBackRefillsLevel0ForTheNextStepNoStaleRead)
                                           saveAll(mhdRM, l0, m.Etot), saveAll(mhdRM, l0, m.B)};
     for (std::size_t k = 0; k < 4; ++k)
         EXPECT_EQ(lostValues(stateBefore[k], stateAfter[k]), 0u) << "MHD state " << k;
-    for (std::string const name : {"B", "E", "J", "Ve", "pressure term", "Ne"})
+    for (std::string const name : {"B", "E", "J", "Ji", "pressure term", "charge flux",
+                                   "charge density", "start charge flux", "start charge density"})
         mirror.forEach([&](std::string const& which, auto& resource) {
             if (which == name)
             {
                 EXPECT_EQ(lostValues(mirrorBefore[name], saveAll(hybRM, l0, resource)), 0u)
-                    << "end mirror " << name;
+                    << "mirror " << name;
             }
         });
 
@@ -1508,8 +1524,8 @@ std::vector<Saved> level1Moments(CoupledSimulator& sim)
 }
 
 // the moments of level 1 deposited again from its domain particles and its old level ghost
-// particles, as the level initialization deposits them (per patch, momentArrays); the moments
-// are left as they were
+// particles, and the ghosts of the total charge density and flux filled again, as the level
+// initialization does (per patch, momentArrays); the moments are left as they were
 std::vector<Saved> level1MomentsDepositedAgain(CoupledSimulator& sim, double const time)
 {
     auto& hyb  = *sim.getHybridModel();
@@ -1529,11 +1545,8 @@ std::vector<Saved> level1MomentsDepositedAgain(CoupledSimulator& sim, double con
     messenger(sim, 1).fillFluxBorders(ions, l1, time);
     messenger(sim, 1).fillDensityBorders(ions, l1, time);
     for (auto& patch : rm.enumerate(l1, ions))
-    {
-        ions.computeChargeDensity();
-        ions.computeBulkVelocity();
-        ions.computeChargeFlux();
-    }
+        ions.computeDensitiesAndFluxes();
+    messenger(sim, 1).fillIonMomentGhosts(ions, l1, time);
     auto const again = level1Moments(sim);
 
     std::size_t p = 0;
@@ -1542,6 +1555,7 @@ std::vector<Saved> level1MomentsDepositedAgain(CoupledSimulator& sim, double con
         auto const arrays = momentArrays(ions);
         for (std::size_t k = 0; k < arrays.size(); ++k)
             std::copy(now[p][k].begin(), now[p][k].end(), arrays[k]->data());
+        ions.computeChargeFluxOnENodes(PHARE::amr::layoutFromPatch<HybridLayout>(*patch));
         ++p;
     }
     return again;
@@ -1562,18 +1576,21 @@ std::vector<PHARE::core::Box<int, 2>> boxesOf(SAMRAI::hier::PatchLevel const& lv
  * particles again from the corrected level 0, are those a level between two hybrid levels has at
  * the start of a step (SolverPPC::moveIons_ deposits them with the level ghost particles, then
  * the finer level's synchronization coarsens the charge density and flux onto it,
- * HybridHybridMessengerStrategy::synchronize, and postSynchronize refills the patch ghost nodes
- * of the charge density):
+ * HybridHybridMessengerStrategy::synchronize, and postSynchronize refills their patch ghost
+ * nodes):
  * - on the nodes the level ghost particles reach (a particle in cell c reaches nodes c to c + 1
  *   at interpolation order 1, c - 1 to c + 2 at 2 and 3), the deposit with the particles made
- *   again, except where the finer level's synchronization wrote: the charge density on the
- *   nodes of the finer level's cells, the charge flux on those that are nodes of a patch;
- * - there, and on every other node, the moments as before the hand-back made the particles again,
- *   bitwise.
- * Where the synchronization wrote is checked against where the charge density and flux differ
- * from the sums of the populations' before the hand-back. With level 2 one level 1 cell inside
- * level 1's border, the nodes on level 2's border are both under it and reached at
- * interpolation orders 2 and 3; without level 2 the level ghost particles alone decide.
+ *   again, except where the finer level's synchronization wrote: the charge density and flux on
+ *   the nodes of the finer level's cells;
+ * - on the level ghost nodes, which these particles reach too, the total charge density and flux
+ *   are not a deposit, incomplete there, but the fill from the corrected level 0;
+ * - under the finer level, and on every other node, the moments as before the hand-back made the
+ *   particles again, bitwise;
+ * - the ion current Ohm reads is the average of that charge flux.
+ * Where the synchronization wrote is checked, on the nodes of the level, against where the charge
+ * density and flux differ from the sums of the populations' before the hand-back. With level 2 one
+ * level 1 cell inside level 1's border, the nodes on level 2's border are both under it and reached
+ * at interpolation orders 2 and 3; without level 2 the level ghost particles alone decide.
  */
 TEST(MHDHybridMomentRefresh,
      Level1MomentsAreTheDepositWithTheNewLevelGhostParticlesOnlyWhereTheyReach)
@@ -1604,7 +1621,7 @@ TEST(MHDHybridMomentRefresh,
         {
             auto const layout = PHARE::amr::layoutFromPatch<HybridLayout>(*patch);
             auto const& rho   = ions.chargeDensity();
-            layout.ghost_amr_lcl_idx(rho, [&](auto const& amr, auto const& lcl) {
+            layout.domain_amr_lcl_idx(rho, [&](auto const& amr, auto const& lcl) {
                 double sum = 0;
                 std::array<double, 3> flux{0, 0, 0};
                 for (auto& pop : ions)
@@ -1636,7 +1653,12 @@ TEST(MHDHybridMomentRefresh,
     coupledStrategy(sim).setBeforeMomentRefresh({});
     ASSERT_FALSE(before.empty()) << "the hand-back did not refresh the moments of level 1";
 
-    auto const after = level1Moments(sim);
+    auto const after      = level1Moments(sim);
+    auto const ionCurrent = saveAll(rm, *level(sim, 1), ions.chargeFluxE());
+    for (auto& patch : rm.enumerate(*level(sim, 1), ions))
+        ions.computeChargeFluxOnENodes(PHARE::amr::layoutFromPatch<HybridLayout>(*patch));
+    EXPECT_EQ(maxDiff(ionCurrent, saveAll(rm, *level(sim, 1), ions.chargeFluxE())), 0.);
+
     auto const again = level1MomentsDepositedAgain(sim, t1);
 
     // the cells a node gathers deposits from: [node - hi, node - lo]
@@ -1658,18 +1680,16 @@ TEST(MHDHybridMomentRefresh,
     {
         auto const layout = PHARE::amr::layoutFromPatch<HybridLayout>(*patch);
         auto const& rho   = ions.chargeDensity();
-        auto const domain = layout.AMRBoxFor(rho);
         layout.ghost_amr_lcl_idx(rho, [&](auto const& amr, auto const& lcl) {
-            auto const i       = static_cast<std::size_t>(&rho(lcl) - rho.data());
-            bool const reach   = reached(amr);
-            bool const under   = PHARE::core::isIn(amr, finerNodes);
-            bool const onPatch = PHARE::core::isIn(amr, domain);
+            auto const i     = static_cast<std::size_t>(&rho(lcl) - rho.data());
+            bool const reach = reached(amr);
+            bool const under = PHARE::core::isIn(amr, finerNodes);
             nReached += reach;
             nBoth += reach and under;
             for (std::size_t k = 0; k < after[p].size(); ++k)
             {
                 // the charge density (0) and flux (1 to 3) the finer level's synchronization wrote
-                bool const synced = (k == 0 and under) or (k >= 1 and k <= 3 and under and onPatch);
+                bool const synced = k <= 3 and under;
                 double const now = after[p][k][i], old = before[p][k][i];
                 if (reach and !synced)
                 {

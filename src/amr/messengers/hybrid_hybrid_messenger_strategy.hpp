@@ -1358,9 +1358,10 @@ namespace amr
         VecFieldT Bold_{HybridSubstepStartNames::B, core::HybridQuantity::Vector::B};
         VecFieldT Eold_{HybridSubstepStartNames::E, core::HybridQuantity::Vector::E};
         // t=n copies of the total ion moments that finer levels refine onto their level ghosts
-        FieldT chargeDensityOld_{stratName + "_chargeDensityOld",
+        FieldT chargeDensityOld_{HybridSubstepStartNames::chargeDensity,
                                  core::HybridQuantity::Scalar::rho};
-        VecFieldT chargeFluxOld_{stratName + "_chargeFluxOld", core::HybridQuantity::Vector::V};
+        VecFieldT chargeFluxOld_{HybridSubstepStartNames::chargeFlux,
+                                 core::HybridQuantity::Vector::V};
 
         // scratch fields of the diagnostics, which use them under these names
         // (diagnostic_model_view.hpp)
