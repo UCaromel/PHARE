@@ -53,7 +53,8 @@ quantities_per_file = {
 def _stem_whose_curl_is_J(run_path):
     """File stem of the field whose curl is J: "EM_B", or "EM_B1" with an external field.
 
-    With an external field B0 the hybrid model evolves B1 = B - B0 and its current is curl B1.
+    With an external field B0 the hybrid model evolves B1 = B - B0 and its current is curl B1; a
+    run with both models follows it on all its levels.
     The discrete curl of B0 is not zero next to a dipole: the curl of the total field EM_B
     would show a current that does not exist. ValueError when such a run did
     not write EM_B1.

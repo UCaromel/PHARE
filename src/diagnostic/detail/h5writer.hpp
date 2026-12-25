@@ -114,6 +114,10 @@ public:
                 writer->sharedQuantities_.insert(quantity);
         writer->filesOfTheRun_ = filesOfTheRun;
 
+        // A run with both models and an external field: its MHD files, like its hybrid ones, say
+        // that EM_B holds B0
+        writer->externalFieldInB_ = cppdict::get_value(dict, "external_field_in_B", false);
+
         return writer;
     }
 
@@ -236,6 +240,7 @@ private:
     std::unordered_map<std::string, HiFile::AccessMode> file_flags;
     std::unordered_set<std::string> sharedQuantities_;
     std::shared_ptr<FilesOfTheRun> filesOfTheRun_;
+    bool externalFieldInB_ = false;
 
     // how the file of a diagnostic is opened by its first dump: as the run asks (`flags`), but
     // for a file another writer of the run has already created
@@ -303,7 +308,8 @@ void H5Writer<ModelView>::dump(std::vector<DiagnosticProperties*> const& diagnos
     if constexpr (solver::is_hybrid_model_v<Model_t>)
         fileAttributes_["interpOrder"] = GridLayout::options.interp_order;
     fileAttributes_["layoutType"] = modelView_.getLayoutTypeString();
-    if (modelView_.externalFieldInB()) // read by pharesee: J is not the curl of EM_B
+    // read by pharesee: J is not the curl of EM_B
+    if (modelView_.externalFieldInB() or externalFieldInB_)
         fileAttributes_["external_field_in_B"] = std::size_t{1};
     fileAttributes_["domain_box"] = modelView_.domainBox();
     fileAttributes_["cell_width"] = modelView_.cellWidth();

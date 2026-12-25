@@ -279,7 +279,8 @@ public:
 
     NO_DISCARD VecField& getB0() { return this->model_.externalFieldManager.state().B0(); }
 
-    //! read by pharesee to take J from B1. The MHD outputs keep J = curl B: B0 carries no current
+    //! read by pharesee to take J from B1. The outputs of an MHD run keep J = curl B: B0 carries
+    //! no current. Those of a run with both models take J from B1 (Simulator::diagnostics_init)
     NO_DISCARD bool externalFieldInB() const { return false; }
 
     NO_DISCARD Field& getEtot() { return EtotTotal_; }

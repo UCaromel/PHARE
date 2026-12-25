@@ -271,7 +271,11 @@ void Simulator<opts>::diagnostics_init(initializer::PHAREDict const& dict, auto&
         // that dumps one first in the run creates its file, the other adds to it. Which one
         // comes first depends on the dump: MHD for a dump of every level, hybrid for a dump of
         // one of its levels alone.
-        bounded["shared_quantities"] = std::vector<std::string>{"/EM_B", "/EM_B0", "/tags"};
+        bounded["shared_quantities"]
+            = std::vector<std::string>{"/EM_B", "/EM_B0", "/EM_B1", "/tags"};
+
+        // EM_B is B0 + B1 on every level, whichever model wrote it: J is read as curl B1 on all
+        bounded["external_field_in_B"] = model.externalFieldManager.isEnabled();
 
         dMans_.push_back(PHARE::diagnostic::DiagnosticsManagerResolver::make_unique(
             *hierarchy_, model, bounded, diagFilesOfTheRun_));

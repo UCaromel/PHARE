@@ -342,8 +342,8 @@ class ElectromagDiagnostics(Diagnostics):
     :class:`~pyphare.pharein.UserDefinedExternalField`), "B1" (magnetic field minus
     the external field, which a Hybrid simulation without one does not accept) and,
     for MHD only, "divB" (divergence of the magnetic field, vtkhdf format only).
-    With an external field "B" is the total field. In a Hybrid simulation the current
-    is then computed from "B1".
+    With an external field "B" is the total field. In a Hybrid simulation, or in a run
+    with both models, the current is then computed from "B1".
     """
 
     em_quantities = ("E", "B", "B0", "B1", "divB")
