@@ -121,6 +121,7 @@ public:
         _cd.setBuffer(&chargeDensity);
         _md.setBuffer(&massDensity);
 
+        populations.reserve(pop_names.size()); // they hold pointers to their own members
         for (std::size_t i = 0; i < pop_names.size(); ++i)
             populations.emplace_back(pop_dict(pop_names[i]), layout);
         Super::getRunTimeResourcesViewList().clear();
