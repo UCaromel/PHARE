@@ -154,11 +154,14 @@ struct NonIdealInfo : public OhmInfo
 {
     bool const isHall;
     bool const isNonIdeal; // at least one term is on, so the non-ideal field must be computed
+    HallDensity const hallDensity; // that of the hybrid model in a run with both
 
-    NonIdealInfo(OhmInfo const& resistiveTerms, bool const hall)
+    NonIdealInfo(OhmInfo const& resistiveTerms, bool const hall,
+                 HallDensity const& densityOfHallTerm = HallDensity::none())
         : OhmInfo{resistiveTerms}
         , isHall{hall}
         , isNonIdeal{hall or isResistive or isHyperResistive}
+        , hallDensity{densityOfHallTerm}
     {
         // hyper-resistivity is only meaningful alongside the Hall term
         if (isHyperResistive and not isHall)
@@ -168,7 +171,8 @@ struct NonIdealInfo : public OhmInfo
 
     NonIdealInfo static FROM(initializer::PHAREDict const& dict)
     {
-        return {OhmInfo::FROM(dict), cppdict::get_value(dict, "hall", false)};
+        return {OhmInfo::FROM(dict), cppdict::get_value(dict, "hall", false),
+                HallDensity::optionalFROM(dict)};
     }
 };
 
@@ -407,7 +411,8 @@ private:
         auto const& totalCurrentComp = J(velocityAxis);
 
         auto const nOnB  = GridLayout::template project<Scalar::rho, bQty>(n, bNode);
-        auto const nHall = hallDensityAt_<bQty>(nOnB, B, bNode);
+        auto const nHall = hallDensityOnB<GridLayout, bQty>(
+            hallDensity_, nOnB, B(Component::X), B(Component::Y), B(Component::Z), bNode);
 
         // no ion current then either (Ji is made of the flux of the same moment nodes), only the
         // electrons that carry J
@@ -427,23 +432,6 @@ private:
         };
         return Bcomp(bNode) / nOnB
                * GridLayout::template project<currentQty, bQty>(electronFlux, bNode);
-    }
-
-
-    template<auto bQty, typename VecField>
-    double hallDensityAt_(double const nOnB, VecField const& B,
-                          MeshIndex<dimension> const& bNode) const
-    {
-        if (not hallDensity_.dependsOnB())
-            return hallDensity_(nOnB);
-
-        auto const Bx = GridLayout::template project<Scalar::Bx, bQty>(B(Component::X), bNode);
-        auto const By = GridLayout::template project<Scalar::By, bQty>(B(Component::Y), bNode);
-        auto const Bz = GridLayout::template project<Scalar::Bz, bQty>(B(Component::Z), bNode);
-        // the same bits on every patch that holds the node (fixed_fma.hpp)
-        double const Bxy2 = fixed_fma(Bx) * fixed_fma(Bx) + fixed_fma(By) * fixed_fma(By);
-        double const B2   = fixed_fma(1.) * fixed_fma(Bxy2) + fixed_fma(Bz) * fixed_fma(Bz);
-        return hallDensity_(nOnB, std::sqrt(B2));
     }
 
 

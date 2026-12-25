@@ -5,7 +5,8 @@
 // converges to the continuous E at second order, and the E of a coarse patch refined onto a fine
 // one agrees with the hybrid Ohm of the fine patch on the same state, its resistive and
 // hyper-resistive part at second order. With an external field B0 the law takes B0 + B1, and its J
-// the B1 of the fluid alone.
+// the B1 of the fluid alone. The Hall term of the MHD model has the density floor and the limiter
+// of the hybrid one.
 
 #include "phare_core.hpp"
 #include "simulator/simulator_def.hpp"
@@ -13,6 +14,7 @@
 #include "core/numerics/ampere/ampere.hpp"
 #include "core/numerics/ohm/ohm_from_fluid.hpp"
 #include "core/numerics/pressure_term/pressure_term.hpp"
+#include "core/numerics/constrained_transport/non_ideal_electric_field.hpp"
 #include "amr/data/field/refine/composite_field_refiner.hpp"
 
 #include "tests/core/data/vecfield/test_vecfield_fixtures.hpp"
@@ -541,6 +543,69 @@ TEST(OhmFromFluid, TheDensityFloorIsUnderTheHallCurrent)
         return patch.formula(c, i, j, false, ideal);
     })[0],
               1e-3); // the floor acts
+}
+
+
+// a plasma at rest of uniform density, where E is the Hall term alone and both models have the same
+// density on the nodes of B: the Hall field of MHD is that of the hybrid Ohm's law, whichever of
+// the density, the floor and the limiter is the largest
+TEST(OhmFromFluid, TheHallTermOfMHDIsThatOfTheHybridOhm)
+{
+    using VecField = VecFieldMHD<2>;
+    struct NonIdealE
+    {
+        VecField& e;
+        auto& E() { return e; }
+    };
+    struct FluidState
+    {
+        VecField &J, &B1;
+        FluidGrid& rho;
+    };
+
+    Patch patch{0.1};
+    double constexpr n = 0.3;
+    Patch::set(patch.fluid, patch.rho, [](double, double) { return n; });
+    for (int c = 0; c < 3; ++c)
+        Patch::set(patch.fluid, patch.rhoV[c], [](double, double) { return 0.; });
+
+    ExternalField const externalField{patch.fluid, uniformB0};
+    UsableVecFieldMHD<2> J{"J", patch.fluid, MHDQuantity::Vector::J};
+    UsableVecFieldMHD<2> E{"E", patch.fluid, MHDQuantity::Vector::E};
+    Ampere<FluidLayout>{patch.fluid}(patch.Bf.super(), J.super());
+
+    // |B| goes from 2.7 to 4 with the external field: the limiter is above n on a part of the nodes
+    auto const none = ElectronDensityFloor::none();
+    std::vector<HallDensity> const densities{HallDensity::none(), HallDensity{none, 0.09},
+                                             HallDensity{ElectronDensityFloor{0.05}, 0.09},
+                                             HallDensity{ElectronDensityFloor{0.4}}};
+    std::vector<double> firstOf;
+    for (auto const& hallDensity : densities)
+    {
+        OhmFromFluid<HybridLayout, FluidLayout>{patch.hybrid, patch.fluid, /*chargePerMass=*/1.,
+                                                ideal, hallDensity}(
+            patch.rho, patch.rhoV.super(), patch.Bf.super(), externalField, patch.Bh.super(),
+            patch.Jh.super(), patch.ne, patch.chargeFlux.super(), patch.Ji.super(),
+            patch.pressureTerm.super(), patch.pressureFn(false), patch.E.super());
+
+        NonIdealE nonIdealE{E.super()};
+        NonIdealElectricField<FluidLayout>{NonIdealInfo{ideal, true, hallDensity}, patch.fluid}(
+            nonIdealE, FluidState{J.super(), patch.Bf.super(), patch.rho}, externalField.B0());
+
+        double diff = 0, norm = 0;
+        for (int c = 0; c < 3; ++c)
+            patch.hybrid.domain_amr_lcl_idx(patch.E[c], [&](auto const& amr, auto const& lcl) {
+                double const d = std::abs(patch.E[c](lcl) - E[c](patch.fluid.AMRToLocal(amr)));
+                diff = std::isnan(d) ? std::numeric_limits<double>::infinity() : std::max(diff, d);
+                norm = std::max(norm, std::abs(patch.E[c](lcl)));
+            });
+        EXPECT_GT(norm, 0.1);
+        EXPECT_LT(diff, 1e-12);
+        firstOf.push_back(norm);
+    }
+    EXPECT_NE(firstOf[0], firstOf[1]); // the limiter acts
+    EXPECT_EQ(firstOf[1], firstOf[2]); // the floor below it does not
+    EXPECT_NE(firstOf[0], firstOf[3]);
 }
 
 

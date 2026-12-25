@@ -81,7 +81,7 @@ public:
             if (isHyperResistive)
                 writeHyperResistive_<component>(write, Jc, B1, B0, rho);
             if (isHall)
-                write([&](auto const& idx) { return hall_<component>(J, B1, B0, rho, idx); });
+                writeHall_<component>(write, J, B1, B0, rho);
             if (first)
                 layout_.evalOnBox(Ec, [&](auto&... args) { Ec(args...) = 0.; });
         });
@@ -102,6 +102,17 @@ private:
             else
                 Ec(idx) += term(idx);
         });
+    }
+
+    // the limiter is chosen here, once, so the edge loop reads |B| only with it
+    template<auto component>
+    void writeHall_(auto const& write, auto const& J, auto const& B1, auto const& B0,
+                    auto const& rho) const
+    {
+        if (hallDensity.dependsOnB())
+            write([&](auto const& idx) { return hall_<component, true>(J, B1, B0, rho, idx); });
+        else
+            write([&](auto const& idx) { return hall_<component, false>(J, B1, B0, rho, idx); });
     }
 
     // constant or spatial nu is chosen here, once, so the edge loop is compiled for one mode
@@ -132,14 +143,16 @@ private:
         return GridLayout::template project<src, face>(field, p);
     }
 
-    // One term J_a B_b / rho of (J x B)_dst, formed on the face that stores B_b, then
+    // One term J_a B_b / rhoH of (J x B)_dst, formed on the face that stores B_b, then
     // averaged to the E_dst edge. B_b enters two components of E: E_dst with J_a and E_a
-    // with J_dst. Both terms are formed on the same B_b face with the same B_b / rho, so
+    // with J_dst. Both terms are formed on the same B_b face with the same B_b / rhoH, so
     // their contributions to sum_edges J.E cancel: the Hall field does no work.
+    // rhoH is rho, or the larger density of HallDensity. The induction and the energy flux take
+    // the Hall field made here.
     // See doc/source/numerics/mhd_finite_volume.rst.
-    template<Component dst, Component a, Component b>
-    static double jbOverRho_(auto const& J, auto const& B1, auto const& B0, auto const& rho,
-                             MeshIndex<dimension> idx)
+    template<Component dst, Component a, Component b, bool limited>
+    double jbOverRho_(auto const& J, auto const& B1, auto const& B0, auto const& rho,
+                      MeshIndex<dimension> idx) const
     {
         constexpr auto Ja   = MHDQuantity::J()[static_cast<std::size_t>(a)];
         constexpr auto Bb   = MHDQuantity::B()[static_cast<std::size_t>(b)];
@@ -150,20 +163,32 @@ private:
             auto const ja        = toFace_<Ja, Bb>(J(a), p); // J_a averaged onto the B_b face
             auto const rhoOnFace = toFace_<Rho, Bb>(rho, p); // rho averaged onto the B_b face
             auto const bb        = B1(b)(p) + B0(b)(p);
-            return ja * bb / rhoOnFace;
+            if constexpr (limited)
+            {
+                auto const total = [&](Component const c) {
+                    return [&, c](MeshIndex<dimension> const& q) { return B1(c)(q) + B0(c)(q); };
+                };
+                return ja * bb
+                       / hallDensityOnB<GridLayout, Bb>(hallDensity, rhoOnFace, total(Component::X),
+                                                        total(Component::Y), total(Component::Z),
+                                                        p);
+            }
+            else
+                return ja * bb / hallDensity(rhoOnFace);
         };
         return GridLayout::template project<Bb, Edst>(onBFace, idx);
     }
 
-    // Hall field (J x B) / rho on the edges of E_c:
+    // Hall field (J x B) / rhoH on the edges of E_c:
     // (J x B)_c = J_a B_b - J_b B_a, with (c, a, b) cyclic: (X,Y,Z), (Y,Z,X), (Z,X,Y).
-    template<Component c>
+    template<Component c, bool limited>
     double hall_(auto const& J, auto const& B1, auto const& B0, auto const& rho,
                  MeshIndex<dimension> idx) const
     {
         constexpr auto a = static_cast<Component>((static_cast<std::size_t>(c) + 1) % 3);
         constexpr auto b = static_cast<Component>((static_cast<std::size_t>(c) + 2) % 3);
-        return jbOverRho_<c, a, b>(J, B1, B0, rho, idx) - jbOverRho_<c, b, a>(J, B1, B0, rho, idx);
+        return jbOverRho_<c, a, b, limited>(J, B1, B0, rho, idx)
+               - jbOverRho_<c, b, a, limited>(J, B1, B0, rho, idx);
     }
 
     template<auto component, HyperMode hyper>

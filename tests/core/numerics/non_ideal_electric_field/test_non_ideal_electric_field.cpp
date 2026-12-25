@@ -2,6 +2,7 @@
 #include "simulator/simulator_def.hpp"
 #include "core/utilities/box/box.hpp"
 #include "core/data/field/zero_field.hpp"
+#include "core/data/electrons/hall_density.hpp"
 #include "core/numerics/ampere/ampere.hpp"
 #include "core/numerics/differential_operators.hpp"
 #include "core/numerics/constrained_transport/non_ideal_electric_field.hpp"
@@ -182,10 +183,54 @@ struct NonIdealElectricFieldTest : public ::testing::Test
 
     void compute(NonIdealInfo const& info)
     {
+        ZeroVecField<typename Model::VecField_t> const noExternalField{MHDQuantity::Vector::B};
+        compute(info, noExternalField);
+    }
+
+    void compute(NonIdealInfo const& info, auto const& externalField)
+    {
         NonIdealState<typename Model::VecField_t> state{E.view};
         MHDView<typename Model::VecField_t, typename Model::Field_t> mhd{J.view, B.view, rho.field};
-        ZeroVecField<typename Model::VecField_t> const noExternalField{MHDQuantity::Vector::B};
-        NonIdealElectricField<Layout>{info, layout}(state, mhd, noExternalField);
+        NonIdealElectricField<Layout>{info, layout}(state, mhd, externalField);
+    }
+
+    // E on its box, one component after the other
+    std::vector<double> hallField(HallDensity const& hallDensity, auto const&... externalField)
+    {
+        fillE(7.);
+        compute(NonIdealInfo{{0.0, 0.0, HyperMode::constant}, true, hallDensity}, externalField...);
+        std::vector<double> values;
+        for (std::size_t c = 0; c < 3; ++c)
+        {
+            auto& Ec = E.view[c];
+            layout.evalOnBox(Ec, [&](auto&... args) { values.push_back(Ec(args...)); });
+        }
+        return values;
+    }
+
+    // uniform J, B and rho: the Hall field is J x B over the density of the Hall term, everywhere
+    void expectUniformHallField(HallDensity const& hallDensity, double const n,
+                                double const expectedDensity)
+    {
+        std::array<double, 3> const j{0.1, -0.4, 0.7}, b{2., 3., 6.}; // |b| = 7
+        for (std::size_t c = 0; c < 3; ++c)
+        {
+            fill(layout, J.view[c], [&](auto const&) { return j[c]; });
+            fill(layout, B.view[c], [&](auto const&) { return b[c]; });
+        }
+        fill(layout, rho.field, [&](auto const&) { return n; });
+
+        hallField(hallDensity);
+        for (std::size_t c = 0; c < 3; ++c)
+        {
+            auto const a = (c + 1) % 3, d = (c + 2) % 3;
+            auto& Ec = E.view[c];
+            layout.evalOnBox(Ec, [&](auto&... args) {
+                EXPECT_NEAR(Ec(args...), (j[a] * b[d] - j[d] * b[a]) / expectedDensity,
+                            1e-13 / expectedDensity)
+                    << "density " << n << " component " << c;
+            });
+        }
     }
 
     void fillNonUniform()
@@ -490,6 +535,103 @@ TYPED_TEST(NonIdealElectricFieldTest, activeTermsOverwriteEAndAddUp)
                     << "flags " << flags << " component " << c << " point " << i;
             }
     }
+}
+
+
+TYPED_TEST(NonIdealElectricFieldTest, hallTermDividesByTheFloorBelowItOnly)
+{
+    HallDensity const floored{ElectronDensityFloor{0.2}};
+    for (double const n : {1., 0.201, 0.199, 1e-12})
+        this->expectUniformHallField(floored, n, std::max(n, 0.2));
+}
+
+
+TYPED_TEST(NonIdealElectricFieldTest, hallTermDividesByTheLimiterWhereItIsTheLargest)
+{
+    // C |B| = 0.35
+    for (double const n : {1., 0.351, 0.349, 1e-12})
+    {
+        this->expectUniformHallField(HallDensity{ElectronDensityFloor{0.2}, 0.05}, n,
+                                     std::max(n, 0.35));
+        this->expectUniformHallField(HallDensity{ElectronDensityFloor::none(), 0.05}, n,
+                                     std::max(n, 0.35));
+        this->expectUniformHallField(HallDensity{ElectronDensityFloor{0.5}, 0.05}, n,
+                                     std::max(n, 0.5));
+    }
+}
+
+
+// rho is in [1, 2] and |B| below 2.5
+TYPED_TEST(NonIdealElectricFieldTest, floorAndLimiterBelowTheDensityChangeNoBit)
+{
+    this->fillNonUniform();
+    auto const plain = this->hallField(HallDensity::none());
+    EXPECT_EQ(plain, this->hallField(HallDensity{ElectronDensityFloor{0.9}}));
+    EXPECT_EQ(plain, this->hallField(HallDensity{ElectronDensityFloor{0.9}, 0.3}));
+    EXPECT_NE(plain, this->hallField(HallDensity{ElectronDensityFloor{1.5}}));
+    EXPECT_NE(plain, this->hallField(HallDensity{ElectronDensityFloor{0.9}, 1.}));
+}
+
+
+TYPED_TEST(NonIdealElectricFieldTest, theLimiterReadsTheTotalField)
+{
+    this->fillNonUniform();
+    HallDensity const limiter{ElectronDensityFloor::none(), 1.};
+    auto const total = this->hallField(limiter);
+
+    // the same field with a part of it external
+    OwnedVecField<typename TestFixture::Model> B0{this->layout, MHDQuantity::Vector::B};
+    for (std::size_t c = 0; c < 3; ++c)
+    {
+        double const b0 = 0.25 * (c + 1.);
+        fill(this->layout, B0.view[c], [&](auto const&) { return b0; });
+        for (auto& b1 : this->B.grids[c])
+            b1 -= b0;
+    }
+    auto const split = this->hallField(limiter, B0.view);
+
+    ASSERT_EQ(total.size(), split.size());
+    for (std::size_t i = 0; i < total.size(); ++i)
+        EXPECT_NEAR(total[i], split[i], 1e-13);
+}
+
+
+TYPED_TEST(NonIdealElectricFieldTest, limitedHallFieldDoesNoWorkOnAPeriodicDomain)
+{
+    auto const& layout = this->layout;
+    auto const& dl     = layout.meshSize();
+    std::array<double, 3> k{};
+    for (std::size_t d = 0; d < TestFixture::dim; ++d)
+        k[d] = 2. * M_PI / (cellCounts[d] * dl[d]);
+    auto wave = [&](auto const& x, int m, double phase) {
+        return std::sin(m * (k[0] * x[0] + k[1] * x[1] + k[2] * x[2]) + phase);
+    };
+
+    for (std::size_t c = 0; c < 3; ++c)
+    {
+        int const ic = static_cast<int>(c);
+        fill(layout, this->J.view[c], [&](auto const& x) { return wave(x, 1 + ic, 0.7 * ic); });
+        fill(layout, this->B.view[c],
+             [&](auto const& x) { return 0.5 + 0.3 * ic + 0.2 * wave(x, 2, 1. * ic); });
+    }
+    fill(layout, this->rho.field, [&](auto const& x) { return 0.6 + 0.5 * wave(x, 1, 0.); });
+
+    auto const plain   = this->hallField(HallDensity::none());
+    auto const limited = this->hallField(HallDensity{ElectronDensityFloor{0.3}, 0.5});
+    EXPECT_NE(plain, limited);
+
+    double work = 0., absWork = 0.;
+    for (std::size_t c = 0; c < 3; ++c)
+    {
+        auto const& Ec = this->E.view[c];
+        auto const& Jc = this->J.view[c];
+        for_each_point(periodicBox(layout, layout.centering(Ec)), [&](auto const& idx) {
+            work += Jc(idx) * Ec(idx);
+            absWork += std::abs(Jc(idx) * Ec(idx));
+        });
+    }
+    EXPECT_GT(absWork, 1e-3);
+    EXPECT_LT(std::abs(work) / absWork, 1e-13);
 }
 
 

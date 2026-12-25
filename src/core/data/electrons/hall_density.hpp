@@ -3,6 +3,8 @@
 
 #include "core/def.hpp"
 #include "core/data/electrons/density_floor.hpp"
+#include "core/utilities/fixed_fma.hpp"
+#include "core/utilities/index/index.hpp"
 
 #include "initializer/data_provider.hpp"
 
@@ -37,6 +39,10 @@ namespace PHARE::core
  *
  * What is conserved, in a small motion, is nHall V^2 / 2 + B^2 / 2: ions pushed by the field gain
  * less than it loses, ions that push it lose less than it gains.
+ *
+ * The Hall term of MHD takes the same density, n being the mass density
+ * (non_ideal_electric_field.hpp). There the price is another one: the fluid keeps the whole force
+ * J x B, and its energy with that of the field is conserved.
  */
 class HallDensity
 {
@@ -57,6 +63,18 @@ public:
                            cppdict::get_value(dict, "hall_limiter_coefficient", 0.)};
     }
 
+    //! no floor and no limiter: nHall is n, to the last bit
+    static HallDensity none() { return HallDensity{ElectronDensityFloor::none()}; }
+
+    //! as FROM, but without a floor if the dict has none
+    static HallDensity optionalFROM(initializer::PHAREDict const& dict)
+    {
+        return dict.contains("density_floor")
+                   ? FROM(dict)
+                   : HallDensity{ElectronDensityFloor::none(),
+                                 cppdict::get_value(dict, "hall_limiter_coefficient", 0.)};
+    }
+
     //! the limiter is on
     NO_DISCARD bool dependsOnB() const { return C_ > 0.; }
 
@@ -72,6 +90,27 @@ private:
     ElectronDensityFloor densityFloor_;
     double C_;
 };
+
+
+/* nHall on a node of the B component of quantity bQty, n being the density there. Bx, By, Bz: the
+ * components of the total field, each on its own nodes, averaged to that node for |B|.
+ */
+template<typename GridLayout, auto bQty>
+double hallDensityOnB(HallDensity const& hallDensity, double const n, auto const& Bx,
+                      auto const& By, auto const& Bz, MeshIndex<GridLayout::dimension> const& bNode)
+{
+    if (not hallDensity.dependsOnB())
+        return hallDensity(n);
+
+    using Scalar  = GridLayout::Scalar;
+    auto const bx = GridLayout::template project<Scalar::Bx, bQty>(Bx, bNode);
+    auto const by = GridLayout::template project<Scalar::By, bQty>(By, bNode);
+    auto const bz = GridLayout::template project<Scalar::Bz, bQty>(Bz, bNode);
+    // the same bits on every patch that holds the node (fixed_fma.hpp)
+    double const bxy2 = fixed_fma(bx) * fixed_fma(bx) + fixed_fma(by) * fixed_fma(by);
+    double const b2   = fixed_fma(1.) * fixed_fma(bxy2) + fixed_fma(bz) * fixed_fma(bz);
+    return hallDensity(n, std::sqrt(b2));
+}
 
 } // namespace PHARE::core
 

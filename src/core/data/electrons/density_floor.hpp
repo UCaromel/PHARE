@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -35,6 +36,14 @@ public:
     static ElectronDensityFloor FROM(initializer::PHAREDict const& dict)
     {
         return ElectronDensityFloor{cppdict::get_value(dict, "density_floor", defaultValue)};
+    }
+
+    //! no floor: floored(n) is n, to the last bit (Hall MHD, unless the run asks for a floor)
+    static ElectronDensityFloor none()
+    {
+        ElectronDensityFloor floor;
+        floor.n_f_ = std::numeric_limits<double>::lowest();
+        return floor;
     }
 
     double value() const { return n_f_; }
