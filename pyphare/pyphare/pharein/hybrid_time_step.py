@@ -31,18 +31,18 @@ stability_boundary = 2.0
 stability_budget = 1.0
 
 
-def _runs_no_step(sim):
-    return sim.time_stepper.time_step_nbr == 0  # its time_step then means nothing
+def _runs_no_step(time_stepper):
+    return time_stepper.time_step_nbr == 0  # its time_step then means nothing
 
 
-def hall_limiter_coefficient(sim):
+def hall_limiter_coefficient(time_stepper, dl):
     """C such that a density n >= C |B| under the Hall current keeps the whistlers in the budget,
-    on every level. 0, no limiter, if the run makes no step."""
-    if sim.time_stepper.mode != "constant":
+    on every level. 0, no limiter, if the run makes no step. The MHD Hall term takes the same."""
+    if time_stepper.mode != "constant":
         raise ValueError("Error: hall_limiter needs a constant time step")
-    if _runs_no_step(sim):
+    if _runs_no_step(time_stepper):
         return 0.0
-    return 4.0 * sim.time_stepper.time_step / (stability_budget * min(sim.dl) ** 2)
+    return 4.0 * time_stepper.time_step / (stability_budget * min(dl) ** 2)
 
 
 def _cell_centers_by_plane(sim):
@@ -121,7 +121,7 @@ def dissipation_number_range(sim):
 def check_dissipation(sim):
     """Raises if the (hyper-)resistivity makes the run blow up for sure, warns if it may.
     Nothing to check with an adaptive time step, which the solver refuses."""
-    if sim.time_stepper.mode != "constant" or _runs_no_step(sim):
+    if sim.time_stepper.mode != "constant" or _runs_no_step(sim.time_stepper):
         return
 
     smallest, largest = dissipation_number_range(sim)

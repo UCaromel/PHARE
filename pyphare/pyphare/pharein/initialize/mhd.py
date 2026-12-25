@@ -31,6 +31,7 @@ def _populate_algo(dp, sim):
         sim.mhd_timestepper,
     )
     dp.add_bool("simulation/algo/fv_method/hall", sim.hall)
+    _populate_hall_density(dp, sim)
     if is_coupled(sim.model_options):
         dp.add_string(
             "simulation/algo/coupling/boundary_flux", sim.coupled_boundary_flux
@@ -41,6 +42,19 @@ def _populate_algo(dp, sim):
     dp.add_double("simulation/algo/constrained_transport/hyper_resistivity", sim.nu)
     dp.add_enum_int(
         "simulation/algo/constrained_transport/hyper_mode", "HyperMode", sim.hyper_mode
+    )
+
+
+def _populate_hall_density(dp, sim):
+    # one electron fluid: the Hall term has the same density on the levels of both models
+    owner = sim.electrons if is_coupled(sim.model_options) else sim
+    if owner is None:
+        raise RuntimeError("Error - no electrons registered to this Simulation")
+    if owner.density_floor is not None:
+        dp.add_double("simulation/algo/fv_method/density_floor", owner.density_floor)
+    dp.add_double(
+        "simulation/algo/fv_method/hall_limiter_coefficient",
+        owner.hall_limiter_coefficient,
     )
 
 

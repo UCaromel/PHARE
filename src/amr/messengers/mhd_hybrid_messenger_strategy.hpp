@@ -164,9 +164,10 @@ namespace amr
             for (std::string const direction : {"x", "y", "z"})
                 refuseIf(!cppdict::get_value(simulation, "grid/periodicities/" + direction, true),
                          "a run with both models is periodic in every direction");
-            // the MHD Hall term is not limited: the two sides of the border would not have the same
-            refuseIf(cppdict::get_value(simulation, "electrons/hall_limiter_coefficient", 0.) > 0.,
-                     "the Hall limiter is not supported with both models");
+            for (std::string const option : {"density_floor", "hall_limiter_coefficient"})
+                refuseIf(cppdict::get_value(simulation, "algo/fv_method/" + option, 0.)
+                             != cppdict::get_value(simulation, "electrons/" + option, 0.),
+                         "the Hall terms of the two models must have the same " + option);
             refuseIf(anyIonSource_(simulation), "an ion source is not supported with both models");
         }
 

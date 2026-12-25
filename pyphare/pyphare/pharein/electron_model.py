@@ -1,6 +1,5 @@
 from . import global_vars
 from .hybrid_time_step import hall_limiter_coefficient
-from .simulation import refuse_in_coupled_run
 
 
 class IsothermalClosure:
@@ -70,6 +69,9 @@ class ElectronModel:
           is at least 4 dt B/dx^2, dx being the smallest cell size and B the local total magnetic
           field: these waves are then slow enough for the time step. Where the limiter acts, the
           force J x B on the ions is reduced by the ratio of the two densities.
+
+    In a run with both models, the Hall term of the MHD levels takes the `density_floor` and the
+    `hall_limiter` given here.
     """
 
     def __init__(self, **kwargs):
@@ -84,13 +86,14 @@ class ElectronModel:
             kwargs.get("density_floor", default_density_floor)
         )
         self.hall_limiter = check_hall_limiter(kwargs.get("hall_limiter", False))
-        if self.hall_limiter:  # the MHD Hall term has none
-            refuse_in_coupled_run(global_vars.sim, "the hall_limiter")
+        sim = global_vars.sim
         self.hall_limiter_coefficient = (
-            hall_limiter_coefficient(global_vars.sim) if self.hall_limiter else 0.0
+            hall_limiter_coefficient(sim.time_stepper, sim.dl)
+            if self.hall_limiter
+            else 0.0
         )
 
-        global_vars.sim.set_electrons(self)
+        sim.set_electrons(self)
 
     def dict_path(self):
         return [

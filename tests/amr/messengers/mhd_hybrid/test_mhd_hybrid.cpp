@@ -789,7 +789,10 @@ TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
          externalField(ExternalFieldUpdaterType::UserDefined, true)},
         {"planet", [](auto& sim) { sim["planet"]["radius"] = 1.; }},
         {"physical face", [](auto& sim) { sim["grid"]["periodicities"]["y"] = false; }},
-        {"Hall limiter", [](auto& sim) { sim["electrons"]["hall_limiter_coefficient"] = 0.1; }},
+        {"Hall limiter of the hybrid levels only",
+         [](auto& sim) { sim["electrons"]["hall_limiter_coefficient"] = 0.1; }},
+        {"other density floor in MHD",
+         [](auto& sim) { sim["algo"]["fv_method"]["density_floor"] = 0.1; }},
         {"ion source",
          [](auto& sim) {
              sim["ions"]["nbrPopulations"]           = std::size_t{2};
@@ -805,9 +808,12 @@ TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
         sim["algo"]["fv_method"]["hall"]  = true;
         sim["grid"]["periodicities"]["x"] = true;
         sim["grid"]["periodicities"]["y"] = true;
-        // what every hybrid deck gives
-        sim["electrons"]["density_floor"]            = 0.05;
-        sim["electrons"]["hall_limiter_coefficient"] = 0.;
+        // what every deck gives
+        for (auto* const hallTerm : {&sim["electrons"], &sim["algo"]["fv_method"]})
+        {
+            (*hallTerm)["density_floor"]            = 0.05;
+            (*hallTerm)["hall_limiter_coefficient"] = 0.;
+        }
         change(sim);
         return MHDHybridConfig::FROM(dict);
     };
@@ -815,6 +821,10 @@ TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
     EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"}, [](auto&) {}));
     EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"},
                              externalField(ExternalFieldUpdaterType::UserDefined, false)));
+    EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"}, [](auto& sim) {
+        sim["electrons"]["hall_limiter_coefficient"]         = 0.1;
+        sim["algo"]["fv_method"]["hall_limiter_coefficient"] = 0.1;
+    }));
     for (auto const& [name, change] : refused)
     {
         EXPECT_THROW(configOf({"MHDModel", "HybridModel"}, change), std::runtime_error) << name;

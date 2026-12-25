@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 The whistler waves of the smallest scales limit the time step of the hybrid model, and the
-limiter of the Hall current (ElectronModel(hall_limiter=True)) removes that limit.
+limiter of the Hall current (ElectronModel(hall_limiter=True)) removes that limit. The Hall term of
+MHD, which has the same stencils, has the same limiter: alone, or below a hybrid level.
 
 On a mesh of size dx, the fastest whistler has the frequency w = K |B| / (n dx^2) and the time
 scheme amplifies it as soon as w dt > 2. With the stencils of the Hall term, for an in-plane B at
@@ -309,6 +310,109 @@ class LowDensityTest(HallLimiterTest):
         )
         order = np.log2(np.std(coarse - medium) / np.std(medium - fine))
         self.assertAlmostEqual(order, 2.0, delta=0.2)
+
+
+class MHDLowDensityTest(HallLimiterTest):
+    """As LowDensityTest, with MHD alone and with MHD below a hybrid level: w dt is 12 without the
+    limiter, or 5 with the density floor."""
+
+    B = LowDensityTest.B
+    n = 0.02
+
+    def rms_after(self, name, nbr_steps, density, pressure, electrons=None, **simulation):
+        time_step = LowDensityTest.deck["time_step"]
+        sim = self.simulation(
+            cells=(cells,) * 2,
+            dl=(dx,) * 2,
+            time_step=time_step,
+            time_step_nbr=nbr_steps,
+            reconstruction="WENOZ",
+            limiter="None",
+            riemann="Rusanov",
+            mhd_timestepper="TVDRK3",
+            hall=True,
+            diag_options={
+                "format": "phareh5",
+                "options": {
+                    "dir": f"phare_outputs/hall_limiter/{name}",
+                    "mode": "overwrite",
+                },
+            },
+            **simulation,
+        )
+        populations = {}
+        if electrons is not None:
+            populations["protons"] = {"nbr_part_per_cell": 100, "init": {"seed": 1337}}
+        ph.MHDModel(
+            density=as_function(density),
+            vx=uniform(0.0),
+            bx=uniform(self.B[0]),
+            by=uniform(self.B[1]),
+            bz=noise(seed_amplitude),
+            p=uniform(pressure),
+            **populations,
+        )
+        if electrons is not None:
+            ph.ElectronModel(closure="isothermal", Te=0.1, **electrons)
+        times = [0.0, nbr_steps * time_step]
+        ph.ElectromagDiagnostics(quantity="B", write_timestamps=times)
+        Simulator(sim).run().reset()
+
+        run = Run(sim.diag_options["options"]["dir"])
+        start, end = (
+            np.concatenate(
+                [
+                    patch.patch_datas[f"B{c}"].dataset[:].ravel()
+                    for level in run.GetB(t, all_primal=False).levels(t).values()
+                    for patch in level.patches
+                    for c in "xyz"
+                ]
+            )
+            for t in times
+        )
+        return np.sqrt(np.mean((end - start) ** 2))
+
+    def mhd(self, name, nbr_steps, nbr_levels=2, **options):
+        return self.rms_after(
+            name,
+            nbr_steps,
+            density=with_a_void,
+            pressure=0.1,
+            model_options=["MHDModel"],
+            max_mhd_level=nbr_levels,
+            refinement_boxes={"L0": {"B0": [(2, 5), (11, 14)]}} if nbr_levels > 1 else {},
+            **options,
+        )
+
+    def coupled(self, name, nbr_steps, **electrons):
+        return self.rms_after(
+            name,
+            nbr_steps,
+            density=self.n,
+            pressure=self.n,
+            electrons=electrons,
+            model_options=["MHDModel", "HybridModel"],
+            max_mhd_level=1,
+            interp_order=1,
+            smallest_patch_size=6,
+            hyper_resistivity=0.0,
+            refinement_boxes={"L0": {"B0": [(5, 5), (14, 14)]}},
+        )
+
+    def test_mhd_alone(self):
+        """Without the limiter the seed is multiplied by about 60 a step. With a refined level such a run
+        stops before the end of the second step, so that this one has none."""
+        without = self.mhd("mhd_without", 2, nbr_levels=1)
+        limited = self.mhd("mhd_limited", 20, hall_limiter=True)
+        print(f"LIMITER MHD rms change of B: without, 2 steps {without:.3g}; with, 20 {limited:.3g}")
+        self.assertGreater(without, 1e3 * seed_amplitude)
+        self.assertLess(limited, 0.05)
+
+    def test_mhd_below_a_hybrid_level(self):
+        """Without the limiter the run stops at the end of the first step, on a negative pressure."""
+        limited = self.coupled("coupled_limited", 10, hall_limiter=True)
+        print(f"LIMITER both rms change of B: with, 10 steps {limited:.3g}")
+        self.assertLess(limited, 0.05)
 
 
 if __name__ == "__main__":

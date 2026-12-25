@@ -735,6 +735,34 @@ def check_mhd_terms(**kwargs):
     return hall
 
 
+def check_mhd_hall_density(**kwargs):
+    """The density floor and the limiter of the Hall term of an MHD run, off by default: the
+    floor (None without one) and the coefficient of the limiter (0 without it)."""
+    from .electron_model import check_density_floor, check_hall_limiter
+    from .hybrid_time_step import hall_limiter_coefficient
+
+    given = [name for name in ("density_floor", "hall_limiter") if name in kwargs]
+    if not given:
+        return None, 0.0
+    if "HybridModel" in kwargs["model_options"]:
+        raise ValueError(
+            f"Error: {' and '.join(given)} of a run with the hybrid model must be given to"
+            " ElectronModel"
+        )
+
+    density_floor = None
+    if "density_floor" in given:
+        density_floor = check_density_floor(kwargs["density_floor"])
+    hall_limiter = check_hall_limiter(kwargs.get("hall_limiter", False))
+    if not kwargs["hall"] and (density_floor is not None or hall_limiter):
+        raise ValueError(
+            f"Error: {' and '.join(given)} act on the Hall term only: they need hall=True"
+        )
+    if not hall_limiter:
+        return density_floor, 0.0
+    return density_floor, hall_limiter_coefficient(kwargs["time_stepper"], kwargs["dl"])
+
+
 def check_mhd_parameters(**kwargs):
     reconstruction = kwargs.get("reconstruction", "")
     limiter = kwargs.get("limiter", "")
@@ -894,6 +922,8 @@ def checker(func):
             "eta",
             "nu",
             "hall",
+            "density_floor",
+            "hall_limiter",
             "reconstruction",
             "limiter",
             "riemann",
@@ -1025,6 +1055,11 @@ def checker(func):
         kwargs["mhd_timestepper"] = mhd_timestepper
 
         kwargs["model_options"] = check_model_options(**kwargs)
+
+        (
+            kwargs["density_floor"],
+            kwargs["hall_limiter_coefficient"],
+        ) = check_mhd_hall_density(**kwargs)
 
         if is_coupled(kwargs["model_options"]):
             check_coupled_run(**kwargs)
@@ -1346,12 +1381,14 @@ class Simulation:
         currently runs either a Hybrid (kinetic ions / fluid electrons) or an MHD
         simulation, never a mix of both in the same hierarchy.
 
-        * **model_options** (``str`` or ``list``), {"HybridModel" (default), "MHDModel"}, which physics this simulation evolves. ``["MHDModel", "HybridModel"]`` runs MHD on the coarse levels and hybrid on the finer ones (in development). Such a run needs the Hall term in MHD (`hall=True`; ideal MHD below a hybrid level is not supported), an ion charge per unit mass of 1 over its populations, `gamma` equal to the adiabatic index of the particles (5/3), a fixed `time_step`, a `smallest_patch_size` larger than the widest ghost layer of the two models, and a domain periodic in every direction; it takes no external field, no :class:`~pyphare.pharein.Planet`, no ion source and no `hall_limiter`; its ion populations are declared in :class:`~pyphare.pharein.MHDModel`. Its diagnostics are written in the "phareh5" format only, each quantity on the levels of its model: :class:`~pyphare.pharein.MHDDiagnostics` on the MHD levels, fluid, particle and E diagnostics on the hybrid levels, B (and tags) on every level of one file. When the regrid removes hybrid cells, they keep the MHD density of the last synchronisation rather than the mass of their particles, so the total mass changes there by a zero-mean amount of the size of the particle noise (cells that become hybrid conserve mass exactly).
+        * **model_options** (``str`` or ``list``), {"HybridModel" (default), "MHDModel"}, which physics this simulation evolves. ``["MHDModel", "HybridModel"]`` runs MHD on the coarse levels and hybrid on the finer ones (in development). Such a run needs the Hall term in MHD (`hall=True`; ideal MHD below a hybrid level is not supported), an ion charge per unit mass of 1 over its populations, `gamma` equal to the adiabatic index of the particles (5/3), a fixed `time_step`, a `smallest_patch_size` larger than the widest ghost layer of the two models, and a domain periodic in every direction; it takes no :class:`~pyphare.pharein.Planet` and no ion source, and an external field only if it is static and periodic; its ion populations are declared in :class:`~pyphare.pharein.MHDModel`. Its diagnostics are written in the "phareh5" format only, each quantity on the levels of its model: :class:`~pyphare.pharein.MHDDiagnostics` on the MHD levels, fluid, particle and E diagnostics on the hybrid levels, B (and tags) on every level of one file. When the regrid removes hybrid cells, they keep the MHD density of the last synchronisation rather than the mass of their particles, so the total mass changes there by a zero-mean amount of the size of the particle noise (cells that become hybrid conserve mass exactly).
         * **max_mhd_level** (``int``), default=0, number of AMR levels evolved with MHD. Must be <= `max_nbr_levels`; for an MHD simulation it is typically set equal to `max_nbr_levels` (every level is MHD). With both models, levels [0, max_mhd_level) are MHD and the levels above are hybrid, so 0 < max_mhd_level < max_nbr_levels.
         * **gamma** (``float``), default=5/3, adiabatic index (heat capacity ratio) of the MHD fluid.
         * **eta** (``float``), default=0.0, MHD resistivity.
         * **nu** (``float``), default=0.0, MHD hyper-resistivity.
         * **hall** (``bool``), default=False, whether the Hall term is included in the MHD Ohm's law.
+        * **density_floor** (``float``), default: no floor, density below which the Hall term divides by this value instead of the local density. Must be > 0. Needs `hall=True`. In a run with both models, give it to :class:`~pyphare.pharein.ElectronModel`.
+        * **hall_limiter** (``bool``), default=False. If True, the density that divides J x B in the Hall term is at least 4 dt B/dx^2, dx being the smallest cell size and B the local total magnetic field: the whistler waves are then slow enough for the time step, which must be constant. Needs `hall=True`. In a run with both models, give it to :class:`~pyphare.pharein.ElectronModel`.
         * **coupled_boundary_flux** (``str``), default="crossings", with both models, what the ion part of the mass, momentum and energy fluxes the first hybrid level hands back to the last MHD level is built from on its border: "crossings" (mass, ion momentum and ion energy carried by the particles crossing the border), "crossings_mass" (the mass flux from the crossing particles, momentum and energy from the moments) or "moments" (the deposited ion moments).
         * **reconstruction** (``str``), spatial reconstruction scheme used by the MHD finite-volume solver (e.g. "WENOZ").
         * **limiter** (``str``), slope limiter used with the reconstruction scheme (e.g. "None").

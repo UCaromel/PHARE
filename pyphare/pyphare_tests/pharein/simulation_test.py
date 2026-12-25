@@ -849,6 +849,84 @@ class TestSimulation(unittest.TestCase):
             self.tagging_simulation(regrid="never")
 
 
+def hall_density_in_dict():
+    """What the C++ Hall term of MHD is given for its density."""
+    dp = FakeDictPopulator()
+    mhd._populate_hall_density(dp, global_vars.sim)
+    return {path.split("/")[-1]: value for path, value in dp.calls.items()}
+
+
+class MHDHallDensityTest(unittest.TestCase):
+    """density_floor and hall_limiter in a run with MHD alone"""
+
+    def tearDown(self):
+        global_vars.sim = None
+
+    def simulation(self, **overrides):
+        global_vars.sim = None
+        kwargs = dict(
+            time_step=0.001,
+            time_step_nbr=10,
+            cells=(40, 40),
+            dl=(0.5, 0.25),
+            model_options=["MHDModel"],
+            max_mhd_level=1,
+            reconstruction="WENOZ",
+            limiter="None",
+            riemann="Rusanov",
+            mhd_timestepper="TVDRK3",
+            hall=True,
+        )
+        return simulation.Simulation(**{**kwargs, **overrides})
+
+    def test_off_by_default(self):
+        self.simulation()
+        self.assertEqual(hall_density_in_dict(), {"hall_limiter_coefficient": 0.0})
+        self.simulation(hall=False, hall_limiter=False)
+        self.assertEqual(hall_density_in_dict(), {"hall_limiter_coefficient": 0.0})
+
+    def test_reach_the_dict(self):
+        self.simulation(density_floor=0.2)
+        self.assertEqual(
+            hall_density_in_dict(), {"density_floor": 0.2, "hall_limiter_coefficient": 0.0}
+        )
+        self.simulation(hall_limiter=True)
+        self.assertEqual(
+            hall_density_in_dict(), {"hall_limiter_coefficient": 4 * 0.001 / 0.25**2}
+        )
+
+    def test_same_validation_as_the_electron_model(self):
+        for density_floor in (0.0, -0.1, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "density_floor should be"):
+                self.simulation(density_floor=density_floor)
+        for hall_limiter in (1, 0.4, None, "on"):
+            with self.assertRaisesRegex(ValueError, "hall_limiter should be"):
+                self.simulation(hall_limiter=hall_limiter)
+
+    def test_the_limiter_needs_a_constant_time_step(self):
+        adaptive = dict(
+            time_step={"mode": "adaptive", "cfl_wave": 0.5},
+            time_step_nbr=None,
+            final_time=1.0,
+        )
+        with self.assertRaisesRegex(ValueError, "needs a constant time step"):
+            self.simulation(hall_limiter=True, **adaptive)
+        self.simulation(density_floor=0.2, **adaptive)
+
+    def test_need_the_hall_term(self):
+        for option in (dict(density_floor=0.2), dict(hall_limiter=True)):
+            with self.assertRaisesRegex(ValueError, "they need hall=True"):
+                self.simulation(hall=False, **option)
+
+    def test_refused_in_a_hybrid_run(self):
+        for option in (dict(density_floor=0.2), dict(hall_limiter=True)):
+            global_vars.sim = None
+            with self.assertRaisesRegex(ValueError, "must be given to ElectronModel"):
+                simulation.Simulation(
+                    time_step=0.001, time_step_nbr=10, cells=40, dl=0.5, **option
+                )
+
+
 class TestCoupledSimulation(unittest.TestCase):
     """Deck checks of a run with MHD on level 0 and hybrid on level 1."""
 
@@ -1023,9 +1101,25 @@ class TestCoupledSimulation(unittest.TestCase):
 
         self.simulation()
         ph.MHDModel(protons={})
-        with self.assertRaisesRegex(ValueError, f"{refused} the hall_limiter"):
-            ph.ElectronModel(closure="isothermal", Te=0.1, hall_limiter=True)
         ph.ElectronModel(closure="isothermal", Te=0.1, density_floor=0.02)
+
+    def test_the_mhd_hall_term_takes_the_density_of_the_electron_model(self):
+        self.simulation()
+        ph.ElectronModel(closure="isothermal")
+        self.assertEqual(
+            hall_density_in_dict(), {"density_floor": 0.05, "hall_limiter_coefficient": 0.0}
+        )
+        self.simulation()
+        ph.ElectronModel(closure="isothermal", density_floor=0.02, hall_limiter=True)
+        self.assertEqual(
+            hall_density_in_dict(),
+            {"density_floor": 0.02, "hall_limiter_coefficient": 4 * 0.001 / 0.5**2},
+        )
+
+    def test_the_density_of_the_hall_term_is_given_to_the_electron_model(self):
+        for option in (dict(density_floor=0.02), dict(hall_limiter=True)):
+            with self.assertRaisesRegex(ValueError, "must be given to ElectronModel"):
+                self.simulation(**option)
 
     def test_external_field(self):
         """static and periodic only, as the hybrid model and the box of such a run are"""
@@ -1089,6 +1183,7 @@ class TestCoupledSimulation(unittest.TestCase):
         from pyphare.pharein.initialize import mhd
 
         def in_dict(sim):
+            ph.ElectronModel(closure="isothermal")
             dp = FakeDictPopulator()
             mhd._populate_algo(dp, sim)
             return dp.calls["simulation/algo/coupling/boundary_flux"]

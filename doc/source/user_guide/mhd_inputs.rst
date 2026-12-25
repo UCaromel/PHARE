@@ -113,7 +113,11 @@ consequences: :doc:`/numerics/mhd_finite_volume`):
 * ``hall``: ``True`` or ``False`` (default ``False``);
 * ``gamma``: adiabatic index, greater than 1 (default 5/3);
 * ``eta``, ``nu``: resistivity and hyper-resistivity (default 0; ``nu`` needs ``hall=True``),
-  with ``hyper_mode``: ``"constant"`` (default) or ``"spatial"``.
+  with ``hyper_mode``: ``"constant"`` (default) or ``"spatial"``;
+* ``density_floor``, ``hall_limiter``: a larger density under the Hall term where the plasma is
+  tenuous (default: neither; both need ``hall=True``), see
+  :ref:`the density of the Hall term <mhd-hall-density>`. In a run with both models they are
+  given to ``ElectronModel``.
 
 ``reconstruction``, ``limiter``, ``riemann`` and the dimension are fixed when PHARE is
 compiled: not every combination is built by default (:doc:`/numerics/mhd_finite_volume`).

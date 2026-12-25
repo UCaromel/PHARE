@@ -200,11 +200,11 @@ Options
      - 0.1
    * - ``density_floor``
      - :math:`n_f`, density used by Ohm's law below that value (see above);
-       must be > 0
+       must be > 0. With both models, the Hall term of the MHD levels too
      - 0.05
    * - ``hall_limiter``
      - ``True`` to keep the whistler waves slow enough for the time step (see
-       above)
+       above). With both models, on the MHD levels too
      - ``False``
 
 In ``Simulation``:

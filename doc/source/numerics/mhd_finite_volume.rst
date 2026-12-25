@@ -163,6 +163,8 @@ Options
 * ``hall``: ``True`` or ``False``. Adds the Hall term :math:`\mathbf{J}\times\mathbf{B}/\rho` to
   the electric field (Hall MHD; :math:`\rho = n` in PHARE units). Its whistler waves make the
   time step scale like :math:`\Delta x^2`. Chosen at run time: any build runs with or without it.
+* ``density_floor``: number > 0, and ``hall_limiter``: ``True`` or ``False``. A larger density under
+  the Hall term, see `The density of the Hall term`_. Default: neither. Both require ``hall=True``.
 * ``gamma``: number > 1. Adiabatic index. Default 5/3.
 * ``eta``: number ≥ 0. Resistivity :math:`\eta`. Default 0.
 * ``nu``: number ≥ 0. Hyper-resistivity :math:`\nu`. Default 0. Requires ``hall=True``.
@@ -247,8 +249,43 @@ Extra terms
   vanish exactly: with :math:`\mathbf k\perp\mathbf B` the discrete curl of the Hall field is
   then a truncation error, of order :math:`(k\Delta x)^2` relative to its size for
   :math:`\mathbf k\parallel\mathbf B`.
-* There is no density or pressure floor: the line that would apply one is commented out
+* The Hall field, and it only, may be divided by a density larger than :math:`\rho`, see
+  `The density of the Hall term`_.
+* The evolved density and pressure have no floor: the line that would apply one is commented out
   (:src:`src/core/numerics/primite_conservative_converter/to_primitive_converter.hpp#L26-L28`).
+
+.. _mhd-hall-density:
+
+The density of the Hall term
+----------------------------
+
+The Hall field and the frequency of its whistlers grow as :math:`|\mathbf B|/\rho`: a tenuous
+region sets the time step of the whole run. Two options of ``Simulation``, those of the electron
+model of a hybrid run (:doc:`/user_guide/electrons`), divide :math:`\mathbf J\times\mathbf B` by
+
+.. math::
+
+   \rho_H = \max\left(\rho,\ n_f,\ C\,|\mathbf B|\right), \qquad C = \frac{4\,\Delta t}{\Delta x^2}
+
+* ``density_floor``: :math:`n_f`, no floor when it is not given;
+* ``hall_limiter=True``: the last term, :math:`\mathbf B` being the total field. It needs a constant
+  time step. :math:`C` is the same on all levels: :math:`\Delta t` is divided by 4 when
+  :math:`\Delta x` is divided by 2.
+
+A run that gives neither, or in which :math:`\rho_H=\rho` everywhere, is not changed at all.
+:math:`\rho_H` is computed on the face that stores each component of B, with :math:`\rho` and
+:math:`|\mathbf B|` averaged to that face. So:
+
+* the Hall field still does no work, and it enters the induction and the energy flux as one field:
+  mass, momentum and energy are conserved;
+* the fluid keeps the whole force :math:`\mathbf J\times\mathbf B`. The ions of a hybrid level get
+  the part :math:`n/n_H` of it (:doc:`hybrid_ohm`): where the limiter or the floor acts, the two
+  models of a mixed run do not push the plasma alike;
+* the spatial hyper-resistivity keeps :math:`|\mathbf B|/\rho`, and an adaptive time step the
+  whistler speed of :math:`\rho`, which is then smaller than it could be;
+* :math:`C` gives :math:`\omega\,\Delta t\le1` for the fastest whistler of a uniform plasma, the budget
+  chosen for the hybrid time scheme. Use ``TVDRK3`` or ``SSPRK4_5``: ``Euler`` and ``TVDRK2``
+  amplify an undamped wave whatever its frequency.
 
 .. _which-combinations:
 
