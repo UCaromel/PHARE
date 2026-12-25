@@ -154,6 +154,26 @@ private:
         });
     }
 
+    // corrector: push and deposit of the domain particles in one pass, where it is faster
+    // (CellDeposit::fusedCorrector). False, with nothing done, if this array needs two passes
+    template<typename Population, typename Boxing_t>
+    bool pushDepositDomain_(Population& pop, Electromag const& em, Boxing_t const& boxing)
+    {
+#if PHARE_HYB_XSIMD
+        if constexpr (CellDeposit<dimension, interp_order>::fusedCorrector)
+            if (cellKernels_ and pop.domainParticles().csrValid())
+            {
+                boris_->moveInPlaceDepositCell(
+                    pop.domainParticles(), em, interpolator_, boxing.layout,
+                    boris_->accelerationCoef(pop.charge(), pop.mass()),
+                    interpolator_.depositTargets(pop.particleDensity(), pop.flux()), cellDep_,
+                    [&](auto const& cell) { return boxing.isOwned(cell); });
+                return true;
+            }
+#endif
+        return false;
+    }
+
     // domain arrays kept sorted by cell (ParticleArray bag layout) by the corrector (dict
     // "particle_sort"). Sorted arrays have a fixed, cache-friendly particle order whatever their
     // age, and their rows are what the cell kernels need; the sort replaces the cell map
@@ -474,6 +494,9 @@ void IonUpdater<Ions, Electromag, GridLayout>::sortDomain_(ParticleArray& domain
  * 3. bag sort the domain: rows of owned cells, leavers taken out of the array
  * 4. copy the leavers in the non level ghost box to the patch ghosts
  * 5. deposit domain and patch ghosts
+ * With CellDeposit::fusedCorrector, 1 also deposits the particles that end in an owned cell and
+ * 2 those it appends: together the domain after the sort. The leavers are left to 5, which
+ * deposits the patch ghosts only.
  */
 template<typename Ions, typename Electromag, typename GridLayout>
 template<typename Boxing_t>
@@ -492,10 +515,15 @@ void IonUpdater<Ions, Electromag, GridLayout>::correctorSorted_(Ions& ions, Elec
 
         // the push walks the rows of the layout (Boris pushBlocks_), so the CSR is dropped only
         // after it: the in-place push changes iCell
-        auto range = makeRange(domain, 0, domain.rawSize()); // the pusher walks the rows
-        boris_->moveInPlace(range, em, pop.charge(), pop.mass(), interpolator_, layout,
-                            boxing.noop);
+        bool const fused = pushDepositDomain_(pop, em, boxing);
+        if (!fused)
+        {
+            auto range = makeRange(domain, 0, domain.rawSize()); // the pusher walks the rows
+            boris_->moveInPlace(range, em, pop.charge(), pop.mass(), interpolator_, layout,
+                                boxing.noop);
+        }
         domain.invalidateCSR();
+        std::size_t const nbrPushed = domain.rawSize();
 
         if (pop.levelGhostParticles().size())
         {
@@ -512,6 +540,13 @@ void IonUpdater<Ions, Electromag, GridLayout>::correctorSorted_(Ions& ions, Elec
                 makeRange(particleArray, inGhostLayerRange.iend(), particleArray.size()));
         }
 
+        if (fused)
+        {
+            auto const targets = interpolator_.depositTargets(pop.particleDensity(), pop.flux());
+            for (auto i = nbrPushed; i < domain.rawSize(); ++i)
+                interpolator_.depositOn(domain.raw(i), targets, layout);
+        }
+
         sortDomain_(domain, boxing, oldPrefix);
 
         // the sort took the leavers out of the array
@@ -523,7 +558,8 @@ void IonUpdater<Ions, Electromag, GridLayout>::correctorSorted_(Ions& ions, Elec
                 patchGhost.push_back(p);
         }
 
-        depositDomain_(domain, pop.particleDensity(), pop.flux(), layout);
+        if (!fused)
+            depositDomain_(domain, pop.particleDensity(), pop.flux(), layout);
         interpolator_( //
             patchGhost, pop.particleDensity(), pop.flux(), layout);
     }
