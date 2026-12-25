@@ -18,6 +18,7 @@ ph.Simulation(
     cells=cells,
     dl=dl,
     refinement="tagging",
+    regrid="always",  # the test asks for a regrid
     max_nbr_levels=2,
     max_mhd_level=1,
     model_options=["MHDModel", "HybridModel"],

@@ -86,6 +86,7 @@ def tagging_deck(seed=2026, **kwargs):
         cells=cu.cells,
         dl=cu.dl,
         refinement="tagging",
+        regrid="always",  # "auto" decides on the wall time: two runs would not regrid alike
         max_nbr_levels=2,
         max_mhd_level=1,
         tagging_threshold=0.1,
