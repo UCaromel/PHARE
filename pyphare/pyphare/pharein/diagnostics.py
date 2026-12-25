@@ -287,9 +287,10 @@ class MHDDiagnostics(Diagnostics):
         * "P" - thermal pressure
         * "rhoV" - momentum density
         * "Etot" - total energy density
+        * "Etot1" - energy density without the external field contributions
     """
 
-    mhd_quantities = ("rho", "V", "P", "rhoV", "Etot")
+    mhd_quantities = ("rho", "V", "P", "rhoV", "Etot", "Etot1")
     type = "mhd"
 
     def __init__(self, **kwargs):
@@ -339,11 +340,13 @@ class ElectromagDiagnostics(Diagnostics):
     "B0" (external magnetic field, requires a
     :class:`~pyphare.pharein.DipoleExternalField` or a
     :class:`~pyphare.pharein.UserDefinedExternalField`), "B1" (magnetic field minus
-    the external field, for a Hybrid simulation with one: "B" is then the total field,
-    and the current is computed from "B1").
+    the external field, which a Hybrid simulation without one does not accept) and,
+    for MHD only, "divB" (divergence of the magnetic field, vtkhdf format only).
+    With an external field "B" is the total field. In a Hybrid simulation the current
+    is then computed from "B1".
     """
 
-    em_quantities = ("E", "B", "B0", "B1")
+    em_quantities = ("E", "B", "B0", "B1", "divB")
     type = "electromag"
 
     def __init__(self, **kwargs):
@@ -360,16 +363,17 @@ class ElectromagDiagnostics(Diagnostics):
                 ElectromagDiagnostics.em_quantities
             )
             raise ValueError(error_msg.format(quantity))
-        if quantity in ("B0", "B1") and sim.external_field is None:
+        # without an external field the B1 of MHD is written too, equal to B
+        needs_external_field = quantity == "B0" or (
+            quantity == "B1" and "MHDModel" not in sim.model_options
+        )
+        if needs_external_field and sim.external_field is None:
             raise RuntimeError(
                 f"Error: '{quantity}' diagnostics require an external field "
                 "(DipoleExternalField or UserDefinedExternalField)"
             )
-        if quantity == "B1" and "HybridModel" not in sim.model_options:
-            raise RuntimeError(
-                "Error: 'B1' diagnostics are for the hybrid model only, "
-                "the MHD model does not split its magnetic field"
-            )
+        if quantity == "divB" and "MHDModel" not in sim.model_options:
+            raise RuntimeError("Error: 'divB' diagnostics are for the MHD model only")
         self.quantity = "/EM_" + quantity
 
     def to_dict(self):

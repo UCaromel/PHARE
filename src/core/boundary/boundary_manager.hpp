@@ -84,6 +84,7 @@ public:
     using vector_field_type     = VecField<field_type, physical_quantity_type>;
     using scalar_condition_type = IFieldBoundaryCondition<field_type, GridLayoutT>;
     using vector_condition_type = IFieldBoundaryCondition<vector_field_type, GridLayoutT>;
+    using external_field_updater_type = boundary_factory_type::external_field_updater_type;
 
     /** @brief Describes how the master boundary is chosen at corner and edges */
     enum class PriorityPolicy : std::uint8_t {
@@ -105,6 +106,8 @@ public:
         double gamma = 0.0;
         /** The ion populations requiring a particle boundary condition (hybrid). */
         std::vector<ParticleBoundaryInfo> populations{};
+        /** Updater of the external field B0, null when there is none (MHD). */
+        std::shared_ptr<external_field_updater_type> externalFieldUpdater{};
         /** How the master boundary is chosen at corners and edges. */
         PriorityPolicy priorityPolicy = PriorityPolicy::ByDirection;
     };
@@ -129,7 +132,7 @@ public:
      * @param dict Configuration dictionary.
      * @param scalar_quantities List of scalar quantities to manage.
      * @param vector_quantities List of vector quantities to manage.
-     * @param options Optional parameters (gamma, populations, priority policy).
+     * @param options Optional parameters (gamma, populations, external field, priority policy).
      */
     BoundaryManager(PHARE::initializer::PHAREDict const& dict,
                     std::vector<typename physical_quantity_type::Scalar> const& scalarQuantities,
@@ -146,8 +149,8 @@ public:
         {
             auto const location   = getBoundaryLocationFromString(key);
             boundaries_[location] = boundary_factory_type::create(
-                location, *subdict, scalarQuantities, vectorQuantities, gamma_,
-                options.populations);
+                location, *subdict, scalarQuantities, vectorQuantities, gamma_, options.populations,
+                options.externalFieldUpdater);
         }
     }
 

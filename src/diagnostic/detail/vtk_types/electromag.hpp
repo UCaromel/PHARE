@@ -18,6 +18,8 @@ class ElectromagDiagnosticWriter : public H5TypeWriter<H5Writer>
     using VTKFileWriter      = Super::VTKFileWriter;
     using VTKFileInitializer = Super::VTKFileInitializer;
 
+    static constexpr bool isMHD = solver::is_mhd_model_v<typename H5Writer::Model_t>;
+
 public:
     ElectromagDiagnosticWriter(H5Writer& h5Writer)
         : Super{h5Writer}
@@ -26,7 +28,7 @@ public:
 
     void setup(DiagnosticProperties&) override;
     void write(DiagnosticProperties&) override;
-    void compute(DiagnosticProperties&) override {}
+    void compute(DiagnosticProperties&) override;
 
 private:
     struct Info
@@ -43,6 +45,28 @@ private:
         return diagnostic.quantity == tree + var;
     };
 };
+
+
+template<typename H5Writer>
+void ElectromagDiagnosticWriter<H5Writer>::compute(DiagnosticProperties& diagnostic)
+{
+    auto& modelView   = this->h5Writer_.modelView();
+    auto const minLvl = this->h5Writer_.minLevel;
+    auto const maxLvl = this->h5Writer_.maxLevel;
+
+    if constexpr (isMHD)
+    {
+        if (isActiveDiag(diagnostic, "/", "EM_B"))
+            modelView.visitHierarchy(
+                [&](auto& layout, auto const&, auto const) { modelView.computeTotalB(layout); },
+                minLvl, maxLvl);
+
+        if (isActiveDiag(diagnostic, "/", "EM_divB"))
+            modelView.visitHierarchy(
+                [&](auto& layout, auto const&, auto const) { modelView.computeDivB(layout); },
+                minLvl, maxLvl);
+    }
+}
 
 
 template<typename H5Writer>
@@ -68,6 +92,10 @@ void ElectromagDiagnosticWriter<H5Writer>::setup(DiagnosticProperties& diagnosti
 
         if (isActiveDiag(diagnostic, "/", "EM_B1"))
             return initializer.template initTensorFieldFileLevel<1>(level);
+
+        if constexpr (isMHD)
+            if (isActiveDiag(diagnostic, "/", "EM_divB"))
+                return initializer.initFieldFileLevel(level);
 
         return std::nullopt;
     };
@@ -119,10 +147,11 @@ void ElectromagDiagnosticWriter<H5Writer>::write(DiagnosticProperties& diagnosti
                 }
 
                 if (isActiveDiag(diagnostic, "/", "EM_B1"))
-                {
-                    auto& B1 = this->h5Writer_.modelView().getB1();
-                    writer.template appendTensorFieldPatchData<1>(B1, layout);
-                }
+                    writer.template appendTensorFieldPatchData<1>(modelView.getB1(), layout);
+
+                if constexpr (isMHD)
+                    if (isActiveDiag(diagnostic, "/", "EM_divB"))
+                        writer.appendFieldPatchData(modelView.getDivB(), layout);
             };
 
             modelView.visitHierarchy(write_quantity, ilvl, ilvl);

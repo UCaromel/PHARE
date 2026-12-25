@@ -5,11 +5,11 @@ External magnetic field
 **Goal:** give a run an external (background) magnetic field B0, a field you
 prescribe and that PHARE does not evolve, and write it to disk.
 
-.. warning::
+.. note::
 
-   Only the :term:`hybrid model` uses B0. In an :term:`MHD` run, declaring it
-   does not change the plasma or the magnetic field: PHARE computes it, keeps
-   it up to date and writes it.
+   Both models split the magnetic field as B = B0 + B1 and evolve the
+   perturbation B1. They read the initial field differently: ``bx``, ``by``,
+   ``bz`` are the total field for ``MHDModel``, B1 for ``MaxwellianFluidModel``.
 
 
 Minimal example
@@ -58,6 +58,20 @@ B0 is computed
   changed, added or removed between a run and its restart. In a hybrid run
   the restart files hold B1 (see below): changing the block changes the total
   field.
+
+
+In an MHD run: B = B0 + B1
+--------------------------
+
+The run evolves B1 and ``Etot1``, the energy density without the external field
+contributions:
+
+* ``bx``, ``by``, ``bz`` of ``MHDModel`` are the initial **total** field; give
+  ``b1x``, ``b1y``, ``b1z`` instead for the initial B1;
+* the ``B`` of a ``super-magnetofast-inflow`` face is the total field;
+* the ``"B"`` diagnostics are the total field, ``"B1"`` writes the evolved one;
+* refinement on the quantity ``B`` looks at the total field, on ``B1`` at the
+  evolved one.
 
 
 In a hybrid run: B = B0 + B1

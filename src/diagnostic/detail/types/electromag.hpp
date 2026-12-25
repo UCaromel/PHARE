@@ -35,7 +35,7 @@ public:
     }
 
     void write(DiagnosticProperties&) override;
-    void compute(DiagnosticProperties&) override {}
+    void compute(DiagnosticProperties&) override;
 
     void createFiles(DiagnosticProperties& diagnostic) override;
 
@@ -58,6 +58,19 @@ private:
         return diagnostic.quantity == tree + var;
     };
 };
+
+
+template<typename H5Writer>
+void ElectromagDiagnosticWriter<H5Writer>::compute(DiagnosticProperties& diagnostic)
+{
+    auto& modelView = this->h5Writer_.modelView();
+
+    if constexpr (solver::is_mhd_model_v<typename H5Writer::Model_t>)
+        if (isActiveDiag(diagnostic, "/", "EM_B"))
+            modelView.visitHierarchy(
+                [&](auto& layout, auto const&, auto const) { modelView.computeTotalB(layout); },
+                this->h5Writer_.minLevel, this->h5Writer_.maxLevel);
+}
 
 
 template<typename H5Writer>

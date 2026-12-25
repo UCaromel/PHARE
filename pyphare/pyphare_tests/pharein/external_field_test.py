@@ -621,10 +621,18 @@ class TestHybridExternalField(SimulationResetting):
         diag = ElectromagDiagnostics(quantity="B1", write_timestamps=[0.0])
         self.assertEqual(diag.quantity, "/EM_B1")
 
+        declare_simulation(2, "MHDModel")  # also without an external field
+        diag = ElectromagDiagnostics(quantity="B1", write_timestamps=[0.0])
+        self.assertEqual(diag.quantity, "/EM_B1")
+
+    def test_divb_diagnostics(self):
+        declare_simulation(2, "HybridModel")
+        with self.assertRaisesRegex(RuntimeError, "MHD model only"):
+            ElectromagDiagnostics(quantity="divB", write_timestamps=[0.0])
+
         declare_simulation(2, "MHDModel")
-        UserDefinedExternalField(a0z=az_2d)
-        with self.assertRaisesRegex(RuntimeError, "hybrid model only"):
-            ElectromagDiagnostics(quantity="B1", write_timestamps=[0.0])
+        diag = ElectromagDiagnostics(quantity="divB", write_timestamps=[0.0])
+        self.assertEqual(diag.quantity, "/EM_divB")
 
 
 if __name__ == "__main__":

@@ -215,6 +215,7 @@ void PerQuantityTaggerStrategy<Derived, Model, Parameters>::tag(Model& model,
 
     // build the recentered views of the components of all quantities that may refine this level
     std::vector<TaggedQuantityRecenteredComponents> quantities;
+    tagging::ComponentBuffers buffers;
     for (auto const& [components, threshold, parameters, limits] : quantities_)
     {
         if (not limits.mayRefine(layout.levelNumber()))
@@ -223,7 +224,7 @@ void PerQuantityTaggerStrategy<Derived, Model, Parameters>::tag(Model& model,
         quantity.threshold  = threshold;
         quantity.parameters = &parameters;
         quantity.limits     = &limits;
-        for (auto const& component : components(model))
+        for (auto const& component : components(model, layout, buffers))
             quantity.recenteredFields.emplace_back(component, allDual, layout);
     }
 
