@@ -70,10 +70,11 @@ def _charge_density(sim, *positions):
 
 
 def _hyper_resistivity_factor(sim, *positions):
-    """|B|/(n + 0.1) + 1, of the 'spatial' mode, in the initial state. B is the total field."""
+    """|B|/(n + 0.1) + 1, of the 'spatial' mode, in the initial state. B is the total field:
+    that of the deck of a run with both models if given as bx, by, bz, else B0 is added."""
     initial_state = sim.model.model_dict
     B = [initial_state[component](*positions) for component in ("bx", "by", "bz")]
-    if sim.external_field is not None:
+    if sim.external_field is not None and not initial_state.get("b_is_total", False):
         B0 = sim.external_field.field(*positions)
         B = [evolved + external for evolved, external in zip(B, B0)]
     n = _charge_density(sim, *positions)

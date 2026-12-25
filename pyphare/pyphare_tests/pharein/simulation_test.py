@@ -1015,8 +1015,6 @@ class TestCoupledSimulation(unittest.TestCase):
             self.simulation(domain_boundaries=faces)
 
         self.simulation()
-        with self.assertRaisesRegex(ValueError, f"{refused} an external magnetic field"):
-            ph.DipoleExternalField(position=(10.0, 10.0), moment=(0.0, 1.0), radius=2.0)
         with self.assertRaisesRegex(ValueError, "planet"):
             ph.Planet(center=(10.0, 10.0), radius=2.0)
         source = {"rate": 0.1, "vth": 0.1, "weight": 0.01}
@@ -1028,6 +1026,34 @@ class TestCoupledSimulation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, f"{refused} the hall_limiter"):
             ph.ElectronModel(closure="isothermal", Te=0.1, hall_limiter=True)
         ph.ElectronModel(closure="isothermal", Te=0.1, density_floor=0.02)
+
+    def test_external_field(self):
+        """static and periodic only, as the hybrid model and the box of such a run are"""
+        sim = self.simulation()
+        with self.assertRaisesRegex(ValueError, "a dipole external field is not periodic"):
+            ph.DipoleExternalField(position=(10.0, 10.0), moment=(0.0, 1.0), radius=2.0)
+        with self.assertRaisesRegex(ValueError, "both models, must be static"):
+            ph.UserDefinedExternalField(
+                a0z=lambda x, y, t: y * (1 + t), da0z_dt=lambda x, y, t: y
+            )
+        self.assertIsNone(sim.external_field)
+
+        B0 = ph.UserDefinedExternalField(a0z=lambda x, y: 0.3 * y)
+        self.assertIs(sim.external_field, B0)
+
+    def test_dissipation_check_counts_the_external_field_once(self):
+        """bx, by, bz are the total field, b1x, b1y, b1z do not hold the external one"""
+        from pyphare.pharein.hybrid_time_step import dissipation_number_range
+
+        S = 2 * 4 / 0.5**2
+        expected = 0.001 * 0.01 * S**2 * (5 / (1.0 + 0.1) + 1)  # |B| = 5
+        for field in (dict(bx=3.0, by=4.0, bz=0.0), dict(b1x=1.0, b1y=4.0, b1z=0.0)):
+            sim = self.simulation(hyper_resistivity=0.01, hyper_mode="spatial")
+            ph.UserDefinedExternalField(a0z=lambda x, y: 2.0 * y)  # B0 = (2, 0, 0)
+            ph.MHDModel(**field, protons={})
+            np.testing.assert_allclose(
+                dissipation_number_range(sim), expected, rtol=1e-9
+            )
 
     def test_dissipation_check_reads_the_density_of_the_mhd_state(self):
         """the 'spatial' hyper-resistivity scales with |B| / (n + 0.1) + 1"""

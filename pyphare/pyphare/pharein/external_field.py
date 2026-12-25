@@ -11,7 +11,7 @@ import numpy as np
 
 from ..core import phare_utilities
 from . import global_vars
-from .simulation import refuse_in_coupled_run
+from .simulation import is_coupled
 
 _AXES = ("x", "y", "z")
 _CPPDICT_PATH = "simulation/external_field"
@@ -279,7 +279,6 @@ class ExternalMagneticField:
             raise RuntimeError("An external field must be declared before the model")
         if sim.external_field is not None:
             raise RuntimeError("An external field is already declared")
-        refuse_in_coupled_run(sim, "an external magnetic field")
         return sim
 
     def field(self, *coordinates):
@@ -322,7 +321,8 @@ class DipoleExternalField(ExternalMagneticField):
     after the :class:`~pyphare.pharein.Simulation` and before the model.
 
     In a Hybrid simulation the magnetic field given to the model is then the part the
-    run evolves, B1 = B - B0, and no direction can be periodic, as a dipole is not.
+    run evolves, B1 = B - B0, and no direction can be periodic, as a dipole is not. A run
+    with both models, periodic in every direction, does not accept a dipole.
 
     **Usage example:**
 
@@ -362,6 +362,11 @@ class DipoleExternalField(ExternalMagneticField):
         self.potential = tuple(self._potential_component(k) for k in range(3))
         self.mesh_size = sim.dl
 
+        if is_coupled(sim.model_options):
+            raise ValueError(
+                "Error: a dipole external field is not periodic, and a run with both models is "
+                "in every direction: give a periodic potential to UserDefinedExternalField"
+            )
         if _is_hybrid(sim) and any(sim.periodicities):
             raise ValueError(
                 "Error: a dipole external field is not periodic, it needs domain_boundaries "
@@ -428,8 +433,9 @@ class UserDefinedExternalField(ExternalMagneticField):
           (at least one) when the potential is time dependent, forbidden otherwise.
 
     In a Hybrid simulation the magnetic field given to the model is then the part the
-    run evolves, B1 = B - B0, and the potential cannot depend on time. In a periodic
-    direction B0 must be periodic, which is not checked.
+    run evolves, B1 = B - B0, and the potential cannot depend on time. In a run with both
+    models it cannot either, but the magnetic field given to ``MHDModel`` is read as in an
+    MHD simulation. In a periodic direction B0 must be periodic, which is not checked.
     """
 
     type = "user-defined"
@@ -460,7 +466,8 @@ class UserDefinedExternalField(ExternalMagneticField):
         is_time_dependent = size == ndim + 1
         if is_time_dependent and _is_hybrid(sim):
             raise ValueError(
-                "Error: the external field of a hybrid simulation must be static, "
+                "Error: the external field of a hybrid simulation, or of a run with both "
+                "models, must be static, "
                 f"got {', '.join(_POTENTIAL_NAMES)} functions of the time"
             )
 

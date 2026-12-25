@@ -10,6 +10,8 @@ prescribe and that PHARE does not evolve, and write it to disk.
    Both models split the magnetic field as B = B0 + B1 and evolve the
    perturbation B1. They read the initial field differently: ``bx``, ``by``,
    ``bz`` are the total field for ``MHDModel``, B1 for ``MaxwellianFluidModel``.
+   A run with both models is declared with ``MHDModel``, so it follows the MHD
+   convention.
 
 
 Minimal example
@@ -118,6 +120,29 @@ Limits of a hybrid run:
   there until the run stops: use a ``hyper_resistivity``.
 
 
+In a run with both models
+-------------------------
+
+One block declares the B0 of all the levels. Each model computes it on its own
+levels, from the same potential, and both evolve B1. So:
+
+* ``bx``, ``by``, ``bz`` of ``MHDModel`` are the initial **total** field, on every
+  level; give ``b1x``, ``b1y``, ``b1z`` instead for the initial B1. For a plasma at
+  rest in B0, give these three as 0: with ``bx``, ``by``, ``bz`` equal to B0, B1 is
+  the difference between your functions and the curl of the grid, small but not
+  zero;
+* the ``"B"``, ``"B0"`` and ``"B1"`` diagnostics mean the same on every level: the
+  total, the external and the evolved field. ``run.GetJ`` is the curl of B1 on
+  every level and needs ``"B1"``;
+* refinement on the quantity ``B`` looks at the total field on the MHD levels and
+  at B1 on the hybrid levels: near a strong B0, one threshold does not mean the
+  same on both;
+* B0 is static, and periodic in every direction as the run is: a potential that
+  depends on time and ``DipoleExternalField`` are refused. That your own potential
+  gives a periodic B0 is not checked;
+* the fastest whistlers, which limit the time step, are those of the total field.
+
+
 Two ways to give the field
 --------------------------
 
@@ -141,7 +166,7 @@ give is zero:
 
     ph.UserDefinedExternalField(a0z=az)
 
-For a field that changes in time (MHD only), the functions take the time as a last
+For a field that changes in time (MHD runs only), the functions take the time as a last
 argument, and the time derivative of the potential is given too:
 
 .. code-block:: python
@@ -245,10 +270,11 @@ Common mistakes
 * ``ValueError: Error: the external field is not curl-free at t=...`` — the
   curl of the potential's B0 carries current at that time and point; fix the
   potential.
-* ``ValueError: Error: the external field of a hybrid simulation must be
-  static`` — drop the time from the potential.
+* ``ValueError: Error: the external field of a hybrid simulation, or of a run
+  with both models, must be static`` — drop the time from the potential.
 * ``ValueError: Error: a dipole external field is not periodic`` — give
-  ``domain_boundaries`` in every direction.
+  ``domain_boundaries`` in every direction, or, in a run with both models, a
+  periodic potential of your own.
 * ``ValueError`` of ``run.GetJ`` that asks for ``B1`` — add
   ``ElectromagDiagnostics(quantity="B1")``: the current cannot be computed from
   the total field.
