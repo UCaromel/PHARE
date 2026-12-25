@@ -376,8 +376,11 @@ class CoupledDiagnosticsTest(unittest.TestCase):
             self.assertEqual(times[file], regular, file)
         between = sorted(set(times["EM_B"]) - set(regular))
         self.assertGreater(len(between), 0)
+        # the momentum tensor is computed only when all the levels are at the same time
+        computed_when_written = ["ions_momentum_tensor"]
         for file in hybrid_files + shared_files:
-            self.assertEqual(times[file], sorted(regular + between), file)
+            expected = regular if file in computed_when_written else sorted(regular + between)
+            self.assertEqual(times[file], expected, file)
 
         # the regular times are untouched, and a time with the hybrid level only is read
         self.assertShapes(path)
