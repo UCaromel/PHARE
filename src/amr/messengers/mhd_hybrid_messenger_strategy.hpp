@@ -82,8 +82,7 @@ namespace amr
 
 
     //! what the messenger between the last MHD level and the first hybrid level needs to know of
-    //! the coupling. The MHD levels of a run with both models solve Hall MHD: ideal MHD below a
-    //! hybrid level is not supported.
+    //! the coupling. FROM refuses what a run with both models does not support, as pharein does.
     struct MHDHybridConfig
     {
         //! simulation/algo/coupling/boundary_flux: "moments", "crossings_mass" or "crossings"
@@ -101,11 +100,8 @@ namespace amr
         static MHDHybridConfig FROM(PHARE::initializer::PHAREDict const& dict)
         {
             auto const& simulation = dict["simulation"];
-            if (bothModels_(simulation)
-                and !cppdict::get_value(dict, "simulation/algo/fv_method/hall", false))
-                throw std::runtime_error(
-                    "MHD-hybrid coupling: the MHD levels of a run with both models must solve "
-                    "Hall MHD (hall = true), ideal MHD below a hybrid level is not supported");
+            if (bothModels_(simulation))
+                refuseUnsupported_(simulation);
             bool const hasOhm = simulation.contains("algo") and simulation["algo"].contains("ohm");
             auto const ohm    = hasOhm ? core::OhmInfo::FROM(simulation["algo"]["ohm"])
                                        : core::OhmInfo{0., 0., core::HyperMode::constant};
@@ -150,6 +146,39 @@ namespace amr
                 return std::find(models.begin(), models.end(), name) != models.end();
             };
             return has("MHDModel") and has("HybridModel");
+        }
+
+        static void refuseUnsupported_(PHARE::initializer::PHAREDict const& simulation)
+        {
+            auto const refuseIf = [](bool const isAsked, std::string const& why) {
+                if (isAsked)
+                    throw std::runtime_error("MHD-hybrid coupling: " + why);
+            };
+            refuseIf(!cppdict::get_value(simulation, "algo/fv_method/hall", false),
+                     "the MHD levels of a run with both models must solve Hall MHD (hall = true), "
+                     "ideal MHD below a hybrid level is not supported");
+            refuseIf(simulation.contains("external_field"),
+                     "an external magnetic field is not supported with both models");
+            refuseIf(simulation.contains("planet"), "a planet is not supported with both models");
+            for (std::string const direction : {"x", "y", "z"})
+                refuseIf(!cppdict::get_value(simulation, "grid/periodicities/" + direction, true),
+                         "a run with both models is periodic in every direction");
+            // the MHD Hall term is not limited: the two sides of the border would not have the same
+            refuseIf(cppdict::get_value(simulation, "electrons/hall_limiter_coefficient", 0.) > 0.,
+                     "the Hall limiter is not supported with both models");
+            refuseIf(anyIonSource_(simulation), "an ion source is not supported with both models");
+        }
+
+        static bool anyIonSource_(PHARE::initializer::PHAREDict const& simulation)
+        {
+            if (!simulation.contains("ions") or !simulation["ions"].contains("nbrPopulations"))
+                return false;
+            auto const& ions = simulation["ions"];
+            auto const nbr   = ions["nbrPopulations"].template to<std::size_t>();
+            for (std::size_t i = 0; i < nbr; ++i)
+                if (ions["pop" + std::to_string(i)].contains("source"))
+                    return true;
+            return false;
         }
     };
 

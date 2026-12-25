@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -680,7 +681,8 @@ TEST(MHDHybridMessenger, LevelGhostMomentsWeighTheOldAndNewParticlesByTheElapsed
 }
 
 
-// a run with both models needs Hall MHD; the Hall option of a run with one model is not looked at
+// what a run with both models does not support is refused, and not looked at with one model;
+// first, ideal MHD
 TEST(MHDHybridConfig, IdealMHDWithBothModelsIsRefused)
 {
     using PHARE::amr::MHDHybridConfig;
@@ -698,6 +700,48 @@ TEST(MHDHybridConfig, IdealMHDWithBothModelsIsRefused)
     EXPECT_NO_THROW(MHDHybridConfig::FROM(dictOf({"MHDModel", "HybridModel"}, true)));
     EXPECT_NO_THROW(MHDHybridConfig::FROM(dictOf({"MHDModel"}, false)));
     EXPECT_NO_THROW(MHDHybridConfig::FROM(dictOf({"HybridModel"}, false)));
+}
+
+TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
+{
+    using PHARE::amr::MHDHybridConfig;
+    using PHARE::initializer::PHAREDict;
+    using Models = std::vector<std::string>;
+
+    std::map<std::string, std::function<void(PHAREDict&)>> const refused{
+        {"external field",
+         [](auto& sim) { sim["external_field"]["type"] = std::string{"dipole"}; }},
+        {"planet", [](auto& sim) { sim["planet"]["radius"] = 1.; }},
+        {"physical face", [](auto& sim) { sim["grid"]["periodicities"]["y"] = false; }},
+        {"Hall limiter", [](auto& sim) { sim["electrons"]["hall_limiter_coefficient"] = 0.1; }},
+        {"ion source",
+         [](auto& sim) {
+             sim["ions"]["nbrPopulations"]           = std::size_t{2};
+             sim["ions"]["pop0"]["mass"]             = 1.;
+             sim["ions"]["pop1"]["source"]["weight"] = 0.1;
+         }},
+    };
+
+    auto const configOf = [](Models const& models, auto&& change) {
+        PHAREDict dict;
+        auto& sim                         = dict["simulation"];
+        sim["models"]                     = models;
+        sim["algo"]["fv_method"]["hall"]  = true;
+        sim["grid"]["periodicities"]["x"] = true;
+        sim["grid"]["periodicities"]["y"] = true;
+        // what every hybrid deck gives
+        sim["electrons"]["density_floor"]            = 0.05;
+        sim["electrons"]["hall_limiter_coefficient"] = 0.;
+        change(sim);
+        return MHDHybridConfig::FROM(dict);
+    };
+
+    EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"}, [](auto&) {}));
+    for (auto const& [name, change] : refused)
+    {
+        EXPECT_THROW(configOf({"MHDModel", "HybridModel"}, change), std::runtime_error) << name;
+        EXPECT_NO_THROW(configOf({"HybridModel"}, change)) << name;
+    }
 }
 
 

@@ -985,6 +985,28 @@ class TestCoupledSimulation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs the Hall term in MHD"):
             simulation.Simulation(**kwargs)
 
+    def test_what_only_one_model_supports_is_refused(self):
+        refused = "a run with both models does not support"
+
+        faces = {"xlower": {"type": "open"}, "xupper": {"type": "open"}}
+        with self.assertRaisesRegex(ValueError, "periodic in every direction"):
+            self.simulation(domain_boundaries=faces)
+
+        self.simulation()
+        with self.assertRaisesRegex(ValueError, f"{refused} an external magnetic field"):
+            ph.DipoleExternalField(position=(10.0, 10.0), moment=(0.0, 1.0), radius=2.0)
+        with self.assertRaisesRegex(ValueError, "planet"):
+            ph.Planet(center=(10.0, 10.0), radius=2.0)
+        source = {"rate": 0.1, "vth": 0.1, "weight": 0.01}
+        with self.assertRaisesRegex(ValueError, f"{refused} an ion source"):
+            ph.MHDModel(protons={"source": source})
+
+        self.simulation()
+        ph.MHDModel(protons={})
+        with self.assertRaisesRegex(ValueError, f"{refused} the hall_limiter"):
+            ph.ElectronModel(closure="isothermal", Te=0.1, hall_limiter=True)
+        ph.ElectronModel(closure="isothermal", Te=0.1, density_floor=0.02)
+
     def test_one_charge_per_unit_mass(self):
         # sum_s f_s q_s / sum_s f_s m_s = (0.75 + 0.25 * 2) / (0.75 + 0.25 * 4) != 1
         alphas = {"charge": 2, "mass": 4, "fraction": 0.25}

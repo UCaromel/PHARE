@@ -135,7 +135,7 @@ class MHDModel:
         return len(self.populations)
 
     def _add_populations(self, sim, populations):
-        from .simulation import check_coupled_hall, is_coupled
+        from .simulation import check_coupled_hall, is_coupled, refuse_in_coupled_run
 
         if not is_coupled(sim.model_options):
             if populations:
@@ -158,6 +158,8 @@ class MHDModel:
             )
 
         for name, pop in populations.items():
+            if "source" in pop:
+                refuse_in_coupled_run(sim, f"an ion source (population {name!r})")
             self.model_dict[name] = self._population(name, **pop)
 
         total = sum(self.model_dict[name]["fraction"] for name in populations)

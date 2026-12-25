@@ -11,6 +11,7 @@ import numpy as np
 
 from ..core import phare_utilities
 from . import global_vars
+from .simulation import refuse_in_coupled_run
 
 _AXES = ("x", "y", "z")
 _CPPDICT_PATH = "simulation/external_field"
@@ -278,6 +279,7 @@ class ExternalMagneticField:
             raise RuntimeError("An external field must be declared before the model")
         if sim.external_field is not None:
             raise RuntimeError("An external field is already declared")
+        refuse_in_coupled_run(sim, "an external magnetic field")
         return sim
 
     def field(self, *coordinates):

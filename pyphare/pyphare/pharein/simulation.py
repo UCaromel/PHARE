@@ -768,6 +768,13 @@ def check_coupled_run(**kwargs):
     if kwargs["time_stepper"].mode != "constant":
         raise ValueError("Error: a run with both models needs a fixed time_step")
 
+    # the hybrid level ghosts beyond a physical face have no boundary condition in such a run
+    if not all(kwargs["periodicities"]):
+        raise ValueError(
+            "Error: a run with both models is periodic in every direction, "
+            "domain_boundaries are not supported"
+        )
+
     # each model writes its own levels: files of one layout for the whole hierarchy are not
     # written
     diag_format = (kwargs.get("diag_options") or {}).get("format", "phareh5")
@@ -806,6 +813,12 @@ def check_coupled_boundary_flux(**kwargs):
     if "coupled_boundary_flux" in kwargs and not is_coupled(kwargs["model_options"]):
         raise ValueError("Error: coupled_boundary_flux needs a run with both models")
     return boundary_flux
+
+
+def refuse_in_coupled_run(sim, what):
+    """For what one of the two models supports, but not a run with both."""
+    if is_coupled(sim.model_options):
+        raise ValueError(f"Error: a run with both models does not support {what}")
 
 
 def check_coupled_hall(sim, populations):
@@ -1333,7 +1346,7 @@ class Simulation:
         currently runs either a Hybrid (kinetic ions / fluid electrons) or an MHD
         simulation, never a mix of both in the same hierarchy.
 
-        * **model_options** (``str`` or ``list``), {"HybridModel" (default), "MHDModel"}, which physics this simulation evolves. ``["MHDModel", "HybridModel"]`` runs MHD on the coarse levels and hybrid on the finer ones (in development). Such a run needs the Hall term in MHD (`hall=True`; ideal MHD below a hybrid level is not supported), an ion charge per unit mass of 1 over its populations, `gamma` equal to the adiabatic index of the particles (5/3), a fixed `time_step`, a `smallest_patch_size` larger than the widest ghost layer of the two models, and no restarts; its ion populations are declared in :class:`~pyphare.pharein.MHDModel`. Its diagnostics are written in the "phareh5" format only, each quantity on the levels of its model: :class:`~pyphare.pharein.MHDDiagnostics` on the MHD levels, fluid, particle and E diagnostics on the hybrid levels, B (and tags) on every level of one file. When the regrid removes hybrid cells, they keep the MHD density of the last synchronisation rather than the mass of their particles, so the total mass changes there by a zero-mean amount of the size of the particle noise (cells that become hybrid conserve mass exactly).
+        * **model_options** (``str`` or ``list``), {"HybridModel" (default), "MHDModel"}, which physics this simulation evolves. ``["MHDModel", "HybridModel"]`` runs MHD on the coarse levels and hybrid on the finer ones (in development). Such a run needs the Hall term in MHD (`hall=True`; ideal MHD below a hybrid level is not supported), an ion charge per unit mass of 1 over its populations, `gamma` equal to the adiabatic index of the particles (5/3), a fixed `time_step`, a `smallest_patch_size` larger than the widest ghost layer of the two models, and a domain periodic in every direction; it takes no external field, no :class:`~pyphare.pharein.Planet`, no ion source and no `hall_limiter`; its ion populations are declared in :class:`~pyphare.pharein.MHDModel`. Its diagnostics are written in the "phareh5" format only, each quantity on the levels of its model: :class:`~pyphare.pharein.MHDDiagnostics` on the MHD levels, fluid, particle and E diagnostics on the hybrid levels, B (and tags) on every level of one file. When the regrid removes hybrid cells, they keep the MHD density of the last synchronisation rather than the mass of their particles, so the total mass changes there by a zero-mean amount of the size of the particle noise (cells that become hybrid conserve mass exactly).
         * **max_mhd_level** (``int``), default=0, number of AMR levels evolved with MHD. Must be <= `max_nbr_levels`; for an MHD simulation it is typically set equal to `max_nbr_levels` (every level is MHD). With both models, levels [0, max_mhd_level) are MHD and the levels above are hybrid, so 0 < max_mhd_level < max_nbr_levels.
         * **gamma** (``float``), default=5/3, adiabatic index (heat capacity ratio) of the MHD fluid.
         * **eta** (``float``), default=0.0, MHD resistivity.
