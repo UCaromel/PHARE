@@ -68,12 +68,14 @@ TYPED_TEST(aFieldRefineOperator, kernelRefineOperatorCanBeCreated)
     using GridYee = PHARE::core::PHARE_Types<PHARE::SimOpts{dim, interp}>::Hybrid::GridLayout_t;
     using GridT   = Grid<NdArrayVector<dim>, HybridQuantity::Scalar>;
 
-    auto linearKernel = makeRefineKernel<GridYee, GridT>(FieldRefinementOrder::Linear);
+    auto linearKernel
+        = makeRefineKernel<GridYee, GridT>(FieldRefinementOrder::Linear, RefinementLimiter{});
     EXPECT_NE(linearKernel, nullptr);
 
     KernelFieldRefineOperator<GridYee, GridT> kernelRefine{std::move(linearKernel)};
 
-    auto magLinearKernel = makeMagneticRefineKernel<GridYee, GridT>(FieldRefinementOrder::Linear);
+    auto magLinearKernel = makeMagneticRefineKernel<GridYee, GridT>(FieldRefinementOrder::Linear,
+                                                                    RefinementLimiter{});
     EXPECT_NE(magLinearKernel, nullptr);
 }
 

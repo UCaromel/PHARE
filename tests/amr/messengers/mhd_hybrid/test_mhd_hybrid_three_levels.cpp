@@ -259,7 +259,8 @@ void refineMHDB(CoupledSimulator& sim, int const ln, double const time)
     SAMRAI::xfer::RefineAlgorithm algo;
     algo.registerRefine(id, id, id,
                         std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                            PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(order)),
+                            PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(
+                                order, PHARE::amr::RefinementLimiter{})),
                         std::make_shared<PHARE::amr::TensorFieldFillPattern<2, 1, true>>());
     algo.createSchedule(level(sim, ln), nullptr, ln - 1, sim.hierarchy, &strategy)->fillData(time);
 }
@@ -274,7 +275,8 @@ void refineHybrid(CoupledSimulator& sim, int const ln, std::string const& dst,
     SAMRAI::xfer::RefineAlgorithm algo;
     algo.registerRefine(dstId, srcId, dstId,
                         std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<HybVecFieldData>>(
-                            PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(order)));
+                            PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(
+                                order, PHARE::amr::RefinementLimiter{})));
     algo.createSchedule(level(sim, ln), nullptr, ln - 1, sim.hierarchy)->fillData(time);
 }
 
@@ -355,7 +357,8 @@ NodeValues referenceB(CoupledSimulator& sim, double const alpha, double const ti
         algo.registerRefine(
             id, id, id,
             std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(order)),
+                PHARE::amr::makeMagneticRefineKernel<MHDLayout, MHDGrid>(
+                    order, PHARE::amr::RefinementLimiter{})),
             std::make_shared<PHARE::amr::TensorFieldFillPattern<2>>());
         algo.createSchedule(level(sim, 2), 1, sim.hierarchy, &strategy)->fillData(time);
     }
@@ -502,7 +505,8 @@ TEST(MHDHybridThreeLevels, Level2GhostsAreLevel0RefinedTwiceAtAnyTimeOfTheSubste
                 algo.registerRefine(
                     id, id, id,
                     std::make_shared<PHARE::amr::KernelVecFieldRefineOperator<HybVecFieldData>>(
-                        PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(order)),
+                        PHARE::amr::makeRefineKernel<HybridLayout, HybridGrid>(
+                            order, PHARE::amr::RefinementLimiter{})),
                     std::make_shared<PHARE::amr::TensorFieldFillPattern<2>>());
                 algo.createSchedule(level(sim, 2), 1, sim.hierarchy)->fillData(time);
             }

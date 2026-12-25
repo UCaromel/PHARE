@@ -1093,19 +1093,19 @@ namespace amr
         void makeRefineOperators_(RefinementConfig const& config)
         {
             mhdFieldRefineOp_ = std::make_shared<KernelFieldRefineOperator<MHDLayout, MHDGrid>>(
-                makeRefineKernel<MHDLayout, MHDGrid>(config.order));
+                makeRefineKernel<MHDLayout, MHDGrid>(config.order, RefinementLimiter{}));
             mhdVecFieldRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                makeRefineKernel<MHDLayout, MHDGrid>(config.order));
+                makeRefineKernel<MHDLayout, MHDGrid>(config.order, RefinementLimiter{}));
             mhdBRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<MHDVecFieldData>>(
-                makeMagneticRefineKernel<MHDLayout, MHDGrid>(config.order));
+                makeMagneticRefineKernel<MHDLayout, MHDGrid>(config.order, RefinementLimiter{}));
             // as HybridHybridMessengerStrategy::makeRefineOperators_
             EfieldRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<HybVecFieldData>>(
-                makeRefineKernel<GridLayoutT, GridT>(config.order));
+                makeRefineKernel<GridLayoutT, GridT>(config.order, RefinementLimiter{}));
             chargeDensityRefineOp_
                 = std::make_shared<KernelFieldRefineOperator<GridLayoutT, GridT>>(
-                    makeRefineKernel<GridLayoutT, GridT>(config.order));
+                    makeRefineKernel<GridLayoutT, GridT>(config.order, RefinementLimiter{}));
             chargeFluxRefineOp_ = std::make_shared<KernelVecFieldRefineOperator<HybVecFieldData>>(
-                makeRefineKernel<GridLayoutT, GridT>(config.order));
+                makeRefineKernel<GridLayoutT, GridT>(config.order, RefinementLimiter{}));
         }
 
 

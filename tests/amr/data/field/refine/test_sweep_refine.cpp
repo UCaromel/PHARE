@@ -392,8 +392,9 @@ TYPED_TEST(SweepFillDim, openGateEqualsTheUnlimitedKernelForEveryCentering)
     using Layout = GridLayout_t<dim>;
     using G      = Grid_t<dim>;
 
-    auto const unlimited = makeRefineKernel<Layout, G>(FieldRefinementOrder::Linear);
-    auto const limited   = makeRefineKernel<Layout, G>(
+    auto const unlimited
+        = makeRefineKernel<Layout, G>(FieldRefinementOrder::Linear, RefinementLimiter{});
+    auto const limited = makeRefineKernel<Layout, G>(
         FieldRefinementOrder::Linear, RefinementLimiter{FieldRefinementLimiter::MCGate, 1e300});
     ASSERT_TRUE((isA<CompositeFieldRefiner<Layout, G, 2>>(unlimited)));
     ASSERT_FALSE((isA<CompositeFieldRefiner<Layout, G, 2>>(limited)));
@@ -532,7 +533,8 @@ TEST(SweepFieldRefiner, factoryMapsEverySettingToItsKernel)
     using G      = Grid_t<1>;
     using Table  = CompositeFieldRefiner<Layout, G, 2>;
 
-    auto const unlimited = makeRefineKernel<Layout, G>(FieldRefinementOrder::Linear);
+    auto const unlimited
+        = makeRefineKernel<Layout, G>(FieldRefinementOrder::Linear, RefinementLimiter{});
     EXPECT_TRUE(isA<Table>(unlimited));
     EXPECT_EQ(unlimited->coarseStencilWidth(), 1);
 

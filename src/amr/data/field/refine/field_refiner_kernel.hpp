@@ -174,14 +174,15 @@ struct IFieldRefineKernel
 /**
  * @brief Build the field-refinement kernel of an order and limiter: the unlimited compile-time
  * table (CompositeFieldRefiner) without a limiter, the sweep kernel of the selected rule
- * (SweepFieldRefiner) otherwise.
+ * (SweepFieldRefiner) otherwise. The limiter has no default: a caller that does not follow the
+ * run's limiter says so.
  *
  * Defined with the concrete kernels (sweep_field_refiner.hpp); declared here so the refine
  * operators and the messengers depend only on the seam.
  */
 template<typename GridLayoutT, typename FieldT>
 std::unique_ptr<IFieldRefineKernel<GridLayoutT, FieldT>>
-makeRefineKernel(FieldRefinementOrder order, RefinementLimiter const& limiter = {});
+makeRefineKernel(FieldRefinementOrder order, RefinementLimiter const& limiter);
 
 /**
  * @brief Build the stage-1 magnetic refinement kernel of the div-free magnetic prolongation.
@@ -191,7 +192,7 @@ makeRefineKernel(FieldRefinementOrder order, RefinementLimiter const& limiter = 
  */
 template<typename GridLayoutT, typename FieldT>
 std::unique_ptr<IFieldRefineKernel<GridLayoutT, FieldT>>
-makeMagneticRefineKernel(FieldRefinementOrder order, RefinementLimiter const& limiter = {});
+makeMagneticRefineKernel(FieldRefinementOrder order, RefinementLimiter const& limiter);
 
 
 } // namespace PHARE::amr
