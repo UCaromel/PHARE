@@ -299,7 +299,8 @@ read from ``pyphare/pharein/simulation.py``.
    * - ``refinement_limiter``
      - Slope limiter of that operator: ``"none"`` or ``"mc_gate"`` (see
        :doc:`/numerics/amr`). MHD: density, momentum, total energy and
-       magnetic field. Hybrid: magnetic field only.
+       magnetic field. Hybrid: magnetic field only. Between an MHD and a
+       hybrid level: density, momentum, magnetic field and ion pressure.
      - ``"none"``
    * - ``refinement_limiter_param``
      - Parameter of the limiter. Only ``"mc_gate"`` takes one: the relative

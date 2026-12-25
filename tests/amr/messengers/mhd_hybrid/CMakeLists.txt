@@ -64,6 +64,35 @@ foreach(interp 1 2 3)
 endforeach()
 
 
+# the same levels with a refinement limiter and a state with jumps
+set(name test-mhd-hybrid-three-levels-limiter)
+add_executable(${name} test_mhd_hybrid_three_levels.cpp)
+add_dependencies(${name} cpp_etc)
+target_compile_definitions(${name} PRIVATE PHARE_TEST_INTERP=1 PHARE_TEST_LIMITER
+                                           PHARE_TEST_JOB="job_three_levels_limiter")
+target_include_directories(${name} PRIVATE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
+  ${GTEST_INCLUDE_DIRS}
+  )
+target_link_libraries(${name} PRIVATE phare_simulator pybind11::embed ${GTEST_LIBS})
+add_no_mpi_phare_test(${name} ${CMAKE_CURRENT_BINARY_DIR})
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/job_three_levels_limiter.py
+               ${CMAKE_CURRENT_BINARY_DIR}/job_three_levels_limiter.py @ONLY)
+
+
+# the total energy of the first hybrid level rebuilt from the refined ion pressure
+set(name test-ion-pressure-refine)
+add_executable(${name} test_ion_pressure_refine.cpp)
+add_dependencies(${name} cpp_etc)
+target_include_directories(${name} PRIVATE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  ${GTEST_INCLUDE_DIRS}
+  )
+target_link_libraries(${name} PRIVATE phare_simulator pybind11::embed ${GTEST_LIBS})
+add_no_mpi_phare_test(${name} ${CMAKE_CURRENT_BINARY_DIR})
+
+
 # what the hybrid level hands back to the MHD level: one job per test, the Python job being
 # read once per process
 foreach(name fluxes reflux external_field)

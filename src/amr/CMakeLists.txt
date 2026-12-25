@@ -49,6 +49,7 @@ set( SOURCES_INC
      messengers/hybrid_messenger_strategy.hpp
      messengers/hybrid_hybrid_messenger_strategy.hpp
      messengers/mhd_hybrid_messenger_strategy.hpp
+     messengers/ion_pressure_refine_patch_strategy.hpp
      messengers/mhd_messenger.hpp
      messengers/messenger_factory.hpp
      messengers/messenger_info.hpp

@@ -1346,7 +1346,8 @@ class Simulation:
         * **refinement_limiter** (``str``), {"none" (default), "mc_gate"}, slope limiter of the field
           refinement (prolongation) onto new, regridded and ghost fine cells. "none" is the unlimited linear
           refinement. In an MHD run it applies to the density, momentum, total energy and magnetic field; in a
-          hybrid run to the magnetic field only.
+          hybrid run to the magnetic field only. In a run with both models, the MHD state the first hybrid level
+          is made from takes it on the density, momentum, magnetic field and ion pressure P - Pe.
         * **refinement_limiter_param** (``float``), default=None, parameter of `refinement_limiter`, accepted by
           "mc_gate" only: the relative variation (default 0.06) below which the slope is left unlimited.
 

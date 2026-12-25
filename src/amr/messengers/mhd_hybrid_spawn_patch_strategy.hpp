@@ -228,6 +228,50 @@ public:
         return s;
     }
 
+    //! the inverse of cellState: the Etot1 of a cell of ion pressure Pi
+    double cellEtot1(double const rho, std::array<double, 3> const& rhoV,
+                     std::array<double, 3> const& B1, double const Pi) const
+    {
+        auto const Pe = electronPressure_(chargePerNumber_ * (rho / meanMass_));
+        return core::eosPToEtot1(gamma_, rho, rhoV[0] / rho, rhoV[1] / rho, rhoV[2] / rho, B1[0],
+                                 B1[1], B1[2], Pi + Pe);
+    }
+
+    //! stops the run on a coarse cell the first hybrid level cannot be refined from
+    [[noreturn]] void stopOnInvalidCoarseCell(int const level, auto const& cell, double const time,
+                                              double const rho, SpawnCellState const& state) const
+    {
+        stopCoupledRun("MHD-hybrid refinement, coarse cell: "
+                       + describeInvalidCell(level, cell, time, rho, state)
+                       + ", in the MHD state the first hybrid level is refined from");
+    }
+
+    //! `explain(coarse, cell)`, added to the message when the run stops on the fine `cell` refined
+    //! from the patch `coarse`
+    void explainInvalidCellsWith(
+        std::function<std::string(SAMRAI::hier::Patch const&, core::Point<int, dimension> const&)>
+            explain)
+    {
+        explainInvalidCell_ = std::move(explain);
+    }
+
+    //! "level l, cell (i,j), time t: what is not positive in it"
+    static std::string describeInvalidCell(int const level, auto const& cell, double const time,
+                                           double const rho, SpawnCellState const& s)
+    {
+        std::ostringstream ss;
+        ss.precision(17);
+        ss << "level " << level << ", cell (";
+        for (std::size_t d = 0; d < dimension; ++d)
+            ss << (d ? "," : "") << cell[d];
+        ss << "), time " << time << ": ";
+        if (!(rho > 0))
+            ss << "mass density rho = " << rho << " <= 0";
+        else
+            ss << "ion pressure Pi = P - Pe = " << s.P << " - " << s.Pe << " = " << s.Pi << " <= 0";
+        return ss.str();
+    }
+
 
     void setPhysicalBoundaryConditions(SAMRAI::hier::Patch&, double,
                                        SAMRAI::hier::IntVector const&) override
@@ -245,7 +289,7 @@ public:
     {
     }
 
-    void postprocessRefine(SAMRAI::hier::Patch& fine, SAMRAI::hier::Patch const& /*coarse*/,
+    void postprocessRefine(SAMRAI::hier::Patch& fine, SAMRAI::hier::Patch const& coarse,
                            SAMRAI::hier::Box const& fine_box,
                            SAMRAI::hier::IntVector const& /*ratio*/) override
     {
@@ -255,7 +299,7 @@ public:
         {
             // the frames of temporary levels at the first hybrid level's resolution only
             if (fine.getPatchLevelNumber() == frameLevel_ and frameLevel_ < destinationLevel_)
-                spawnInFrame_(fine, fine_box);
+                spawnInFrame_(fine, coarse, fine_box);
             return;
         }
 
@@ -283,7 +327,7 @@ public:
             if (isDomain ? !core::isIn(cell, patchBox) : !levelGhosts->contains(cell))
                 return;
             auto pop = std::begin(*ions_);
-            spawnCell_(layout, fine.getPatchLevelNumber(), cell, isDomain,
+            spawnCell_(layout, coarse, fine.getPatchLevelNumber(), cell, isDomain,
                        [&](std::size_t) -> auto& { return bucket_(*pop++); });
         });
     }
@@ -291,8 +335,8 @@ public:
 private:
     // the particles of `cell`, appended for population ipop to bucketOf(ipop), called in the
     // order of the populations; the MHD state is set on the patch
-    void spawnCell_(MHDLayout const& layout, int const level, auto const& cell, bool const isDomain,
-                    auto&& bucketOf) const
+    void spawnCell_(MHDLayout const& layout, SAMRAI::hier::Patch const& coarse, int const level,
+                    auto const& cell, bool const isDomain, auto&& bucketOf) const
     {
         auto const index = meshIndex_(layout.AMRToLocal(cell));
         auto const rho   = rho_(index);
@@ -306,7 +350,9 @@ private:
 
         auto const state = cellState(rho, rhoV, B1, Etot1_(index));
         if (!(rho > 0) or !(state.Pi > 0))
-            stopCoupledRun(invalidCell_(level, cell, rho, state));
+            stopCoupledRun("MHD-hybrid particle spawn: "
+                           + describeInvalidCell(level, cell, time_, rho, state)
+                           + (explainInvalidCell_ ? explainInvalidCell_(coarse, cell) : ""));
 
         auto const iCell = core::for_N_make_array<dimension>([&](auto i) { return int{cell[i]}; });
 
@@ -337,7 +383,8 @@ private:
     }
 
     // see setRecursionFrameTarget
-    void spawnInFrame_(SAMRAI::hier::Patch& fine, SAMRAI::hier::Box const& fine_box)
+    void spawnInFrame_(SAMRAI::hier::Patch& fine, SAMRAI::hier::Patch const& coarse,
+                       SAMRAI::hier::Box const& fine_box)
     {
         auto const mhdOnPatch = mhdRM_->setOnPatch(fine, rho_, rhoV_, Etot1_, B1_);
         auto const layout     = layoutFromPatch<MHDLayout>(fine);
@@ -360,7 +407,7 @@ private:
         core::for_each_point(*cells, [&](auto const& point) {
             auto const cell = core::Point<int, dimension>{point};
             spawnCell_(
-                layout, frameLevel_, cell, /*isDomain=*/false,
+                layout, coarse, frameLevel_, cell, /*isDomain=*/false,
                 [&](std::size_t const ipop) -> auto& { return particles[ipop]->domainParticles; });
         });
     }
@@ -384,22 +431,6 @@ private:
             return core::make_index(local[0], local[1], local[2]);
     }
 
-    std::string invalidCell_(int const level, auto const& cell, double const rho,
-                             SpawnCellState const& s) const
-    {
-        std::ostringstream ss;
-        ss.precision(17);
-        ss << "MHD-hybrid particle spawn: level " << level << ", cell (";
-        for (std::size_t d = 0; d < dimension; ++d)
-            ss << (d ? "," : "") << cell[d];
-        ss << "), time " << time_ << ": ";
-        if (!(rho > 0))
-            ss << "mass density rho = " << rho << " <= 0";
-        else
-            ss << "ion pressure Pi = P - Pe = " << s.P << " - " << s.Pe << " = " << s.Pi << " <= 0";
-        return ss.str();
-    }
-
     std::shared_ptr<MHDResMan> mhdRM_;
     std::shared_ptr<HybResMan> hybRM_;
     IonsT* ions_ = nullptr;
@@ -415,6 +446,8 @@ private:
     std::vector<std::uint64_t> populationKeys_;
     double meanMass_;        //!< sum_s f_s m_s
     double chargePerNumber_; //!< sum_s f_s q_s
+    std::function<std::string(SAMRAI::hier::Patch const&, core::Point<int, dimension> const&)>
+        explainInvalidCell_;
 
     SpawnSet set_{SpawnSet::none};
     int frameLevel_       = -1;
