@@ -2,6 +2,7 @@
 #define PHARE_ION_UPDATER_HPP
 
 
+#include "core/errors.hpp"
 #include "core/logger.hpp"
 #include "core/utilities/box/box.hpp"
 #include "core/utilities/range/range.hpp"
@@ -16,6 +17,7 @@
 
 
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 
 
@@ -84,6 +86,29 @@ public:
 
 
 private:
+    // a domain particle leaving the patch is handed to its new patch only if it ends in the ghost
+    // box. Further away it would be lost: the time step is too large for its velocity
+    static void checkInGhostBox_(auto const& particle, auto const& boxing)
+    {
+        if (!isIn(particle.iCell, boxing.ghostBox))
+            throwOutsideGhostBox_(particle, boxing);
+    }
+
+    [[noreturn, gnu::noinline, gnu::cold]] static void throwOutsideGhostBox_(auto const& particle,
+                                                                             auto const& boxing)
+    {
+        std::stringstream ss;
+        ss << "a particle moved more than " << GridLayout::options.particle_ghost_width
+           << " cell(s) outside its patch in one step, reduce the time step. Cell";
+        for (auto const& i : particle.iCell)
+            ss << " " << i;
+        ss << ", velocity";
+        for (auto const& v : particle.v)
+            ss << " " << v;
+        ss << ", patch " << boxing.domainBox << ", level " << boxing.layout.levelNumber();
+        throw DictionaryException{}("ID", "Updater::outsideGhostBox")("cause", ss.str());
+    }
+
     template<typename Boxing_t>
     void updateAndDepositDomain_(Ions& ions, Electromag const& em, Boxing_t const& boxing);
 
@@ -316,9 +341,9 @@ void IonUpdater<Ions, Electromag, GridLayout>::updateAndDepositAll_(Ions& ions,
                             PHARE_LOG_LINE_SS(xyz.name() << " at:" << bix << ":" << xyz(lix));
                         });
             }
-            if (outsideGhostBox.size())
-                throw core::DictionaryException{}("ID", "Updater::outsideGhostBox");
         })
+        for (auto const& particle : now_ghosts)
+            checkInGhostBox_(particle, boxing);
 
         domainParticles.erase(now_ghosts); // drop all ghosts
 

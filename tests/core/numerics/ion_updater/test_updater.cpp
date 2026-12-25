@@ -985,6 +985,19 @@ struct IonUpdaterOwnershipTest : public IonUpdaterTest<DimInterpT>
 
     static double total(auto const& field) { return sum(field); }
 
+    // one step of `cells` cells to the left, up to 3: Boris throws past 2 per half push
+    void moveDomainLeft(double const cells)
+    {
+        typename Super::IonUpdater_t ionUpdater{init_dict["simulation"]["algo"]["ion_updater"]};
+        for (auto& pop : this->ions)
+        {
+            setVelocityX(pop.domainParticles(), -cells / cellsPerStep);
+            setVelocityX(pop.levelGhostParticles(), 0);
+        }
+        ionUpdater.updatePopulations(this->ions, this->EM, makeBoxing({}), this->dt,
+                                     UpdaterMode::all);
+    }
+
     // level ghosts move into the first domain cell, which is owned or not
     void checkLevelGhostExport(bool const withNonOwned)
     {
@@ -1186,6 +1199,27 @@ TYPED_TEST(IonUpdaterOwnershipTest, particleEnteringNonOwnedCellLeavesDomainAndI
         auto const expected  = TestFixture::weights(domain) + TestFixture::weights(patchGhost);
         EXPECT_NEAR(deposited, expected, 1e-10 * expected);
         ++ipop;
+    }
+}
+
+
+
+TYPED_TEST(IonUpdaterOwnershipTest, domainParticlesMayCrossTheGhostBox)
+{
+    EXPECT_NO_THROW(this->moveDomainLeft(TestFixture::ghosts));
+}
+
+// a domain particle ending past the ghost box would reach no patch: an error, in all builds
+TYPED_TEST(IonUpdaterOwnershipTest, domainParticleEndingPastTheGhostBoxIsAnError)
+{
+    try
+    {
+        this->moveDomainLeft(TestFixture::ghosts + 1);
+        FAIL() << "no error";
+    }
+    catch (DictionaryException const& ex)
+    {
+        EXPECT_EQ(ex.id(), "Updater::outsideGhostBox");
     }
 }
 
