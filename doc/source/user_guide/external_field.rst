@@ -72,8 +72,9 @@ contributions:
   ``b1x``, ``b1y``, ``b1z`` instead for the initial B1;
 * the ``B`` of a ``super-magnetofast-inflow`` face is the total field;
 * the ``"B"`` diagnostics are the total field, ``"B1"`` writes the evolved one;
-* refinement on the quantity ``B`` looks at the total field, on ``B1`` at the
-  evolved one.
+* refinement on the quantity ``B`` looks at B1, as in a hybrid run (see below):
+  the gradients of B0 do not refine the mesh. ``Etot`` still holds the energy of
+  B0. Use ``refinement_boxes`` to refine around a source of B0.
 
 
 In a hybrid run: B = B0 + B1
@@ -134,9 +135,7 @@ levels, from the same potential, and both evolve B1. So:
 * the ``"B"``, ``"B0"`` and ``"B1"`` diagnostics mean the same on every level: the
   total, the external and the evolved field. ``run.GetJ`` is the curl of B1 on
   every level and needs ``"B1"``;
-* refinement on the quantity ``B`` looks at the total field on the MHD levels and
-  at B1 on the hybrid levels: near a strong B0, one threshold does not mean the
-  same on both;
+* refinement on the quantity ``B`` looks at B1 on every level;
 * B0 is static, and periodic in every direction as the run is: a potential that
   depends on time and ``DipoleExternalField`` are refused. That your own potential
   gives a periodic B0 is not checked;

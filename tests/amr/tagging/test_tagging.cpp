@@ -563,7 +563,7 @@ void fillConstant(Field& field, double value)
     fillField(field, [&](auto const&) { return value; });
 }
 
-TEST(TaggingQuantities, mhdTotalWithExternalField)
+TEST(TaggingQuantities, mhdWithExternalField)
 {
     using PHARE::core::Component;
     MockMHDModel<2> model;
@@ -586,15 +586,15 @@ TEST(TaggingQuantities, mhdTotalWithExternalField)
     tagging::ComponentBuffers buffers;
     auto const b = resolved(model, "B", buffers);
     ASSERT_EQ(b.size(), 3u);
-    EXPECT_DOUBLE_EQ(at(b[0]), 11.);
-    EXPECT_DOUBLE_EQ(at(b[1]), 22.);
-    EXPECT_DOUBLE_EQ(at(b[2]), 33.);
-    EXPECT_NE(b[0].data(), s.B1.getComponent(Component::X).data());
-    EXPECT_EQ(b[0].physicalQuantity(), s.B1.getComponent(Component::X).physicalQuantity());
+    EXPECT_DOUBLE_EQ(at(b[0]), 1.);
+    EXPECT_DOUBLE_EQ(at(b[1]), 2.);
+    EXPECT_DOUBLE_EQ(at(b[2]), 3.);
+    EXPECT_EQ(b[0].data(), s.B1.getComponent(Component::X).data());
 
     auto const bz = resolved(model, "Bz", buffers);
     ASSERT_EQ(bz.size(), 1u);
-    EXPECT_DOUBLE_EQ(at(bz[0]), 33.);
+    EXPECT_DOUBLE_EQ(at(bz[0]), 3.);
+    EXPECT_TRUE(buffers.empty());
 
     auto const etot = resolved(model, "Etot", buffers);
     ASSERT_EQ(etot.size(), 1u);
@@ -911,7 +911,7 @@ void fillMHDB(Model& model, double bx, double by, double bz)
     fillConstant(model.state.B1.getComponent(Component::Z), bz);
 }
 
-TEST(PerQuantity, TotalFieldIncludesTheExternalField)
+TEST(PerQuantity, TheExternalFieldAsksForNoRefinement)
 {
     using PHARE::core::Component;
     using Model = MockMHDModel<2>;
@@ -925,10 +925,11 @@ TEST(PerQuantity, TotalFieldIncludesTheExternalField)
     auto const tags = [&](std::map<std::string, double> const& quantities) {
         return tagsOf(CellValueCriterion<Model>{quantitiesDict(quantities)}, model);
     };
-    EXPECT_TRUE(allEqual(tags({{"Bx", 10.5}}), 1));
-    EXPECT_TRUE(allEqual(tags({{"B1x", 10.5}}), 0));
-    EXPECT_TRUE(allEqual(tags({{"B", 10.5}}), 1));
-    EXPECT_TRUE(allEqual(tags({{"B1", 10.5}}), 0));
+    for (std::string const name : {"B", "Bx", "B1", "B1x"})
+    {
+        EXPECT_TRUE(allEqual(tags({{name, 1.5}}), 0)) << name; // B0 + B1 is above, B1 is not
+        EXPECT_TRUE(allEqual(tags({{name, 0.5}}), 1)) << name;
+    }
 }
 
 TEST(PerQuantity, IndicatorReceivesEveryComponentInOrder)

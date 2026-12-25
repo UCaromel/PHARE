@@ -14,7 +14,6 @@
 #include <map>
 #include <array>
 #include <deque>
-#include <initializer_list>
 #include <string>
 #include <vector>
 #include <utility>
@@ -68,8 +67,9 @@ inline std::map<std::string, QuantitySpec> parseQuantities(initializer::PHAREDic
 /**
  * @brief The magnetic field evolved by the model: with an external field B0, B1 = B - B0.
  *
- * The hybrid model tags "B" on it: a static field, as the steep one next to a dipole, asks for no
- * refinement. The MHD model tags "B" on the total field, see totalMagneticField.
+ * "B" is tagged on it, for both models: a static field, as the steep one next to a dipole, asks for
+ * no refinement, and a threshold means the same on the MHD and the hybrid levels of a run with
+ * both.
  *
  * @tparam Model The physical model
  * @param model The physical model
@@ -126,43 +126,6 @@ using quantity_accessor_t
 
 
 /**
- * @brief The total magnetic field B0 + B1 of the MHD model, viewing B1 when there is no B0.
- *
- * @tparam Model The MHD model
- * @param model The MHD model, set on a patch
- * @param layout The layout of the patch
- * @param buffers Where the total components are computed when there is a B0
- * @param wanted The components to return
- * @return the wanted components of the total field, in the order given
- */
-template<typename Model>
-auto totalMagneticField(Model& model, typename Model::gridlayout_type const& layout,
-                        ComponentBuffers& buffers, std::initializer_list<core::Component> wanted)
-{
-    using Tagged   = tagged_component_t<Model>;
-    auto const& B1 = model.state.B1;
-
-    std::vector<Tagged> components;
-    for (auto const c : wanted)
-    {
-        auto const& B1c = B1.getComponent(c);
-        if (!model.externalFieldManager.state().isEnabled())
-        {
-            components.emplace_back(B1c);
-            continue;
-        }
-        auto const& B0c = model.externalFieldManager.state().B0().getComponent(c);
-        auto& buffer    = buffers.emplace_back(B1c.size());
-        auto& Bc        = components.emplace_back(B1c.name(), B1c.physicalQuantity(), buffer.data(),
-                                                  B1c.shape());
-        layout.evalOnGhostBox(
-            Bc, [&](auto const&... args) { Bc(args...) = B1c(args...) + B0c(args...); });
-    }
-    return components;
-}
-
-
-/**
  * @brief The total energy density of the MHD model, Etot1 plus the energy of B0 and of its
  * coupling with B1, viewing Etot1 when there is no B0.
  *
@@ -214,8 +177,8 @@ auto totalEnergyDensity(Model& model, typename Model::gridlayout_type const& lay
  * components.
  *
  * B, Bx, By and Bz for both models, plus rho (or density), rhoV (or momentum), rhoVx, rhoVy, rhoVz,
- * Etot, B1, B1x, B1y, B1z and Etot1 for the MHD model. For the MHD model, B and its components are
- * the total field B0 + B1 and Etot the total energy density, B1 and Etot1 the evolved ones.
+ * Etot, B1, B1x, B1y, B1z and Etot1 for the MHD model. B is the evolved field for both models, B1
+ * its other name in MHD. Etot is the total energy density, Etot1 the evolved one.
  *
  * @tparam Model The physical model
  * @return the list of (name, accessor) pairs
@@ -240,38 +203,17 @@ auto taggableQuantities()
                           Tagged{vecfield.getComponent(Component::Z)}};
     };
 
-    if constexpr (solver::is_hybrid_model_v<Model>)
-    {
-        return std::vector<std::pair<std::string, Accessor>>{
-            {"B", [](Model& model, Layout const&, Buffers&) { return all(magneticField(model)); }},
-            {"Bx", [](Model& model, Layout const&,
-                      Buffers&) { return one(magneticField(model), Component::X); }},
-            {"By", [](Model& model, Layout const&,
-                      Buffers&) { return one(magneticField(model), Component::Y); }},
-            {"Bz", [](Model& model, Layout const&, Buffers&) {
-                 return one(magneticField(model), Component::Z);
-             }}};
-    }
-    else
-    {
-        std::vector<std::pair<std::string, Accessor>> quantities{
-            {"B",
-             [](Model& model, Layout const& layout, Buffers& buffers) {
-                 return totalMagneticField(model, layout, buffers,
-                                           {Component::X, Component::Y, Component::Z});
-             }},
-            {"Bx",
-             [](Model& model, Layout const& layout, Buffers& buffers) {
-                 return totalMagneticField(model, layout, buffers, {Component::X});
-             }},
-            {"By",
-             [](Model& model, Layout const& layout, Buffers& buffers) {
-                 return totalMagneticField(model, layout, buffers, {Component::Y});
-             }},
-            {"Bz", [](Model& model, Layout const& layout, Buffers& buffers) {
-                 return totalMagneticField(model, layout, buffers, {Component::Z});
-             }}};
+    std::vector<std::pair<std::string, Accessor>> quantities{
+        {"B", [](Model& model, Layout const&, Buffers&) { return all(magneticField(model)); }},
+        {"Bx", [](Model& model, Layout const&,
+                  Buffers&) { return one(magneticField(model), Component::X); }},
+        {"By", [](Model& model, Layout const&,
+                  Buffers&) { return one(magneticField(model), Component::Y); }},
+        {"Bz", [](Model& model, Layout const&, Buffers&) {
+             return one(magneticField(model), Component::Z);
+         }}};
 
+    if constexpr (solver::is_mhd_model_v<Model>)
         quantities.insert(
             quantities.end(),
             {{"rho", [](Model& model, Layout const&, Buffers&) { return scalar(model.state.rho); }},
@@ -298,8 +240,7 @@ auto taggableQuantities()
              {"Etot1",
               [](Model& model, Layout const&, Buffers&) { return scalar(model.state.Etot1); }}});
 
-        return quantities;
-    }
+    return quantities;
 }
 
 

@@ -105,18 +105,18 @@ Giving `tagging` without `refinement="tagging"` is an error.
 
 | Name                      | Hybrid | MHD | Quantity                                                 |
 | ------------------------- | ------ | --- | -------------------------------------------------------- |
-| `B`                       | yes    | yes | magnetic field: B0 + B1 in MHD, B1 in hybrid             |
+| `B`                       | yes    | yes | magnetic field without the external field B0             |
 | `Bx`, `By`, `Bz`          | yes    | yes | one component of `B`                                     |
 | `rho` or `density`        | no     | yes | mass density                                             |
 | `rhoV` or `momentum`      | no     | yes | momentum density                                         |
 | `rhoVx`, `rhoVy`, `rhoVz` | no     | yes | one component of the momentum density                    |
 | `Etot`                    | no     | yes | total energy density, B0 included                        |
-| `B1`                      | no     | yes | magnetic field without the external field B0             |
+| `B1`                      | no     | yes | another name of `B`                                      |
 | `B1x`, `B1y`, `B1z`       | no     | yes | one component of `B1`                                    |
 | `Etot1`                   | no     | yes | energy density without the B0 terms, the one MHD evolves |
 
-Without an {doc}`external field </user_guide/external_field>`, `B` and `B1` are the same field, and
-so are `Etot` and `Etot1`.
+Without an {doc}`external field </user_guide/external_field>`, `B` is the total magnetic field, and
+`Etot` and `Etot1` are the same.
 
 The electric field, the current density, the velocities, the pressures and the hybrid ion densities
 are not available for tagging yet: they are rejected with an error.
