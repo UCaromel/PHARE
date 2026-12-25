@@ -13,6 +13,7 @@
 
 
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -404,8 +405,167 @@ public:
                              double const coef1, Targets const& targets, CellDep& cellDep,
                              Keep const& keep)
     {
+        if constexpr (CellDep::bufferedRows)
+            if (cellKernels_ and particles.csrValid())
+            {
+                pushEachDepositRows_<hyb::Backend>(particles, emFields, interpolator, layout, coef1,
+                                                   targets, cellDep, keep);
+                return;
+            }
         pushEachDepositCell_<hyb::Backend>(particles, emFields, interpolator, layout, coef1,
                                            targets, cellDep, keep);
+    }
+
+    /** pushEachDepositCell for a sorted array: the pushed lanes of a cell row are buffered, then
+     * deposited together (CellDeposit::depositRow). Lanes that left the row's cell are deposited
+     * one by one.
+     */
+    template<typename Backend, typename Particles, typename Targets, typename CellDep,
+             typename Keep>
+    [[gnu::noinline]] void
+    pushEachDepositRows_(Particles const& particles, Electromag const& emFields,
+                         Interpolator& interpolator, GridLayout const& layout, double const coef1,
+                         Targets const& targets, CellDep& cellDep, Keep const& keep)
+    {
+        using namespace hyb::xs;
+        using Particle_t = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
+
+        auto const fields = blockFields_(emFields, layout);
+        PushBlock block;
+        double weight[blockSize];
+        hyb::LanePtrs<dim> lanes;
+        for (std::size_t iDim = 0; iDim < dim; ++iDim)
+        {
+            lanes.delta[iDim] = block.delta[iDim];
+            lanes.cell[iDim]  = block.cell[iDim];
+        }
+        for (std::size_t c = 0; c < 3; ++c)
+            lanes.v[c] = block.v[c];
+        lanes.weight = weight;
+
+        // a particle of the block moves more than one cell: push() throws
+        auto scalarBlock = [&](std::size_t const idx, std::size_t const n) {
+            for (auto i = idx; i < idx + n; ++i)
+            {
+                Particle_t pushed = hyb::rawAt(particles, i);
+                push(pushed, emFields, interpolator, layout, coef1);
+                if (keep(pushed.iCell))
+                    interpolator.depositOn(pushed, targets, layout);
+            }
+        };
+        auto laneCell = [&](std::size_t const l) {
+            std::array<int, dim> cell;
+            for (std::size_t iDim = 0; iDim < dim; ++iDim)
+                cell[iDim] = block.cell[iDim][l];
+            return cell;
+        };
+        // the lanes in `block`, wherever they are
+        auto depositAnyCell = [&](std::size_t const n, std::array<int, dim> const& key) {
+            int mask[blockSize];
+            for (std::size_t l = 0; l < blockSize; ++l)
+                mask[l] = l < n and keep(laneCell(l));
+            cellDep.block(lanes, mask, key);
+        };
+
+        cellDep.begin(targets, fields.amrToLocal, /*withMargin=*/true);
+
+        typename CellDep::RowBlock row[CellDep::maxRowBlocks];
+        CellCache<nbrPointsSupport(Interpolator::interp_order)> cache;
+
+        auto pushRow = [&](std::array<int, dim> const& cell, std::size_t const first,
+                           std::size_t const last) {
+            bool const keepRow = keep(cell);
+            std::size_t nRow   = 0; // blocks waiting in `row`
+            cache.loaded       = false;
+            for (auto i = first; i < last; i += blockSize)
+            {
+                auto const n = std::min(blockSize, last - i);
+                bd delta[dim], v[3];
+                bi newCell[dim];
+                if (!pushCellLanes_<Interpolator>(particles, i, n, cell, cache, fields, coef1,
+                                                  delta, newCell, v, block.midCell)) [[unlikely]]
+                {
+                    scalarBlock(i, n);
+                    continue;
+                }
+
+                auto same = newCell[0] == bi(cell[0]);
+                for (std::size_t iDim = 1; iDim < dim; ++iDim)
+                    same = same & (newCell[iDim] == bi(cell[iDim]));
+                unsigned const live = (1u << n) - 1u;
+                unsigned const out  = ~static_cast<unsigned>(same.mask()) & live;
+
+                auto& lanesIn = row[nRow];
+                for (std::size_t l = 0; l < blockSize; ++l)
+                    lanesIn.weight[l] = l < n ? hyb::rawAt(particles, i + l).weight : 0.;
+
+                if (out != 0 or !keepRow) [[unlikely]]
+                {
+                    storeLanes_(block, delta, newCell, v);
+                    std::copy(lanesIn.weight, lanesIn.weight + blockSize, weight);
+                    // most lanes left, or a row outside the kept cells
+                    if (!keepRow or 2 * static_cast<std::size_t>(std::popcount(out)) > n)
+                    {
+                        depositAnyCell(n, cell);
+                        continue;
+                    }
+                    for (unsigned m = out; m != 0; m &= m - 1)
+                    {
+                        auto const l = static_cast<std::size_t>(std::countr_zero(m));
+                        if (keep(laneCell(l)))
+                            cellDep.laneScalar(lanes, l);
+                        lanesIn.weight[l] = 0.;
+                    }
+                }
+
+                for (std::size_t iDim = 0; iDim < dim; ++iDim)
+                    st(lanesIn.delta[iDim], delta[iDim]);
+                for (std::size_t c = 0; c < 3; ++c)
+                    st(lanesIn.v[c], v[c]);
+                if (++nRow == CellDep::maxRowBlocks)
+                {
+                    cellDep.depositRow(cell, row, nRow);
+                    nRow = 0;
+                }
+            }
+            if (nRow != 0)
+                cellDep.depositRow(cell, row, nRow);
+        };
+
+        auto const& csr       = particles.csr();
+        int const* const ends = particles.rowEnds();
+        auto const& box       = particles.box();
+        std::array<int, dim> cell; // AMR cell of row k
+        for (std::size_t iDim = 0; iDim < dim; ++iDim)
+            cell[iDim] = box.lower[iDim];
+        for (int k = 0; k < particles.nbrCells(); ++k)
+        {
+            if (csr[k] != ends[k])
+                pushRow(cell, static_cast<std::size_t>(csr[k]), static_cast<std::size_t>(ends[k]));
+            for (int d = static_cast<int>(dim) - 1; d >= 0; --d)
+            {
+                if (++cell[d] <= box.upper[d])
+                    break;
+                cell[d] = box.lower[d];
+            }
+        }
+
+        // particles appended after the sort
+        auto const end = hyb::rawSize(particles);
+        for (auto i = particles.csrPrefix(); i < end; i += blockSize)
+        {
+            auto const n = std::min(blockSize, end - i);
+            if (!pushBlock_<Interpolator, Backend>(particles, i, n, fields, coef1, block))
+                [[unlikely]]
+            {
+                scalarBlock(i, n);
+                continue;
+            }
+            for (std::size_t l = 0; l < blockSize; ++l)
+                weight[l] = hyb::rawAt(particles, i + std::min(l, n - 1)).weight;
+            depositAnyCell(n, laneCell(0));
+        }
+        cellDep.end();
     }
 
     template<typename Backend, typename Particles, typename Targets, typename CellDep,
