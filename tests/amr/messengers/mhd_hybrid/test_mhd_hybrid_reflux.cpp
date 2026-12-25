@@ -176,19 +176,19 @@ TEST(MHDHybridReflux, FluxesQuadraticInTimeSumToTheTrapezoidRule)
 }
 
 
-// per cell of level 0, rho, rhoV and Etot
+// per cell of level 0, rho, rhoV and Etot1
 std::map<Index, std::array<double, 5>> level0State(CoupledSimulator& sim)
 {
     auto& mhd = *sim.getMHDModel();
     auto& s   = mhd.state;
     std::map<Index, std::array<double, 5>> cells;
     for (auto& patch :
-         mhd.resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(0), s.rho, s.rhoV, s.Etot))
+         mhd.resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(0), s.rho, s.rhoV, s.Etot1))
     {
         auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
         layout.domain_amr_lcl_idx(s.rho, [&](auto const& amr, auto const& l) {
             cells[{amr[0], amr[1]}] = {s.rho(l), s.rhoV(components[0])(l), s.rhoV(components[1])(l),
-                                       s.rhoV(components[2])(l), s.Etot(l)};
+                                       s.rhoV(components[2])(l), s.Etot1(l)};
         });
     }
     return cells;
@@ -262,7 +262,7 @@ std::map<std::array<int, 3>, double> faces(CoupledSimulator& sim, int const ln)
         }
     };
     if (ln == 0)
-        collect(*sim.getMHDModel()->resourcesManager, sim.getMHDModel()->state.B,
+        collect(*sim.getMHDModel()->resourcesManager, sim.getMHDModel()->state.B1,
                 [](auto& p) { return PHARE::amr::layoutFromPatch<MHDLayout>(p); });
     else
         collect(*sim.getHybridModel()->resourcesManager, sim.getHybridModel()->state.electromag.B,
@@ -401,30 +401,30 @@ void stampMHDStep(CoupledSimulator& sim, double const t0, double const t1)
     auto& rm  = *mhd.resourcesManager;
     auto& s   = mhd.state;
     MHDField rhoOld{MHDMessengerT::rhoOldName, MQ::Scalar::rho};
-    MHDField EtotOld{MHDMessengerT::EtotOldName, MQ::Scalar::Etot};
+    MHDField EtotOld{MHDMessengerT::EtotOldName, MQ::Scalar::Etot1};
     MHDVecField rhoVOld{MHDMessengerT::rhoVOldName, MQ::Vector::rhoV};
-    MHDVecField BOld{MHDMessengerT::BOldName, MQ::Vector::B};
-    for (auto& patch : rm.enumerate(*sim.hierarchy->getPatchLevel(0), s.rho, s.rhoV, s.Etot, s.B,
+    MHDVecField BOld{MHDMessengerT::BOldName, MQ::Vector::B1};
+    for (auto& patch : rm.enumerate(*sim.hierarchy->getPatchLevel(0), s.rho, s.rhoV, s.Etot1, s.B1,
                                     rhoOld, rhoVOld, EtotOld, BOld))
     {
         auto const copy = [](auto const& src, auto& dst) {
             std::copy(src.data(), src.data() + src.size(), dst.data());
         };
         copy(s.rho, rhoOld);
-        copy(s.Etot, EtotOld);
+        copy(s.Etot1, EtotOld);
         for (auto const c : components)
         {
             copy(s.rhoV(c), rhoVOld(c));
-            copy(s.B(c), BOld(c));
+            copy(s.B1(c), BOld(c));
         }
         rm.setTime(rhoOld, *patch, t0);
         rm.setTime(EtotOld, *patch, t0);
         rm.setTime(rhoVOld, *patch, t0);
         rm.setTime(BOld, *patch, t0);
         rm.setTime(s.rho, *patch, t1);
-        rm.setTime(s.Etot, *patch, t1);
+        rm.setTime(s.Etot1, *patch, t1);
         rm.setTime(s.rhoV, *patch, t1);
-        rm.setTime(s.B, *patch, t1);
+        rm.setTime(s.B1, *patch, t1);
     }
 }
 
@@ -651,7 +651,7 @@ TEST(MHDHybridReflux, PoyntingFluxOfFieldsLinearInSpaceIsExBAtTheFaceCentres)
 /*
  * Sign and centring: for a uniform state and its ideal E = -V x B, the Poynting flux the hybrid
  * level hands back through a face of normal d is the Poynting part of the MHD energy flux along
- * d (MHDEquations: (Etot + P + B^2 / 2) V_d - B_d V.B, less the fluid part
+ * d (MHDEquations, less the fluid part
  * (rho V^2 / 2 + gamma P / (gamma - 1)) V_d), the flux of level 0 on the other side of the
  * border.
  */
@@ -709,12 +709,12 @@ TEST(MHDHybridIonMoments, LevelGhostsAreThoseOfTheMirrorLinearInSpaceAndTime)
 
     // the MHD state at the end of a step, the mirrors made from it
     auto& s = mhd.state;
-    for (auto& patch : mhd.resourcesManager->enumerate(level0, s.rho, s.rhoV, s.Etot, s.B))
+    for (auto& patch : mhd.resourcesManager->enumerate(level0, s.rho, s.rhoV, s.Etot1, s.B1))
     {
         mhd.resourcesManager->setTime(s.rho, *patch, t0 + dt);
         mhd.resourcesManager->setTime(s.rhoV, *patch, t0 + dt);
-        mhd.resourcesManager->setTime(s.Etot, *patch, t0 + dt);
-        mhd.resourcesManager->setTime(s.B, *patch, t0 + dt);
+        mhd.resourcesManager->setTime(s.Etot1, *patch, t0 + dt);
+        mhd.resourcesManager->setTime(s.B1, *patch, t0 + dt);
     }
     strategy.firstStep(hyb, level1, t0, t0, t0 + dt);
 

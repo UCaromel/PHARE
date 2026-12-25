@@ -164,9 +164,9 @@ void setMHDStep(CoupledSimulator& sim, double const t0, double const t1, double 
 {
     auto& model = *sim.getMHDModel();
     auto& rm    = *model.resourcesManager;
-    auto& B     = model.state.B;
+    auto& B     = model.state.B1;
     MHDVecField Bold{PHARE::amr::MHDMessenger<MHDModel>::BOldName,
-                     PHARE::core::MHDQuantity::Vector::B};
+                     PHARE::core::MHDQuantity::Vector::B1};
 
     for (auto& patch : rm.enumerate(*sim.hierarchy->getPatchLevel(0), B, Bold))
     {
@@ -197,11 +197,11 @@ void stampMHDState(CoupledSimulator& sim, double const t1)
     auto& model = *sim.getMHDModel();
     auto& rm    = *model.resourcesManager;
     auto& s     = model.state;
-    for (auto& patch : rm.enumerate(*sim.hierarchy->getPatchLevel(0), s.rho, s.rhoV, s.Etot))
+    for (auto& patch : rm.enumerate(*sim.hierarchy->getPatchLevel(0), s.rho, s.rhoV, s.Etot1))
     {
         rm.setTime(s.rho, *patch, t1);
         rm.setTime(s.rhoV, *patch, t1);
-        rm.setTime(s.Etot, *patch, t1);
+        rm.setTime(s.Etot1, *patch, t1);
     }
 }
 
@@ -257,7 +257,7 @@ GhostValues refinedFromLevel0(CoupledSimulator& sim, double const time)
     auto& rm      = *mhd.resourcesManager;
     auto& hyb     = *sim.getHybridModel();
     auto& level1  = *sim.hierarchy->getPatchLevel(1);
-    auto& B       = mhd.state.B;
+    auto& B       = mhd.state.B1;
     auto& hybB    = hyb.state.electromag.B;
     auto const id = *rm.getID(B.name());
 
@@ -303,7 +303,7 @@ TEST(MHDHybridMessenger, BLevelGhostsAreLinearInTimeBetweenTheMHDStates)
     double const dt   = sim.timeStep();
     double const t1   = t0 + dt;
     auto& mhd         = *sim.getMHDModel();
-    auto& B           = mhd.state.B;
+    auto& B           = mhd.state.B1;
     auto& rm          = *mhd.resourcesManager;
     auto const ghosts = HybridLayout::options.field_ghost_width;
 
@@ -311,7 +311,7 @@ TEST(MHDHybridMessenger, BLevelGhostsAreLinearInTimeBetweenTheMHDStates)
     stampMHDState(sim, t1);
 
     MHDVecField Bold{PHARE::amr::MHDMessenger<MHDModel>::BOldName,
-                     PHARE::core::MHDQuantity::Vector::B};
+                     PHARE::core::MHDQuantity::Vector::B1};
     std::vector<GhostValues> coupledAt;
     for (double const alpha : {0., 0.5, 1.})
     {
@@ -447,9 +447,9 @@ TEST(MHDHybridMessenger, RegridKeepsTheParticlesOfTheCellsTheLevelHad)
     {
         auto& model = *sim.getMHDModel();
         auto& rm    = *model.resourcesManager;
-        auto& B     = model.state.B;
+        auto& B     = model.state.B1;
         MHDVecField Bold{PHARE::amr::MHDMessenger<MHDModel>::BOldName,
-                         PHARE::core::MHDQuantity::Vector::B};
+                         PHARE::core::MHDQuantity::Vector::B1};
         for (auto& patch : rm.enumerate(*hierarchy.getPatchLevel(0), B, Bold))
         {
             auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);

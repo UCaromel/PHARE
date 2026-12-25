@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # The first hybrid level of a run with MHD on level 0 gets its B and its particles from the MHD
-# state refined onto it: B copied, particles made in each cell from rho, rhoV, Etot and B.
+# state refined onto it: B copied, particles made in each cell from rho, rhoV, Etot1 and B1.
 
 import unittest
 

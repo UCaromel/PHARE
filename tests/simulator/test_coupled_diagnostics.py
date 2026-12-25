@@ -192,7 +192,7 @@ class CoupledDiagnosticsTest(unittest.TestCase):
         ):
             for patch in state:
                 self.assertSame(rho, 0, "rho", patch["rho"])
-                self.assertSame(Etot, 0, "Etot", patch["Etot"])
+                self.assertSame(Etot, 0, "Etot", patch["Etot1"])
                 for c in "xyz":
                     self.assertSame(rhoV, 0, "rhoV_" + c, patch["rhoV" + c])
                     self.assertSame(B, 0, "EM_B_" + c, patch["B" + c])

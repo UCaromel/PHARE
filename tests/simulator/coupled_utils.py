@@ -159,7 +159,8 @@ cell_centered = ("dual", "dual")
 
 
 def mhd_state(dw, level):
-    """per patch (in the order of the patches), the MHD state as PatchArrays"""
+    """per patch (in the order of the patches), the MHD state as PatchArrays. "Bx", "By", "Bz" are
+    the evolved field, the total one without an external field"""
     st = dw.getMHDState(level)
 
     def name(match):
@@ -167,7 +168,7 @@ def mhd_state(dw, level):
 
     names = {
         "rho": (name(lambda k: k.endswith("rho")), cell_centered),
-        "Etot": (name(lambda k: k.endswith("Etot")), cell_centered),
+        "Etot1": (name(lambda k: k.endswith("Etot1")), cell_centered),
     }
     for c in "xyz":
         names["rhoV" + c] = (
@@ -205,7 +206,7 @@ def cell_state(patch, i, j, pops):
             patch["Bz"].at(i, j),
         ]
     )
-    P = (gamma - 1) * (patch["Etot"].at(i, j) - 0.5 * rho * V @ V - 0.5 * B @ B)
+    P = (gamma - 1) * (patch["Etot1"].at(i, j) - 0.5 * rho * V @ V - 0.5 * B @ B)
     mbar = sum(pop["fraction"] * pop["mass"] for pop in pops.values())
     n = rho / mbar
     ne = n * sum(pop["fraction"] * pop["charge"] for pop in pops.values())

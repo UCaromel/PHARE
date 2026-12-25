@@ -159,10 +159,10 @@ void setMHDStep(CoupledSimulator& sim, double const t0, double const t1, double 
     auto& model = *sim.getMHDModel();
     auto& rm    = *model.resourcesManager;
     auto& s     = model.state;
-    MHDVecField Bold{MHDMessengerT::BOldName, PHARE::core::MHDQuantity::Vector::B};
-    auto& B = s.B;
+    MHDVecField Bold{MHDMessengerT::BOldName, PHARE::core::MHDQuantity::Vector::B1};
+    auto& B = s.B1;
 
-    for (auto& patch : rm.enumerate(*level(sim, 0), B, Bold, s.rho, s.rhoV, s.Etot))
+    for (auto& patch : rm.enumerate(*level(sim, 0), B, Bold, s.rho, s.rhoV, s.Etot1))
     {
         auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
         double const dx = layout.meshSize()[0], dy = layout.meshSize()[1];
@@ -184,7 +184,7 @@ void setMHDStep(CoupledSimulator& sim, double const t0, double const t1, double 
         rm.setTime(B, *patch, t1);
         rm.setTime(s.rho, *patch, t1);
         rm.setTime(s.rhoV, *patch, t1);
-        rm.setTime(s.Etot, *patch, t1);
+        rm.setTime(s.Etot1, *patch, t1);
     }
 }
 
@@ -252,7 +252,7 @@ double maxDiff(NodeValues const& a, NodeValues const& b)
 void refineMHDB(CoupledSimulator& sim, int const ln, double const time)
 {
     auto& mhd     = *sim.getMHDModel();
-    auto const id = *mhd.resourcesManager->getID(mhd.state.B.name());
+    auto const id = *mhd.resourcesManager->getID(mhd.state.B1.name());
     PHARE::amr::MagneticRefinePatchStrategy<MHDVecFieldData, MHDModel::boundary_manager_type>
         strategy{*mhd.boundaryManager};
     strategy.registerIDs(id);
@@ -286,8 +286,8 @@ void setLevel1BFromMHD(CoupledSimulator& sim, HybVecField& target, double const 
     auto& mhd   = *sim.getMHDModel();
     auto& mhdRM = *mhd.resourcesManager;
     auto& hybRM = *sim.getHybridModel()->resourcesManager;
-    MHDVecField Bold{MHDMessengerT::BOldName, PHARE::core::MHDQuantity::Vector::B};
-    auto& B           = mhd.state.B;
+    MHDVecField Bold{MHDMessengerT::BOldName, PHARE::core::MHDQuantity::Vector::B1};
+    auto& B           = mhd.state.B1;
     auto const savedB = save(mhdRM, *level(sim, 0), B);
     setLerp(mhdRM, *level(sim, 0), B, Bold, savedB, alpha);
     refineMHDB(sim, 1, time);
@@ -318,11 +318,11 @@ NodeValues referenceB(CoupledSimulator& sim, double const alpha, double const ti
     auto& mhd     = *sim.getMHDModel();
     auto& mhdRM   = *mhd.resourcesManager;
     auto& hyb     = *sim.getHybridModel();
-    auto& B       = mhd.state.B;
+    auto& B       = mhd.state.B1;
     auto& hybB    = hyb.state.electromag.B;
     auto& l2      = *level(sim, 2);
     auto const id = *mhdRM.getID(B.name());
-    MHDVecField Bold{MHDMessengerT::BOldName, PHARE::core::MHDQuantity::Vector::B};
+    MHDVecField Bold{MHDMessengerT::BOldName, PHARE::core::MHDQuantity::Vector::B1};
 
     auto const savedB = save(mhdRM, *level(sim, 0), B);
     setLerp(mhdRM, *level(sim, 0), B, Bold, savedB, alpha);
@@ -838,9 +838,9 @@ TEST(MHDHybridThreeLevels, TwoCoarseStepsLeaveLevel2FiniteAndTheDataWhereItBelon
     // level 1: the shadow, and what it hands back to level 0: the MHD solver's flux sums and E
     // sum, and the messenger's own fluxes and cell moments
     auto const level1Ids = allocated(sim, 1, mhdIds);
-    std::set<int> const shadow{idOf(mhdRM, mhd.state.rho.name()),
-                               idOf(mhdRM, mhd.state.rhoV.name()),
-                               idOf(mhdRM, mhd.state.Etot.name()), idOf(mhdRM, mhd.state.B.name())};
+    std::set<int> const shadow{
+        idOf(mhdRM, mhd.state.rho.name()), idOf(mhdRM, mhd.state.rhoV.name()),
+        idOf(mhdRM, mhd.state.Etot1.name()), idOf(mhdRM, mhd.state.B1.name())};
     for (auto const id : shadow)
         EXPECT_TRUE(level1Ids.contains(id)) << names({id});
     auto const handedBack = [](std::string const& name) {
@@ -1188,7 +1188,7 @@ TEST(MHDHybridThreeLevels, NextStepFillsLevel1FromTheCorrectedLevel0)
     auto& l0        = *level(sim, 0);
     double const t0 = sim.currentTime();
     double const t1 = t0 + sim.timeStep();
-    MHDVecField BOld{MHDMessengerT::BOldName, PHARE::core::MHDQuantity::Vector::B};
+    MHDVecField BOld{MHDMessengerT::BOldName, PHARE::core::MHDQuantity::Vector::B1};
     HybVecField startE{PHARE::amr::HybridSubstepStartNames::E,
                        PHARE::core::HybridQuantity::Vector::E};
     HybVecField startB{PHARE::amr::HybridSubstepStartNames::B,
@@ -1213,7 +1213,7 @@ TEST(MHDHybridThreeLevels, NextStepFillsLevel1FromTheCorrectedLevel0)
 
     sim.advance();
     auto const corrected  = level1Refill(sim, t1);
-    auto const correctedB = saveAll(mhdRM, l0, mhd.state.B);
+    auto const correctedB = saveAll(mhdRM, l0, mhd.state.B1);
     auto const endMirrorB = saveAll(hybRM, l0, hyb.state.electromag.B);
     auto const endMirrorE = saveAll(hybRM, l0, hyb.state.electromag.E);
     ASSERT_FALSE(stale.first.empty());
@@ -1396,15 +1396,16 @@ std::map<std::string, std::size_t> nonFinite(CoupledSimulator& sim)
 
     auto& mhd = *sim.getMHDModel();
     auto& m   = mhd.state;
-    for (auto& patch : mhd.resourcesManager->enumerate(*level(sim, 0), m.rho, m.rhoV, m.Etot, m.B))
+    for (auto& patch :
+         mhd.resourcesManager->enumerate(*level(sim, 0), m.rho, m.rhoV, m.Etot1, m.B1))
     {
         auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
         count("level 0 rho", layout, m.rho, true);
-        count("level 0 Etot", layout, m.Etot, true);
+        count("level 0 Etot1", layout, m.Etot1, true);
         for (auto const c : components)
         {
             count("level 0 rhoV", layout, m.rhoV(c), true);
-            count("level 0 B", layout, m.B(c), true);
+            count("level 0 B1", layout, m.B1(c), true);
         }
     }
     return bad;
@@ -1453,17 +1454,17 @@ TEST(MHDHybridThreeLevels, HandBackRefillsLevel0ForTheNextStepNoStaleRead)
             setNaN(hybRM, l0, resource);
         });
         stateBefore = {saveAll(mhdRM, l0, m.rho), saveAll(mhdRM, l0, m.rhoV),
-                       saveAll(mhdRM, l0, m.Etot), saveAll(mhdRM, l0, m.B)};
+                       saveAll(mhdRM, l0, m.Etot1), saveAll(mhdRM, l0, m.B1)};
         setGhostsNaN(mhdRM, l0, m.rho, mhdLayoutOf);
         setGhostsNaN(mhdRM, l0, m.rhoV, mhdLayoutOf);
-        setGhostsNaN(mhdRM, l0, m.Etot, mhdLayoutOf);
-        setGhostsNaN(mhdRM, l0, m.B, mhdLayoutOf);
+        setGhostsNaN(mhdRM, l0, m.Etot1, mhdLayoutOf);
+        setGhostsNaN(mhdRM, l0, m.B1, mhdLayoutOf);
     });
     sim.advance();
     ASSERT_FALSE(mirrorBefore.empty());
 
     std::array<Saved, 4> const stateAfter{saveAll(mhdRM, l0, m.rho), saveAll(mhdRM, l0, m.rhoV),
-                                          saveAll(mhdRM, l0, m.Etot), saveAll(mhdRM, l0, m.B)};
+                                          saveAll(mhdRM, l0, m.Etot1), saveAll(mhdRM, l0, m.B1)};
     for (std::size_t k = 0; k < 4; ++k)
         EXPECT_EQ(lostValues(stateBefore[k], stateAfter[k]), 0u) << "MHD state " << k;
     for (std::string const name : {"B", "E", "J", "Ji", "pressure term", "charge flux",

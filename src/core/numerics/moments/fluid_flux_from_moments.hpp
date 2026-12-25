@@ -22,7 +22,7 @@ struct HybridFluidPoint
     double ne    = 0;                     //!< electron density, sum_s q_s n_s
     double nHall = 0; //!< density under the Hall current (HallDensity), ne above its floor
     std::array<double, 3> chargeFlux{};   //!< sum_s q_s F_s
-    std::array<double, 3> B{};
+    std::array<double, 3> B1{};           //!< the evolved magnetic field
     std::array<double, 3> J{};
     double Pe = 0; //!< electron pressure at ne
 };
@@ -38,9 +38,9 @@ constexpr std::size_t symmetricIndex(std::size_t const i, std::size_t const j)
 
 /**
  * @brief The fluxes, through a surface of normal direction d, of the mass, momentum and total
- * energy of the MHD model (Etot = rho u^2 / 2 + P / (gamma - 1) + B^2 / 2, P the total
- * pressure), term by term. The Poynting flux of the total energy is not here (poyntingFlux): it
- * is built with the electric field that advanced B.
+ * energy of the MHD model (Etot1 = rho u^2 / 2 + P / (gamma - 1) + B1^2 / 2, P the total
+ * pressure), term by term, without an external field. The Poynting flux of the total energy is not
+ * here (poyntingFlux): it is built with the electric field that advanced B1.
  */
 struct FluidFluxTerms
 {
@@ -48,7 +48,7 @@ struct FluidFluxTerms
     std::array<double, 3> momentumBulk{};             //!< rho u_d u_j
     std::array<double, 3> momentumIonPressure{};      //!< ion pressure tensor P_dj
     std::array<double, 3> momentumElectronPressure{}; //!< Pe delta_dj
-    std::array<double, 3> momentumMagnetic{};         //!< B^2/2 delta_dj - B_d B_j
+    std::array<double, 3> momentumMagnetic{};         //!< B1^2/2 delta_dj - B1_d B1_j
     double energyKinetic          = 0;                //!< rho u^2 / 2 u_d
     double energyIonEnthalpy      = 0;                //!< (P.u)_d + Pi / (gamma - 1) u_d
     double energyElectronEnthalpy = 0;                //!< gamma / (gamma - 1) Pe ue_d
@@ -74,7 +74,7 @@ struct FluidFluxTerms
  * With u = massFlux / rho the ion bulk velocity and P = momentumFlux - rho u u the ion pressure
  * tensor, of scalar pressure Pi = tr(P) / 3:
  * - mass: massFlux_d, the deposited flux;
- * - momentum: momentumFlux_dj (= rho u_d u_j + P_dj) + Pe delta_dj + B^2/2 delta_dj - B_d B_j,
+ * - momentum: momentumFlux_dj (= rho u_d u_j + P_dj) + Pe delta_dj + B1^2/2 delta_dj - B1_d B1_j,
  *   the magnetic stress in the form of the MHD flux (MHDEquations);
  * - energy: rho u^2 / 2 u_d + (P.u)_d + Pi / (gamma - 1) u_d + gamma / (gamma - 1) Pe ue_d,
  *   plus the Poynting flux (poyntingFlux).
@@ -106,7 +106,7 @@ FluidFluxTerms fluidFluxFromMoments(HybridFluidPoint const& p, double const gamm
                 = p.momentumFlux[symmetricIndex(i, j)] - p.massFlux[i] * p.massFlux[j] / p.rho;
     double const Pi
         = (P[symmetricIndex(0, 0)] + P[symmetricIndex(1, 1)] + P[symmetricIndex(2, 2)]) / 3.;
-    double const B2 = p.B[0] * p.B[0] + p.B[1] * p.B[1] + p.B[2] * p.B[2];
+    double const B2 = p.B1[0] * p.B1[0] + p.B1[1] * p.B1[1] + p.B1[2] * p.B1[2];
     double const u2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
 
     f.mass       = p.massFlux[d];
@@ -117,7 +117,7 @@ FluidFluxTerms fluidFluxFromMoments(HybridFluidPoint const& p, double const gamm
         f.momentumBulk[j]             = p.massFlux[d] * p.massFlux[j] / p.rho;
         f.momentumIonPressure[j]      = P[symmetricIndex(d, j)];
         f.momentumElectronPressure[j] = p.Pe * delta;
-        f.momentumMagnetic[j]         = 0.5 * B2 * delta - p.B[d] * p.B[j];
+        f.momentumMagnetic[j]         = 0.5 * B2 * delta - p.B1[d] * p.B1[j];
         Pdotu += P[symmetricIndex(d, j)] * u[j];
     }
 

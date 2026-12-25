@@ -74,7 +74,7 @@ struct SpawnPopulation
  * @brief The fluid state of one fine cell turned into ion populations: number density
  * n = rho / sum_s(f_s m_s), population s carrying f_s n, all with the bulk velocity rhoV / rho and
  * the temperature T = Pi / n, where Pi = P - Pe is the ion pressure, P the pressure of the MHD
- * total energy and Pe the hybrid electron closure at the electron density sum_s(q_s f_s n).
+ * energy Etot1 and Pe the hybrid electron closure at the electron density sum_s(q_s f_s n).
  */
 struct SpawnCellState
 {
@@ -87,8 +87,8 @@ struct SpawnCellState
 /**
  * @brief Makes the particles of the first hybrid level from the MHD state refined onto it.
  *
- * It is the last strategy of the schedules that refine the MHD conserved state (rho, rhoV, Etot,
- * B) onto the first hybrid level. SAMRAI calls postprocessRefine once per fill box, after every
+ * It is the last strategy of the schedules that refine the MHD conserved state (rho, rhoV, Etot1,
+ * B1) onto the first hybrid level. SAMRAI calls postprocessRefine once per fill box, after every
  * item of the schedule has been refined over that box, so the hook reads the refined state of
  * the cells it makes particles in. Which particles are made depends on the target set before
  * the fill:
@@ -132,7 +132,7 @@ class MHDHybridSpawnPatchStrategy : public SAMRAI::xfer::RefinePatchStrategy
 public:
     struct ShadowNames
     {
-        std::string rho, rhoV, Etot, B;
+        std::string rho, rhoV, Etot1, B1;
     };
 
     MHDHybridSpawnPatchStrategy(std::shared_ptr<MHDResMan> mhdResourcesManager,
@@ -144,8 +144,8 @@ public:
         , hybRM_{std::move(hybridResourcesManager)}
         , rho_{shadow.rho, core::MHDQuantity::Scalar::rho}
         , rhoV_{shadow.rhoV, core::MHDQuantity::Vector::rhoV}
-        , Etot_{shadow.Etot, core::MHDQuantity::Scalar::Etot}
-        , B_{shadow.B, core::MHDQuantity::Vector::B}
+        , Etot1_{shadow.Etot1, core::MHDQuantity::Scalar::Etot1}
+        , B1_{shadow.B1, core::MHDQuantity::Vector::B1}
         , gamma_{gamma}
         , electronPressure_{std::move(electronPressure)}
         , populations_{std::move(populations)}
@@ -216,12 +216,12 @@ public:
 
     //! the per cell conversion, see SpawnCellState
     SpawnCellState cellState(double const rho, std::array<double, 3> const& rhoV,
-                             std::array<double, 3> const& B, double const Etot) const
+                             std::array<double, 3> const& B1, double const Etot1) const
     {
         SpawnCellState s;
         s.n  = rho / meanMass_;
         s.V  = {rhoV[0] / rho, rhoV[1] / rho, rhoV[2] / rho};
-        s.P  = core::eosEtotToP(gamma_, rho, s.V[0], s.V[1], s.V[2], B[0], B[1], B[2], Etot);
+        s.P  = core::eosEtot1ToP(gamma_, rho, s.V[0], s.V[1], s.V[2], B1[0], B1[1], B1[2], Etot1);
         s.Pe = electronPressure_(chargePerNumber_ * s.n);
         s.Pi = s.P - s.Pe;
         s.T  = s.Pi / s.n;
@@ -274,7 +274,7 @@ public:
             levelGhosts = &it->second;
         }
 
-        auto const mhdOnPatch = mhdRM_->setOnPatch(fine, rho_, rhoV_, Etot_, B_);
+        auto const mhdOnPatch = mhdRM_->setOnPatch(fine, rho_, rhoV_, Etot1_, B1_);
         auto const hybOnPatch = hybRM_->setOnPatch(fine, *ions_);
         auto const layout     = layoutFromPatch<MHDLayout>(fine);
 
@@ -299,12 +299,12 @@ private:
         std::array<double, 3> const rhoV{rhoV_(core::Component::X)(index),
                                          rhoV_(core::Component::Y)(index),
                                          rhoV_(core::Component::Z)(index)};
-        std::array<double, 3> const B{
-            MHDLayout::template project<Scalar::Bx, Scalar::rho>(B_(core::Component::X), index),
-            MHDLayout::template project<Scalar::By, Scalar::rho>(B_(core::Component::Y), index),
-            MHDLayout::template project<Scalar::Bz, Scalar::rho>(B_(core::Component::Z), index)};
+        std::array<double, 3> const B1{
+            MHDLayout::template project<Scalar::Bx, Scalar::rho>(B1_(core::Component::X), index),
+            MHDLayout::template project<Scalar::By, Scalar::rho>(B1_(core::Component::Y), index),
+            MHDLayout::template project<Scalar::Bz, Scalar::rho>(B1_(core::Component::Z), index)};
 
-        auto const state = cellState(rho, rhoV, B, Etot_(index));
+        auto const state = cellState(rho, rhoV, B1, Etot1_(index));
         if (!(rho > 0) or !(state.Pi > 0))
             stopCoupledRun(invalidCell_(level, cell, rho, state));
 
@@ -339,7 +339,7 @@ private:
     // see setRecursionFrameTarget
     void spawnInFrame_(SAMRAI::hier::Patch& fine, SAMRAI::hier::Box const& fine_box)
     {
-        auto const mhdOnPatch = mhdRM_->setOnPatch(fine, rho_, rhoV_, Etot_, B_);
+        auto const mhdOnPatch = mhdRM_->setOnPatch(fine, rho_, rhoV_, Etot1_, B1_);
         auto const layout     = layoutFromPatch<MHDLayout>(fine);
         auto const cells      = phare_box_from<dimension>(fine_box) * domainClip_;
         if (!cells)
@@ -406,8 +406,8 @@ private:
 
     MHDField rho_;
     MHDVecField rhoV_;
-    MHDField Etot_;
-    MHDVecField B_;
+    MHDField Etot1_;
+    MHDVecField B1_;
 
     double gamma_;
     ElectronClosed electronPressure_;

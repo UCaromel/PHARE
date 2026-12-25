@@ -116,7 +116,7 @@ struct Patch
         , fluid{{dx, dx}, nCells, {0., 0.}}
         , rho{"rho", MHDQuantity::Scalar::rho, fluid.allocSize(MHDQuantity::Scalar::rho)}
         , rhoV{"rhoV", fluid, MHDQuantity::Vector::rhoV}
-        , Bf{"Bf", fluid, MHDQuantity::Vector::B}
+        , Bf{"Bf", fluid, MHDQuantity::Vector::B1}
         , Bh{"Bh", hybrid, HybridQuantity::Vector::B}
         , Jh{"Jh", hybrid, HybridQuantity::Vector::J}
         , ne{"ne", HybridQuantity::Scalar::rho, hybrid.allocSize(HybridQuantity::Scalar::rho)}

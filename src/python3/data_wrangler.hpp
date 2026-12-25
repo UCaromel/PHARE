@@ -51,7 +51,7 @@ public:
     }
 
     /**
-     * @brief The MHD conserved state (rho, rhoV, Etot, B components, ghosts included) of the
+     * @brief The MHD conserved state (rho, rhoV, Etot1, B1 components, ghosts included) of the
      * patches of level lvl, for tests of runs with both models: on the MHD levels, and on the
      * first hybrid level, which holds the state refined from the MHD level below it.
      */
@@ -69,14 +69,14 @@ public:
             };
             auto visit = [&](Layout& layout, std::string patchID, std::size_t /*iLevel*/) {
                 add(s.rho, layout, patchID);
-                add(s.Etot, layout, patchID);
+                add(s.Etot1, layout, patchID);
                 for (auto const& field : s.rhoV)
                     add(field, layout, patchID);
-                for (auto const& field : s.B)
+                for (auto const& field : s.B1)
                     add(field, layout, patchID);
             };
             amr::visitLevel<Layout>(*hierarchy_->getPatchLevel(lvl), *model.resourcesManager, visit,
-                                    s.rho, s.Etot, s.rhoV, s.B);
+                                    s.rho, s.Etot1, s.rhoV, s.B1);
         }
         return state;
     }

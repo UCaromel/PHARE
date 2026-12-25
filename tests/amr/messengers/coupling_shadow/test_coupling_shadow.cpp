@@ -377,10 +377,10 @@ Ids const& idsFor()
         using HFieldVar = FieldVariable<typename T::HLayout, typename T::HGrid>;
         using PartVar   = ParticlesVariable<typename T::ParticleArray, T::interp_order>;
         Ids r;
-        r.mB    = reg(std::make_shared<MVecVar>(p + "mhd_B", MHDQuantity::Vector::B));
+        r.mB    = reg(std::make_shared<MVecVar>(p + "mhd_B1", MHDQuantity::Vector::B1));
         r.mRho  = reg(std::make_shared<MFieldVar>(p + "mhd_rho", MHDQuantity::Scalar::rho));
         r.mRhoV = reg(std::make_shared<MVecVar>(p + "mhd_rhoV", MHDQuantity::Vector::rhoV));
-        r.mEtot = reg(std::make_shared<MFieldVar>(p + "mhd_Etot", MHDQuantity::Scalar::Etot));
+        r.mEtot = reg(std::make_shared<MFieldVar>(p + "mhd_Etot1", MHDQuantity::Scalar::Etot1));
         r.hB    = reg(std::make_shared<HVecVar>(p + "hyb_B", HybridQuantity::Vector::B));
         r.hE    = reg(std::make_shared<HVecVar>(p + "hyb_E", HybridQuantity::Vector::E));
         r.hRho  = reg(std::make_shared<HFieldVar>(p + "hyb_rho", HybridQuantity::Scalar::rho));
@@ -418,10 +418,15 @@ double affine(int q, double x, double y)
 template<typename Qty>
 double analytic(Qty qty, double x, double y, double dx, double dy)
 {
-    using S = std::decay_t<Qty>;
-    if (qty == S::Bx)
+    using S   = std::decay_t<Qty>;
+    bool isBx = false, isBy = false;
+    if constexpr (std::is_same_v<S, MHDQuantity::Scalar>)
+        isBx = qty == S::B1x, isBy = qty == S::B1y;
+    else
+        isBx = qty == S::Bx, isBy = qty == S::By;
+    if (isBx)
         return (potentialA(x, y + dy / 2) - potentialA(x, y - dy / 2)) / dy;
-    if (qty == S::By)
+    if (isBy)
         return -(potentialA(x + dx / 2, y) - potentialA(x - dx / 2, y)) / dx;
     return affine(static_cast<int>(qty), x, y);
 }

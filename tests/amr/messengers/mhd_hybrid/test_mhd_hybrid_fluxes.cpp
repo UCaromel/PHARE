@@ -400,8 +400,8 @@ struct CellState
 {
     double rho;
     std::array<double, 3> rhoV;
-    double Etot;
-    std::array<double, 3> B; // cell centred
+    double Etot1;
+    std::array<double, 3> B1; // cell centred
 };
 
 // the MHD state of the cells of level 0 the level 1 box covers
@@ -412,7 +412,7 @@ std::map<Node, CellState> coveredCells(CoupledSimulator& sim)
     using MQ  = PHARE::core::MHDQuantity::Scalar;
     std::map<Node, CellState> cells;
     for (auto& patch : mhd.resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(0), s.rho,
-                                                       s.rhoV, s.Etot, s.B))
+                                                       s.rhoV, s.Etot1, s.B1))
     {
         auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
         layout.domain_amr_lcl_idx(s.rho, [&](auto const& amr, auto const& l) {
@@ -422,10 +422,10 @@ std::map<Node, CellState> coveredCells(CoupledSimulator& sim)
             cells[{amr[0], amr[1]}]
                 = {s.rho(l),
                    {s.rhoV(components[0])(l), s.rhoV(components[1])(l), s.rhoV(components[2])(l)},
-                   s.Etot(l),
-                   {MHDLayout::project<MQ::Bx, MQ::rho>(s.B(components[0]), i),
-                    MHDLayout::project<MQ::By, MQ::rho>(s.B(components[1]), i),
-                    MHDLayout::project<MQ::Bz, MQ::rho>(s.B(components[2]), i)}};
+                   s.Etot1(l),
+                   {MHDLayout::project<MQ::Bx, MQ::rho>(s.B1(components[0]), i),
+                    MHDLayout::project<MQ::By, MQ::rho>(s.B1(components[1]), i),
+                    MHDLayout::project<MQ::Bz, MQ::rho>(s.B1(components[2]), i)}};
         });
     }
     return cells;
@@ -465,24 +465,24 @@ TEST(MHDHybridFluxes, CoveredCellsTakeTheCoarsenedMomentsAndTheRoundTripGivesBac
             double const traceM = m[5] + m[8] + m[10];
             double const G2     = m[2] * m[2] + m[3] * m[3] + m[4] * m[4];
             double const Pi     = (traceM - G2 / m[0]) / 3.;
-            double const Etot
-                = PHARE::core::eosPToEtot(gamma, m[0], m[2] / m[0], m[3] / m[0], m[4] / m[0],
-                                          state.B[0], state.B[1], state.B[2], Pi + Te * m[1]);
-            maxRelative = std::max(maxRelative, relative(state.Etot, Etot));
+            double const Etot1
+                = PHARE::core::eosPToEtot1(gamma, m[0], m[2] / m[0], m[3] / m[0], m[4] / m[0],
+                                           state.B1[0], state.B1[1], state.B1[2], Pi + Te * m[1]);
+            maxRelative = std::max(maxRelative, relative(state.Etot1, Etot1));
 
             // the round trip
             auto const& was = before.at(cell);
             errors["rho"].push_back(state.rho - was.rho);
             for (std::size_t c = 0; c < 3; ++c)
                 errors[std::string{"rhoV "} + "xyz"[c]].push_back(state.rhoV[c] - was.rhoV[c]);
-            errors["Etot"].push_back(state.Etot - was.Etot);
+            errors["Etot1"].push_back(state.Etot1 - was.Etot1);
         }
         EXPECT_LT(maxRelative, 1e-13) << "ppc " << ppc;
 
         for (auto const& [quantity, e] : errors)
         {
             auto const stats   = statsOf(e, (hi - lo + 1) / 2); // a batch per row of cells
-            double const scale = quantity == "Etot" ? P0 : rho0;
+            double const scale = quantity == "Etot1" ? P0 : rho0;
             csv() << "roundtrip,-," << quantity << "," << ppc << "," << stats.rms << ","
                   << stats.mean << "," << stats.sigma << "," << scale << "\n";
             EXPECT_LT(std::abs(stats.mean), 4 * stats.sigma)

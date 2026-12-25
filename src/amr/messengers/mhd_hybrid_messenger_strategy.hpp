@@ -186,9 +186,10 @@ namespace amr
     /**
      * @brief Messenger between the last MHD level and the first hybrid level.
      *
-     * The first hybrid level carries a copy of the MHD conserved state (rho, rhoV, Etot, B, the
+     * The first hybrid level carries a copy of the MHD conserved state (rho, rhoV, Etot1, B1, the
      * MHD model's own patch data), the "shadow", filled from the MHD level below by the
-     * schedules and operators MHD level pairs use. From it:
+     * schedules and operators MHD level pairs use. Both models evolve B1, the magnetic field
+     * without the external field: the B of the hybrid model and "B" below are B1. From the shadow:
      * - the hybrid B, same staggering as the MHD B, is copied from the shadow B: everywhere when
      *   the level is made, where the level is new at regrid, and on the level ghost nodes at each
      *   fill, the shadow ghosts being interpolated linearly in time between the MHD level's state
@@ -233,7 +234,7 @@ namespace amr
      *   hybrid level, integrated in time by the trapezoid rule over the substeps; the Poynting
      *   flux, built with the E of each substep, by the midpoint rule. On the border of the
      *   level the ion part is, by default, that of the particles crossing it (BoundaryFlux);
-     * - covered cells: rho, rhoV and Etot from the coarsened deposited moments
+     * - covered cells: rho, rhoV and Etot1 from the coarsened deposited moments
      *   (coarsenStateOntoMHD_).
      */
     template<typename MHDModel, typename HybridModel>
@@ -304,8 +305,8 @@ namespace amr
             , electrons_{hybridModel.state.electrons}
             , rho_{mhdModel.state.rho.name(), core::MHDQuantity::Scalar::rho}
             , rhoV_{mhdModel.state.rhoV.name(), core::MHDQuantity::Vector::rhoV}
-            , Etot_{mhdModel.state.Etot.name(), core::MHDQuantity::Scalar::Etot}
-            , B_{mhdModel.state.B.name(), core::MHDQuantity::Vector::B}
+            , Etot1_{mhdModel.state.Etot1.name(), core::MHDQuantity::Scalar::Etot1}
+            , B1_{mhdModel.state.B1.name(), core::MHDQuantity::Vector::B1}
             , modelB_{hybridModel.state.electromag.B.name(), core::HybridQuantity::Vector::B}
             , modelE_{hybridModel.state.electromag.E.name(), core::HybridQuantity::Vector::E}
             , modelChargeDensity_{hybridModel.state.ions.chargeDensity().name(),
@@ -329,8 +330,8 @@ namespace amr
             auto const& electrons = hybridModel.state.electrons;
             spawn_                = std::make_shared<SpawnStrategy>(
                 mhdRM_, hybRM_,
-                typename SpawnStrategy::ShadowNames{rho_.name(), rhoV_.name(), Etot_.name(),
-                                                    B_.name()},
+                typename SpawnStrategy::ShadowNames{rho_.name(), rhoV_.name(), Etot1_.name(),
+                                                    B1_.name()},
                 mhdModel.gamma_, [&electrons](double const ne) { return electrons.pressureAt(ne); },
                 spawnPopulations_(hybridModel.state.ions));
             particleSource_ = std::make_shared<RecursionFrameSpawn>(*this);
@@ -375,8 +376,8 @@ namespace amr
             hybRM_->allocate(diagnosticsTensor_, patch, allocateTime);
             mhdRM_->allocate(rho_, patch, allocateTime);
             mhdRM_->allocate(rhoV_, patch, allocateTime);
-            mhdRM_->allocate(Etot_, patch, allocateTime);
-            mhdRM_->allocate(B_, patch, allocateTime);
+            mhdRM_->allocate(Etot1_, patch, allocateTime);
+            mhdRM_->allocate(B1_, patch, allocateTime);
 
             for (auto* field : {&depRho_, &depNe_})
                 hybRM_->allocate(*field, patch, allocateTime);
@@ -730,8 +731,8 @@ namespace amr
                               SpawnSet::levelGhostNew, newCoarserTime, /*transient=*/false);
 
             auto& mhdLevel = *mhdLevel_(levelHierarchy_(level));
-            computeMirror_(mhdLevel, rhoOld_, rhoVOld_, BOld_, mirrorAtStart_(), prevCoarserTime);
-            computeMirror_(mhdLevel, rho_, rhoV_, B_, mirrorAtEnd_(), newCoarserTime);
+            computeMirror_(mhdLevel, rhoOld_, rhoVOld_, B1Old_, mirrorAtStart_(), prevCoarserTime);
+            computeMirror_(mhdLevel, rho_, rhoV_, B1_, mirrorAtEnd_(), newCoarserTime);
 
             beforePushCoarseTime_ = prevCoarserTime;
             afterPushCoarseTime_  = newCoarserTime;
@@ -816,7 +817,7 @@ namespace amr
             coarsenStateOntoMHD_(model, level, mhdLevel, time);
 
             mhdMessenger_->fillStateGhosts(mhdState_, mhdLevel, time);
-            computeMirror_(mhdLevel, rho_, rhoV_, B_, mirrorAtEnd_(), time);
+            computeMirror_(mhdLevel, rho_, rhoV_, B1_, mirrorAtEnd_(), time);
             copyMomentMirrorToStart_(mhdLevel, time);
 
             // What the hybrid level holds at `time` from the MHD state before it was corrected,
@@ -1096,21 +1097,21 @@ namespace amr
         // which reads B after the divergence-preserving touch-up
         std::shared_ptr<CompositeRefinePatchStrategy> makeShadowStrategy_() const
         {
-            auto const [rhoId, rhoVId, EtotId, BId]
-                = mhdRM_->getIDsList(rho_.name(), rhoV_.name(), Etot_.name(), B_.name());
+            auto const [rhoId, rhoVId, Etot1Id, B1Id]
+                = mhdRM_->getIDsList(rho_.name(), rhoV_.name(), Etot1_.name(), B1_.name());
 
             auto magStrat = std::make_shared<MHDMagneticStrategy>(*mhdBoundaryManager_);
-            magStrat->registerIDs(BId);
+            magStrat->registerIDs(B1Id);
             auto rhoStrat = std::make_shared<MHDFieldStrategy>(*mhdBoundaryManager_);
             rhoStrat->registerIDs(rhoId);
             auto rhoVStrat = std::make_shared<MHDVecFieldStrategy>(*mhdBoundaryManager_);
             rhoVStrat->registerIDs(rhoVId);
-            auto EtotStrat = std::make_shared<MHDFieldStrategy>(*mhdBoundaryManager_);
-            EtotStrat->registerIDs(EtotId);
+            auto Etot1Strat = std::make_shared<MHDFieldStrategy>(*mhdBoundaryManager_);
+            Etot1Strat->registerIDs(Etot1Id);
 
             return std::make_shared<CompositeRefinePatchStrategy>(
                 std::vector<CompositeRefinePatchStrategy::strategy_ptr>{
-                    magStrat, rhoStrat, rhoVStrat, EtotStrat, spawn_});
+                    magStrat, rhoStrat, rhoVStrat, Etot1Strat, spawn_});
         }
 
 
@@ -1121,21 +1122,21 @@ namespace amr
             auto const strategy = makeShadowStrategy_();
 
             shadowInitRefiners_.addRefiner(
-                B_.name(),
-                {{.dst         = B_.name(),
-                  .src         = B_.name(),
+                B1_.name(),
+                {{.dst         = B1_.name(),
+                  .src         = B1_.name(),
                   .refineOp    = mhdBRefineOp_,
                   .fillPattern = overwriteInteriorMHDTFfillPattern_},
                  {.dst = rho_.name(), .src = rho_.name(), .refineOp = mhdFieldRefineOp_},
                  {.dst = rhoV_.name(), .src = rhoV_.name(), .refineOp = mhdVecFieldRefineOp_},
-                 {.dst = Etot_.name(), .src = Etot_.name(), .refineOp = mhdFieldRefineOp_}},
+                 {.dst = Etot1_.name(), .src = Etot1_.name(), .refineOp = mhdFieldRefineOp_}},
                 strategy);
 
-            shadowGhostRefiners_.addRefiner(B_.name(),
-                                            {{.dst         = B_.name(),
-                                              .src         = B_.name(),
+            shadowGhostRefiners_.addRefiner(B1_.name(),
+                                            {{.dst         = B1_.name(),
+                                              .src         = B1_.name(),
                                               .told        = MHDMessenger<MHDModel>::BOldName,
-                                              .tnew        = B_.name(),
+                                              .tnew        = B1_.name(),
                                               .refineOp    = mhdBRefineOp_,
                                               .timeOp      = mhdVecFieldTimeOp_,
                                               .fillPattern = nonOverwriteInteriorMHDTFfillPattern_},
@@ -1153,10 +1154,10 @@ namespace amr
                                               .refineOp    = mhdVecFieldRefineOp_,
                                               .timeOp      = mhdVecFieldTimeOp_,
                                               .fillPattern = nonOverwriteInteriorMHDTFfillPattern_},
-                                             {.dst         = Etot_.name(),
-                                              .src         = Etot_.name(),
+                                             {.dst         = Etot1_.name(),
+                                              .src         = Etot1_.name(),
                                               .told        = MHDMessenger<MHDModel>::EtotOldName,
-                                              .tnew        = Etot_.name(),
+                                              .tnew        = Etot1_.name(),
                                               .refineOp    = mhdFieldRefineOp_,
                                               .timeOp      = mhdFieldTimeOp_,
                                               .fillPattern = nonOverwriteMHDFieldFillPattern_}},
@@ -1310,7 +1311,7 @@ namespace amr
             if (transient)
                 shadowGhostRefiners_.fillTransient(hierarchy, hierarchy->getPatchLevel(ln), time);
             else
-                shadowGhostRefiners_.fillByKey(B_.name(), ln, time);
+                shadowGhostRefiners_.fillByKey(B1_.name(), ln, time);
         }
 
 
@@ -1345,20 +1346,20 @@ namespace amr
         void fillShadowGhosts_(level_t const& level, VecFieldT& hybridB, double const fillTime)
         {
             prepareShadowGhostFill_(level, hybridB);
-            shadowGhostRefiners_.fillByKey(B_.name(), level.getLevelNumber(), fillTime);
+            shadowGhostRefiners_.fillByKey(B1_.name(), level.getLevelNumber(), fillTime);
         }
 
         // the NaN shadow ghosts are those the fill refines (see setNaNsOnFieldGhosts_)
         void prepareShadowGhostFill_(level_t const& level, VecFieldT& hybridB)
         {
             copyHybridBToShadow_(level, hybridB);
-            for (auto& patch : mhdRM_->enumerate(level, rho_, rhoV_, Etot_, B_))
+            for (auto& patch : mhdRM_->enumerate(level, rho_, rhoV_, Etot1_, B1_))
             {
                 setNaNsOnFieldGhosts_<MHDLayout>(rho_);
-                setNaNsOnFieldGhosts_<MHDLayout>(Etot_);
+                setNaNsOnFieldGhosts_<MHDLayout>(Etot1_);
                 for (auto& component : rhoV_)
                     setNaNsOnFieldGhosts_<MHDLayout>(component);
-                for (auto& component : B_)
+                for (auto& component : B1_)
                     setNaNsOnFieldGhosts_<MHDLayout>(component);
             }
         }
@@ -1369,13 +1370,13 @@ namespace amr
         {
             for (auto& patch : hybRM_->enumerate(level, hybridB))
             {
-                auto const onPatch   = mhdRM_->setOnPatch(*patch, B_);
+                auto const onPatch   = mhdRM_->setOnPatch(*patch, B1_);
                 auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
                 auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
                 for (auto const component : components_)
                 {
                     auto& dst       = hybridB(component);
-                    auto const& src = B_(component);
+                    auto const& src = B1_(component);
                     hybLayout.ghost_amr_lcl_idx(dst, [&](auto const& amr, auto const& local) {
                         if (!onlyNaN or std::isnan(dst(local)))
                             dst(local) = src(mhdLayout.AMRToLocal(amr));
@@ -1389,13 +1390,13 @@ namespace amr
         {
             for (auto& patch : hybRM_->enumerate(level, hybridB))
             {
-                auto const onPatch   = mhdRM_->setOnPatch(*patch, B_);
+                auto const onPatch   = mhdRM_->setOnPatch(*patch, B1_);
                 auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
                 auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
                 for (auto const component : components_)
                 {
                     auto const& src = hybridB(component);
-                    auto& dst       = B_(component);
+                    auto& dst       = B1_(component);
                     hybLayout.domain_amr_lcl_idx(src, [&](auto const& amr, auto const& local) {
                         dst(mhdLayout.AMRToLocal(amr)) = src(local);
                     });
@@ -1429,14 +1430,14 @@ namespace amr
         Mirror mirrorAtEnd_() { return {modelB_, modelE_, modelChargeDensity_, modelChargeFlux_}; }
 
         /**
-         * @brief The mirror of the MHD state (rho, rhoV, B) of the MHD level, stamped at `time`,
-         * on each of its patches: B := the MHD B on the hybrid ghost box, charge density and
+         * @brief The mirror of the MHD state (rho, rhoV, B1) of the MHD level, stamped at `time`,
+         * on each of its patches: B := the MHD B1 on the hybrid ghost box, charge density and
          * flux := those of the fluid on the domain grown by one node, E := the hybrid Ohm's law on
          * the state. The mirror, its scratch and the empty particle arrays are allocated on the
          * level's patches the first time (and on the new patches of a regridded level).
          * An error stops every rank (stopCoupledRun): the ranks fill schedules right after.
          */
-        void computeMirror_(level_t& mhdLevel, MHDField& rho, MHDVecField& rhoV, MHDVecField& B,
+        void computeMirror_(level_t& mhdLevel, MHDField& rho, MHDVecField& rhoV, MHDVecField& B1,
                             Mirror mirror, double const time)
         {
             PHARE_LOG_SCOPE(3, "MHDHybridMessengerStrategy::computeMirror_");
@@ -1463,12 +1464,12 @@ namespace amr
                      hybRM_->enumerate(mhdLevel, mirror.B, mirror.E, mirror.chargeDensity,
                                        mirror.chargeFlux, mirrorJ_, mirrorJi_, mirrorPressureTerm_))
                 {
-                    auto const onPatch   = mhdRM_->setOnPatch(*patch, rho, rhoV, B);
+                    auto const onPatch   = mhdRM_->setOnPatch(*patch, rho, rhoV, B1);
                     auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
                     auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
                     MHDLevelOhm{hybLayout, mhdLayout, spawn_->chargePerMass(), hybridOhm_,
                                 electrons_.hallDensity()}(
-                        rho, rhoV, B, mirror.B, mirrorJ_, mirror.chargeDensity, mirror.chargeFlux,
+                        rho, rhoV, B1, mirror.B, mirrorJ_, mirror.chargeDensity, mirror.chargeFlux,
                         mirrorJi_, mirrorPressureTerm_, pressureTerm, mirror.E);
                     hybRM_->setTime(mirror.B, *patch, time);
                     hybRM_->setTime(mirror.E, *patch, time);
@@ -1487,8 +1488,8 @@ namespace amr
         // interpolated in time
         void computeMirrorNow_(level_t& mhdLevel, double const time)
         {
-            computeMirror_(mhdLevel, rho_, rhoV_, B_, mirrorAtStart_(), time);
-            computeMirror_(mhdLevel, rho_, rhoV_, B_, mirrorAtEnd_(), time);
+            computeMirror_(mhdLevel, rho_, rhoV_, B1_, mirrorAtStart_(), time);
+            computeMirror_(mhdLevel, rho_, rhoV_, B1_, mirrorAtEnd_(), time);
         }
 
         // The charge density and flux of the mirror at the start of the step := those at its end,
@@ -1570,15 +1571,15 @@ namespace amr
             void registerSources(SAMRAI::xfer::RefineAlgorithm& algorithm) const override
             {
                 auto& m                                 = messenger_;
-                auto const [rhoId, rhoVId, EtotId, BId] = m.mhdRM_->getIDsList(
-                    m.rho_.name(), m.rhoV_.name(), m.Etot_.name(), m.B_.name());
-                algorithm.registerRefine(BId, BId, BId, m.mhdBRefineOp_,
+                auto const [rhoId, rhoVId, Etot1Id, B1Id] = m.mhdRM_->getIDsList(
+                    m.rho_.name(), m.rhoV_.name(), m.Etot1_.name(), m.B1_.name());
+                algorithm.registerRefine(B1Id, B1Id, B1Id, m.mhdBRefineOp_,
                                          m.nonOverwriteInteriorMHDTFfillPattern_);
                 algorithm.registerRefine(rhoId, rhoId, rhoId, m.mhdFieldRefineOp_,
                                          m.nonOverwriteMHDFieldFillPattern_);
                 algorithm.registerRefine(rhoVId, rhoVId, rhoVId, m.mhdVecFieldRefineOp_,
                                          m.nonOverwriteInteriorMHDTFfillPattern_);
-                algorithm.registerRefine(EtotId, EtotId, EtotId, m.mhdFieldRefineOp_,
+                algorithm.registerRefine(Etot1Id, Etot1Id, Etot1Id, m.mhdFieldRefineOp_,
                                          m.nonOverwriteMHDFieldFillPattern_);
             }
 
@@ -2076,11 +2077,12 @@ namespace amr
                         auto const Mx  = toFace3_<HQ::Vx, HQ::Vy, HQ::Vz, d>(depMomentumX_, i);
                         auto const My  = toFace3_<HQ::Vx, HQ::Vy, HQ::Vz, d>(depMomentumY_, i);
                         p.momentumFlux = {Mx[0], Mx[1], Mx[2], My[0], My[1], My[2]};
-                        p.B            = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B, i);
+                        p.B1           = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B, i);
                         p.J            = toFace3_<HQ::Jx, HQ::Jy, HQ::Jz, d>(depJ_, i);
                         p.Pe           = electrons_.pressureAt(p.ne);
                         p.nHall        = electrons_.hallDensity()(
-                            p.ne, std::sqrt(p.B[0] * p.B[0] + p.B[1] * p.B[1] + p.B[2] * p.B[2]));
+                            p.ne,
+                            std::sqrt(p.B1[0] * p.B1[0] + p.B1[1] * p.B1[1] + p.B1[2] * p.B1[2]));
                         fn(*patch, direction, amr, local, p);
                     });
                 });
@@ -2250,7 +2252,7 @@ namespace amr
         }
 
 
-        // the energy flux sums += weight (E x (B_start + B_end) / 2), E the E the hybrid Faraday
+        // the energy flux sums += weight (E x (B1_start + B1_end) / 2), E the E the hybrid Faraday
         // law of the substep applied
         void addPoyntingFlux_(HybridModel& model, level_t& level, double const weight)
         {
@@ -2269,10 +2271,11 @@ namespace amr
                     mhdLayout.domain_amr_lcl_idx(Etot, [&](auto const& amr, auto const& local) {
                         auto const i  = hybLayout.AMRToLocal(amr).template as<std::size_t>();
                         auto const e  = toFace3_<HQ::Ex, HQ::Ey, HQ::Ez, d>(E, i);
-                        auto const b0 = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(substepStartB_, i);
-                        auto const b1 = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B, i);
-                        std::array<double, 3> const b{0.5 * (b0[0] + b1[0]), 0.5 * (b0[1] + b1[1]),
-                                                      0.5 * (b0[2] + b1[2])};
+                        auto const start = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(substepStartB_, i);
+                        auto const end   = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B, i);
+                        std::array<double, 3> const b{0.5 * (start[0] + end[0]),
+                                                      0.5 * (start[1] + end[1]),
+                                                      0.5 * (start[2] + end[2])};
                         Etot(local) += weight * core::poyntingFlux<d>(e, b);
                     });
                 });
@@ -2321,10 +2324,10 @@ namespace amr
          * `time`. The deposited moments (depositFluidMoments_) are averaged over each cell of
          * the hybrid level (the mean of its corner nodes) then over the hybrid cells of each MHD
          * cell, which gives, in the covered MHD cells, rho, rhoV = sum_s m_s F_s, the momentum
-         * flux tensor M and the electron density ne. Then, as the MHD model defines Etot from
-         * primitive quantities (core::eosPToEtot, B the mean of the face values of the MHD
-         * level, B under the hybrid level being the coarsened hybrid B after the reflux),
-         * Etot = rhoV^2 / (2 rho) + (Pi + Pe(ne)) / (gamma - 1) + B^2 / 2, with
+         * flux tensor M and the electron density ne. Then, as the MHD model defines Etot1 from
+         * primitive quantities (core::eosPToEtot1, B1 the mean of the face values of the MHD
+         * level, B1 under the hybrid level being the coarsened hybrid one after the reflux),
+         * Etot1 = rhoV^2 / (2 rho) + (Pi + Pe(ne)) / (gamma - 1) + B1^2 / 2, with
          * Pi = tr(M - rhoV rhoV / rho) / 3 the ion pressure.
          */
         void coarsenStateOntoMHD_(HybridModel& model, level_t& level, level_t& mhdLevel,
@@ -2372,7 +2375,7 @@ namespace amr
 
             for (auto& patch :
                  mhdRM_->enumerate(mhdLevel, cellRho_, cellNe_, cellMassFlux_, cellMomentumX_,
-                                   cellMomentumY_, rho_, rhoV_, Etot_, B_))
+                                   cellMomentumY_, rho_, rhoV_, Etot1_, B1_))
             {
                 auto const layout = layoutFromPatch<MHDLayout>(*patch);
                 layout.domain_amr_lcl_idx(cellRho_, [&](auto const& /*amr*/, auto const& lcl) {
@@ -2388,18 +2391,18 @@ namespace amr
                                           + cellMomentumY_(components_[2])(lcl);
                     double const Pi = (traceM - (G[0] * G[0] + G[1] * G[1] + G[2] * G[2]) / r) / 3.;
                     double const Pe = electrons_.pressureAt(cellNe_(lcl));
-                    auto const bx
-                        = MHDLayout::template project<MQ::Bx, MQ::rho>(B_(components_[0]), index);
-                    auto const by
-                        = MHDLayout::template project<MQ::By, MQ::rho>(B_(components_[1]), index);
-                    auto const bz
-                        = MHDLayout::template project<MQ::Bz, MQ::rho>(B_(components_[2]), index);
+                    auto const b1x
+                        = MHDLayout::template project<MQ::Bx, MQ::rho>(B1_(components_[0]), index);
+                    auto const b1y
+                        = MHDLayout::template project<MQ::By, MQ::rho>(B1_(components_[1]), index);
+                    auto const b1z
+                        = MHDLayout::template project<MQ::Bz, MQ::rho>(B1_(components_[2]), index);
 
                     rho_(lcl) = r;
                     for (std::size_t c = 0; c < 3; ++c)
                         rhoV_(components_[c])(lcl) = G[c];
-                    Etot_(lcl) = core::eosPToEtot(gamma_, r, G[0] / r, G[1] / r, G[2] / r, bx, by,
-                                                  bz, Pi + Pe);
+                    Etot1_(lcl) = core::eosPToEtot1(gamma_, r, G[0] / r, G[1] / r, G[2] / r, b1x,
+                                                    b1y, b1z, Pi + Pe);
                 });
             }
         }
@@ -2427,13 +2430,13 @@ namespace amr
         // the shadow: views of the MHD model's conserved state, allocated on this level
         MHDField rho_;
         MHDVecField rhoV_;
-        MHDField Etot_;
-        MHDVecField B_;
+        MHDField Etot1_;
+        MHDVecField B1_;
 
         // the MHD state at the start of the step of the MHD level (MHDMessenger::prepareStep)
         MHDField rhoOld_{MHDMessengerT::rhoOldName, core::MHDQuantity::Scalar::rho};
         MHDVecField rhoVOld_{MHDMessengerT::rhoVOldName, core::MHDQuantity::Vector::rhoV};
-        MHDVecField BOld_{MHDMessengerT::BOldName, core::MHDQuantity::Vector::B};
+        MHDVecField B1Old_{MHDMessengerT::BOldName, core::MHDQuantity::Vector::B1};
 
         // the fields at the substep start, for a finer hybrid level
         VecFieldT substepStartB_{HybridSubstepStartNames::B, core::HybridQuantity::Vector::B};
