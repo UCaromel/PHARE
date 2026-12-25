@@ -17,6 +17,9 @@
 #include "initializer/data_provider.hpp"
 
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <concepts>
 #include <memory>
 #include <utility>
@@ -430,7 +433,7 @@ void IonUpdater<Ions, Electromag, GridLayout>::updateAndDepositAll_(Ions& ions, 
  * patch from outside the level or left the level from it. Its position and velocity before the
  * push are those the Boris push started from: the half step position is x^{n+1} - dt/2 v^{n+1},
  * v^n follows from v^{n+1} and the fields there (borisVelocityBefore), x^n = x^{n+1/2} - dt/2
- * v^n, all to round-off.
+ * v^n, all to round-off. em must hold the fields that pushed the particle.
  */
 template<typename Ions, typename Electromag, typename GridLayout>
 template<typename Boxing_t>
@@ -447,8 +450,11 @@ void IonUpdater<Ions, Electromag, GridLayout>::countCrossing_(
     {
         after[d]          = particle.iCell[d] + particle.delta[d];
         half[d]           = after[d] - 0.5 * dt_ * particle.v[d] / dl[d];
-        auto cell         = std::floor(half[d]);
-        halfStep.iCell[d] = static_cast<int>(cell);
+        // round-off may put a particle at the edge of the ghost box in the cell beyond it, where
+        // the gather would read out of the field
+        auto const cell   = std::clamp(static_cast<int>(std::floor(half[d])),
+                                       boxing.ghostBox.lower[d], boxing.ghostBox.upper[d]);
+        halfStep.iCell[d] = cell;
         halfStep.delta[d] = half[d] - cell;
     }
     auto const [E, B]  = interpolator_(halfStep, em, layout);
