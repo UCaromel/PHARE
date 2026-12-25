@@ -25,6 +25,8 @@ import warnings
 
 import numpy as np
 
+from .simulation import is_coupled
+
 stability_boundary = 2.0
 stability_budget = 1.0
 
@@ -55,6 +57,18 @@ def _cell_centers_by_plane(sim):
         yield (np.full(nbr_points, x), *in_plane)
 
 
+def _charge_density(sim, *positions):
+    """Of the ions, in the initial state."""
+    initial_state = sim.model.model_dict
+    populations = [initial_state[name] for name in sim.model.populations]
+    if is_coupled(sim.model_options):  # made from the MHD mass density, by number fractions
+        charge, mass = (
+            sum(pop["fraction"] * pop[key] for pop in populations) for key in ("charge", "mass")
+        )
+        return charge / mass * initial_state["density"](*positions)
+    return sum(pop["charge"] * pop["density"](*positions) for pop in populations)
+
+
 def _hyper_resistivity_factor(sim, *positions):
     """|B|/(n + 0.1) + 1, of the 'spatial' mode, in the initial state. B is the total field."""
     initial_state = sim.model.model_dict
@@ -62,8 +76,7 @@ def _hyper_resistivity_factor(sim, *positions):
     if sim.external_field is not None:
         B0 = sim.external_field.field(*positions)
         B = [evolved + external for evolved, external in zip(B, B0)]
-    populations = [initial_state[name] for name in sim.model.populations]
-    n = sum(pop["charge"] * pop["density"](*positions) for pop in populations)
+    n = _charge_density(sim, *positions)
     return np.sqrt(sum(component**2 for component in B)) / (n + 0.1) + 1
 
 

@@ -1007,6 +1007,23 @@ class TestCoupledSimulation(unittest.TestCase):
             ph.ElectronModel(closure="isothermal", Te=0.1, hall_limiter=True)
         ph.ElectronModel(closure="isothermal", Te=0.1, density_floor=0.02)
 
+    def test_dissipation_check_reads_the_density_of_the_mhd_state(self):
+        """the 'spatial' hyper-resistivity scales with |B| / (n + 0.1) + 1"""
+        from pyphare.pharein.hybrid_time_step import dissipation_number_range
+
+        sim = self.simulation(hyper_resistivity=0.01, hyper_mode="spatial")
+        ph.MHDModel(
+            density=lambda x, y: np.where(x < 10, 0.4, 1.9),
+            bx=0.6,
+            by=0.0,
+            bz=0.8,
+            protons={"fraction": 0.75},
+            heavy={"charge": 4, "mass": 4, "fraction": 0.25},
+        )
+        S = 2 * 4 / 0.5**2
+        expected = [0.001 * 0.01 * S**2 * (1 / (n + 0.1) + 1) for n in (1.9, 0.4)]
+        np.testing.assert_allclose(dissipation_number_range(sim), expected, rtol=1e-12)
+
     def test_one_charge_per_unit_mass(self):
         # sum_s f_s q_s / sum_s f_s m_s = (0.75 + 0.25 * 2) / (0.75 + 0.25 * 4) != 1
         alphas = {"charge": 2, "mass": 4, "fraction": 0.25}
