@@ -4,6 +4,7 @@
 #include "core/def.hpp"
 #include "core/logger.hpp"
 #include "core/data/ndarray/ndarray_vector.hpp"
+#include "core/models/external_field_updater_defs.hpp"
 #include "core/models/quantities/mhd_quantities.hpp"
 #include "core/numerics/ampere/ampere.hpp"
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
@@ -157,8 +158,8 @@ namespace amr
             refuseIf(!cppdict::get_value(simulation, "algo/fv_method/hall", false),
                      "the MHD levels of a run with both models must solve Hall MHD (hall = true), "
                      "ideal MHD below a hybrid level is not supported");
-            refuseIf(simulation.contains("external_field"),
-                     "an external magnetic field is not supported with both models");
+            if (simulation.contains("external_field"))
+                refuseUnsupportedExternalField_(simulation["external_field"]);
             refuseIf(simulation.contains("planet"), "a planet is not supported with both models");
             for (std::string const direction : {"x", "y", "z"})
                 refuseIf(!cppdict::get_value(simulation, "grid/periodicities/" + direction, true),
@@ -167,6 +168,18 @@ namespace amr
             refuseIf(cppdict::get_value(simulation, "electrons/hall_limiter_coefficient", 0.) > 0.,
                      "the Hall limiter is not supported with both models");
             refuseIf(anyIonSource_(simulation), "an ion source is not supported with both models");
+        }
+
+        static void
+        refuseUnsupportedExternalField_(PHARE::initializer::PHAREDict const& externalField)
+        {
+            if (cppdict::get_value(externalField, "is_time_dependent", false))
+                throw std::runtime_error("MHD-hybrid coupling: the external field must be static, "
+                                         "the hybrid solver has no dB0/dt term");
+            if (externalField["type"].template to<int>()
+                == static_cast<int>(core::ExternalFieldUpdaterType::Dipole))
+                throw std::runtime_error("MHD-hybrid coupling: a dipole is not periodic, a run "
+                                         "with both models is, in every direction");
         }
 
         static bool anyIonSource_(PHARE::initializer::PHAREDict const& simulation)
@@ -189,7 +202,9 @@ namespace amr
      * The first hybrid level carries a copy of the MHD conserved state (rho, rhoV, Etot1, B1, the
      * MHD model's own patch data), the "shadow", filled from the MHD level below by the
      * schedules and operators MHD level pairs use. Both models evolve B1, the magnetic field
-     * without the external field: the B of the hybrid model and "B" below are B1. From the shadow:
+     * without the external field B0: the B of the hybrid model and "B" below are B1. B0 is never
+     * exchanged: each model computes its own on its levels, and what is evaluated on a level takes
+     * the B0 of that level. From the shadow:
      * - the hybrid B, same staggering as the MHD B, is copied from the shadow B: everywhere when
      *   the level is made, where the level is new at regrid, and on the level ghost nodes at each
      *   fill, the shadow ghosts being interpolated linearly in time between the MHD level's state
@@ -202,9 +217,9 @@ namespace amr
      *   in the hybrid form (the "mirror"): the hybrid Ohm's law, with the resistive and
      *   hyper-resistive terms of the hybrid levels, evaluated on its state (OhmFromFluid), at the
      *   start and at the end of its step, with the Hall term: the MHD levels solve Hall
-     *   MHD. The level ghosts of E are interpolated linearly in time between the two, and
-     *   the whole E of a new level, or where the level is new at regrid, is refined from the one
-     *   at the time of the fill;
+     *   MHD. With an external field it is the E of the total field. The level ghosts of E are
+     *   interpolated linearly in time between the two, and the whole E of a new level, or where the
+     *   level is new at regrid, is refined from the one at the time of the fill;
      * - the ghosts of the total ion charge density and charge flux, which the hybrid Ohm reads one
      *   node beyond the level (fillIonMomentGhosts), are refined, as between two hybrid levels,
      *   from those of the mirror, the MHD c rho and c rhoV on the moment nodes, interpolated in
@@ -315,6 +330,7 @@ namespace amr
                                core::HybridQuantity::Vector::V}
             , gamma_{mhdModel.gamma_}
             , mhdState_{mhdModel.state}
+            , mhdExternalField_{mhdModel.externalFieldManager.state()}
         {
             for (auto const& pop : hybridModel.state.ions)
                 populationNames_.push_back(pop.name());
@@ -1433,9 +1449,10 @@ namespace amr
          * @brief The mirror of the MHD state (rho, rhoV, B1) of the MHD level, stamped at `time`,
          * on each of its patches: B := the MHD B1 on the hybrid ghost box, charge density and
          * flux := those of the fluid on the domain grown by one node, E := the hybrid Ohm's law on
-         * the state. The mirror, its scratch and the empty particle arrays are allocated on the
-         * level's patches the first time (and on the new patches of a regridded level).
-         * An error stops every rank (stopCoupledRun): the ranks fill schedules right after.
+         * the state and the external field of the MHD level (static: the same at the start and at
+         * the end of the step). The mirror, its scratch and the empty particle arrays are allocated
+         * on the level's patches the first time (and on the new patches of a regridded level). An
+         * error stops every rank (stopCoupledRun): the ranks fill schedules right after.
          */
         void computeMirror_(level_t& mhdLevel, MHDField& rho, MHDVecField& rhoV, MHDVecField& B1,
                             Mirror mirror, double const time)
@@ -1464,13 +1481,14 @@ namespace amr
                      hybRM_->enumerate(mhdLevel, mirror.B, mirror.E, mirror.chargeDensity,
                                        mirror.chargeFlux, mirrorJ_, mirrorJi_, mirrorPressureTerm_))
                 {
-                    auto const onPatch   = mhdRM_->setOnPatch(*patch, rho, rhoV, B1);
+                    auto const onPatch
+                        = mhdRM_->setOnPatch(*patch, rho, rhoV, B1, mhdExternalField_);
                     auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
                     auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
                     MHDLevelOhm{hybLayout, mhdLayout, spawn_->chargePerMass(), hybridOhm_,
                                 electrons_.hallDensity()}(
-                        rho, rhoV, B1, mirror.B, mirrorJ_, mirror.chargeDensity, mirror.chargeFlux,
-                        mirrorJi_, mirrorPressureTerm_, pressureTerm, mirror.E);
+                        rho, rhoV, B1, mhdExternalField_, mirror.B, mirrorJ_, mirror.chargeDensity,
+                        mirror.chargeFlux, mirrorJi_, mirrorPressureTerm_, pressureTerm, mirror.E);
                     hybRM_->setTime(mirror.B, *patch, time);
                     hybRM_->setTime(mirror.E, *patch, time);
                     hybRM_->setTime(mirror.chargeDensity, *patch, time);
@@ -1998,7 +2016,7 @@ namespace amr
          * populations of m_s n_s, m_s F_s, q_s n_s, q_s F_s and m_s sum_p w v v (see
          * core::HybridFluidPoint): the domain particles of each patch, the level ghost particles
          * it owns weighted in time, then the sums over the patch borders, as the population
-         * moments of the hybrid solver are. J, for the electron velocity, is the curl of B.
+         * moments of the hybrid solver are. J, for the electron velocity, is the curl of B1.
          */
         void depositFluidMoments_(HybridModel& model, level_t& level, double const time)
         {
@@ -2045,7 +2063,8 @@ namespace amr
 
         /**
          * @brief fn(patch, direction, face, mhdLocal, point) at each face of each patch of `level`,
-         * from the deposited moments (depositFluidMoments_) and B: `direction` an integral
+         * from the deposited moments (depositFluidMoments_), B1 and the external field of the
+         * hybrid level: `direction` an integral
          * constant, `face` the AMR index of the face, mhdLocal its index local to the MHD layout,
          * point the core::HybridFluidPoint there, every quantity linearly interpolated from its
          * own staggering. The flux views of pointFlux_ are set on the patch.
@@ -2054,11 +2073,12 @@ namespace amr
         void forEachFacePoint_(HybridModel& model, level_t& level, Fn&& fn)
         {
             using HQ = core::HybridQuantity::Scalar;
-            auto& B  = model.state.electromag.B;
+            auto& B1            = model.state.electromag.B;
+            auto& externalField = model.externalFieldManager.state();
 
             for (auto& patch :
-                 hybRM_->enumerate(level, B, depRho_, depNe_, depMassFlux_, depChargeFlux_,
-                                   depMomentumX_, depMomentumY_, depJ_))
+                 hybRM_->enumerate(level, B1, externalField, depRho_, depNe_, depMassFlux_,
+                                   depChargeFlux_, depMomentumX_, depMomentumY_, depJ_))
             {
                 auto const onPatch   = mhdRM_->setOnPatch(*patch, pointFlux_);
                 auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
@@ -2077,12 +2097,14 @@ namespace amr
                         auto const Mx  = toFace3_<HQ::Vx, HQ::Vy, HQ::Vz, d>(depMomentumX_, i);
                         auto const My  = toFace3_<HQ::Vx, HQ::Vy, HQ::Vz, d>(depMomentumY_, i);
                         p.momentumFlux = {Mx[0], Mx[1], Mx[2], My[0], My[1], My[2]};
-                        p.B1           = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B, i);
+                        p.B1           = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B1, i);
+                        if (externalField.isEnabled())
+                            p.B0 = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(externalField.B0(), i);
                         p.J            = toFace3_<HQ::Jx, HQ::Jy, HQ::Jz, d>(depJ_, i);
                         p.Pe           = electrons_.pressureAt(p.ne);
+                        auto const b   = p.B();
                         p.nHall        = electrons_.hallDensity()(
-                            p.ne,
-                            std::sqrt(p.B1[0] * p.B1[0] + p.B1[1] * p.B1[1] + p.B1[2] * p.B1[2]));
+                            p.ne, std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]));
                         fn(*patch, direction, amr, local, p);
                     });
                 });
@@ -2253,7 +2275,8 @@ namespace amr
 
 
         // the energy flux sums += weight (E x (B1_start + B1_end) / 2), E the E the hybrid Faraday
-        // law of the substep applied
+        // law of the substep applied. An external field is in E and nowhere else: this is the flux
+        // of Etot1
         void addPoyntingFlux_(HybridModel& model, level_t& level, double const weight)
         {
             using HQ  = core::HybridQuantity::Scalar;
@@ -2456,6 +2479,7 @@ namespace amr
 
         double const gamma_; //!< the MHD model's, which coupled runs require to be the particles'
         MHDStateT mhdState_; //!< views of the MHD model's state, for the ghost fills of its level
+        core::ExternalFieldState<MHDVecField> mhdExternalField_; //!< same, for the mirror
         VecFieldT mirrorJ_{stratName + "_mirrorJ", core::HybridQuantity::Vector::J};
         VecFieldT mirrorJi_{stratName + "_mirrorJi", core::HybridQuantity::Vector::J};
         VecFieldT mirrorPressureTerm_{stratName + "_mirrorPressureTerm",

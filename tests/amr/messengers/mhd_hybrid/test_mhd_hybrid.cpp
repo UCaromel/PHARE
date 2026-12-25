@@ -1,6 +1,7 @@
 #include "phare_mpi.hpp"
 
 #include "tests/simulator/per_test.hpp"
+#include "tests/amr/messengers/mhd_hybrid/external_field_deck.hpp"
 
 #include "amr/messengers/hybrid_messenger.hpp"
 #include "amr/messengers/mhd_hybrid_messenger_strategy.hpp"
@@ -18,8 +19,10 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,7 +34,7 @@
  * - each coarse step makes new level ghost particles, drawn independently of the previous ones
  *   and of the neighbouring cells;
  * - a regrid keeps the particles of the cells the level already had, and makes them in the
- *   new ones;
+ *   new ones, and computes the external field on all of them;
  * - the level ghosts of the hybrid E at a time within the MHD step are the E of the MHD level
  *   (the mirror, the hybrid Ohm's law on its state at the start and at the end of its step)
  *   linearly interpolated in time, then refined;
@@ -428,11 +431,41 @@ TEST(MHDHybridMessenger, LevelGhostParticlesDependOnTheStateIndexOnly)
 }
 
 
+// a second bump of Bz, away from the first, is tagged: level 1 gets cells it had not
+void regridOnASecondBump(CoupledSimulator& sim)
+{
+    auto& hierarchy = *sim.hierarchy;
+    double const t0 = sim.currentTime();
+
+    auto& model = *sim.getMHDModel();
+    auto& rm    = *model.resourcesManager;
+    auto& B     = model.state.B1;
+    MHDVecField Bold{PHARE::amr::MHDMessenger<MHDModel>::BOldName,
+                     PHARE::core::MHDQuantity::Vector::B1};
+    for (auto& patch : rm.enumerate(*hierarchy.getPatchLevel(0), B, Bold))
+    {
+        auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
+        double const dx = layout.meshSize()[0], dy = layout.meshSize()[1];
+        layout.ghost_amr_lcl_idx(B(components[2]), [&](auto const& amr, auto const& lcl) {
+            double const x = (amr[0] + .5) * dx - 12., y = (amr[1] + .5) * dy - 12.;
+            double const r2 = (x * x + y * y) / (1.5 * 1.5);
+            if (r2 < 1)
+            {
+                B(components[2])(lcl) += 0.6 * (1 - r2) * (1 - r2) * (1 - r2);
+                Bold(components[2])(lcl) = B(components[2])(lcl);
+            }
+        });
+    }
+
+    std::vector<int> const tagBuffer(hierarchy.getMaxNumberOfLevels(), 1);
+    sim.integrator_->griddingAlgorithm()->regridAllFinerLevels(0, tagBuffer, 0, t0);
+}
+
+
 TEST(MHDHybridMessenger, RegridKeepsTheParticlesOfTheCellsTheLevelHad)
 {
     CoupledSimulator sim;
     auto& hierarchy = *sim.hierarchy;
-    double const t0 = sim.currentTime();
 
     std::map<std::string, CellParticles> domainBefore, ghostBefore;
     for (auto const& pop : {"protons", "heavy"})
@@ -443,31 +476,7 @@ TEST(MHDHybridMessenger, RegridKeepsTheParticlesOfTheCellsTheLevelHad)
             ghostBefore[pop].insert(patch.begin(), patch.end());
     }
 
-    // a second bump of Bz, away from the first, is tagged: level 1 gets cells it had not
-    {
-        auto& model = *sim.getMHDModel();
-        auto& rm    = *model.resourcesManager;
-        auto& B     = model.state.B1;
-        MHDVecField Bold{PHARE::amr::MHDMessenger<MHDModel>::BOldName,
-                         PHARE::core::MHDQuantity::Vector::B1};
-        for (auto& patch : rm.enumerate(*hierarchy.getPatchLevel(0), B, Bold))
-        {
-            auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
-            double const dx = layout.meshSize()[0], dy = layout.meshSize()[1];
-            layout.ghost_amr_lcl_idx(B(components[2]), [&](auto const& amr, auto const& lcl) {
-                double const x = (amr[0] + .5) * dx - 12., y = (amr[1] + .5) * dy - 12.;
-                double const r2 = (x * x + y * y) / (1.5 * 1.5);
-                if (r2 < 1)
-                {
-                    B(components[2])(lcl) += 0.6 * (1 - r2) * (1 - r2) * (1 - r2);
-                    Bold(components[2])(lcl) = B(components[2])(lcl);
-                }
-            });
-        }
-    }
-
-    std::vector<int> const tagBuffer(hierarchy.getMaxNumberOfLevels(), 1);
-    sim.integrator_->griddingAlgorithm()->regridAllFinerLevels(0, tagBuffer, 0, t0);
+    regridOnASecondBump(sim);
 
     for (auto const& pop : {"protons", "heavy"})
     {
@@ -527,6 +536,63 @@ TEST(MHDHybridMessenger, RegridKeepsTheParticlesOfTheCellsTheLevelHad)
         });
     }
     EXPECT_LT(maxDiv, 1e-10);
+}
+
+
+// each model computes the external field on its own levels: on the cells new to level 1, which were
+// on the MHD level only, the hybrid one is there too, and is that of the mesh of level 1
+TEST(MHDHybridMessenger, RegridGivesTheNewCellsTheExternalFieldOfTheirLevel)
+{
+    using namespace external_field_deck;
+    DipoleLattice const lattice{{8.06, 7.93}, {3., -4.}, 1.};
+    JobDict const job{"job"};
+    setExternalField(lattice);
+
+    CoupledSimulator sim;
+
+    // the cells of level 1, after the check of B0 on every node, ghosts included, of both levels
+    auto const checkedCells = [&]() {
+        std::set<Cell> cells;
+        double error = 0, largest = 0;
+        auto const check = [&](auto& model, int const levelNumber, auto const layoutOf) {
+            auto& B0 = model.externalFieldManager.state().B0();
+            for (auto& patch :
+                 model.resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(levelNumber), B0))
+            {
+                auto const layout = layoutOf(*patch);
+                double const h    = layout.meshSize()[0];
+                for (std::size_t c = 0; c < 3; ++c)
+                    layout.ghost_amr_lcl_idx(B0[c], [&](auto const& amr, auto const& lcl) {
+                        double const x        = (amr[0] + (c == 0 ? 0. : 0.5)) * h;
+                        double const y        = (amr[1] + (c == 1 ? 0. : 0.5)) * h;
+                        double const expected = curlOf(lattice, x, y, h)[c];
+                        double const d        = std::abs(B0[c](lcl) - expected);
+                        error   = std::isnan(d) ? std::numeric_limits<double>::infinity()
+                                                : std::max(error, d);
+                        largest = std::max(largest, std::abs(expected));
+                    });
+                if (levelNumber == 1)
+                    layout.amr_lcl_idx(layout.AMRBox(), [&](auto const& cell, auto const&) {
+                        cells.insert({cell[0], cell[1]});
+                    });
+            }
+        };
+        check(*sim.getMHDModel(), 0,
+              [](auto& p) { return PHARE::amr::layoutFromPatch<MHDLayout>(p); });
+        check(*sim.getHybridModel(), 1,
+              [](auto& p) { return PHARE::amr::layoutFromPatch<HybridLayout>(p); });
+        EXPECT_GT(largest, 0.1);
+        EXPECT_LT(error, 1e-11);
+        return cells;
+    };
+
+    auto const before = checkedCells();
+    regridOnASecondBump(sim);
+    auto const after = checkedCells();
+
+    std::vector<Cell> made;
+    std::ranges::set_difference(after, before, std::back_inserter(made));
+    EXPECT_GT(made.size(), 0u);
 }
 
 
@@ -708,9 +774,19 @@ TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
     using PHARE::initializer::PHAREDict;
     using Models = std::vector<std::string>;
 
+    auto const externalField
+        = [](PHARE::core::ExternalFieldUpdaterType const type, bool const isTimeDependent) {
+              return [=](PHAREDict& sim) {
+                  sim["external_field"]["type"]              = static_cast<int>(type);
+                  sim["external_field"]["is_time_dependent"] = isTimeDependent;
+              };
+          };
+    using PHARE::core::ExternalFieldUpdaterType;
+
     std::map<std::string, std::function<void(PHAREDict&)>> const refused{
-        {"external field",
-         [](auto& sim) { sim["external_field"]["type"] = std::string{"dipole"}; }},
+        {"dipole", externalField(ExternalFieldUpdaterType::Dipole, false)},
+        {"time dependent external field",
+         externalField(ExternalFieldUpdaterType::UserDefined, true)},
         {"planet", [](auto& sim) { sim["planet"]["radius"] = 1.; }},
         {"physical face", [](auto& sim) { sim["grid"]["periodicities"]["y"] = false; }},
         {"Hall limiter", [](auto& sim) { sim["electrons"]["hall_limiter_coefficient"] = 0.1; }},
@@ -737,6 +813,8 @@ TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
     };
 
     EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"}, [](auto&) {}));
+    EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"},
+                             externalField(ExternalFieldUpdaterType::UserDefined, false)));
     for (auto const& [name, change] : refused)
     {
         EXPECT_THROW(configOf({"MHDModel", "HybridModel"}, change), std::runtime_error) << name;

@@ -5,8 +5,11 @@
 #include "core/numerics/ampere/ampere.hpp"
 #include "core/data/electrons/hall_density.hpp"
 #include "core/data/ions/charge_flux_on_e_nodes.hpp"
+#include "core/data/tensorfield/tensorfield.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
+#include "core/models/external_field_state.hpp"
 #include "core/utilities/box/box.hpp"
+#include "core/utilities/scratch.hpp"
 
 #include <array>
 #include <cstddef>
@@ -29,23 +32,23 @@ namespace PHARE::core
  *     E = -Ve x B - grad(Pe) / n + eta J - nu laplacian(J),    Ve = Ji / n - J / nHall,
  *
  * with n = c rho the electron density, equal to the ion charge density, Ji = c rhoV the ion
- * current, c the charge per unit mass of the ion mix, and J = curl B. The fluid evolves
- * B1 = B - B0, B0 the external field; there is none here, so B1 is the B of the law too, not only
- * the field whose curl is J. With the spatial
- * hyper-resistive mode, nu is scaled as the hybrid Ohm does it, by (|B| / (n + 0.1) + 1) / 4^l, l
- * the number of the level the law is evaluated on (the MHD level). The ion populations made from
- * the fluid share its velocity: the differential drift term of the hybrid Ohm is 0.
+ * current, c the charge per unit mass of the ion mix, J = curl B1 and B = B0 + B1, B1 the field the
+ * fluid evolves and B0 the external one, if there is one. With the spatial hyper-resistive mode, nu
+ * is scaled as the hybrid Ohm does it, by (|B| / (n + 0.1) + 1) / 4^l, l the number of the level
+ * the law is evaluated on (the MHD level). The ion populations made from the fluid share its
+ * velocity: the differential drift term of the hybrid Ohm is 0.
  *
  * It is written on the hybrid layout of the patch, on the domain edges of E, by the hybrid Ohm,
  * from what that Ohm reads on a hybrid level:
- * - B: the MHD B1, same Yee staggering, copied on the hybrid ghost box;
+ * - B: the MHD B1, same Yee staggering, copied on the hybrid ghost box, plus the B0 of the MHD
+ *   level there;
  * - n and the charge flux on the hybrid moment nodes: rho and rhoV are cell centred, a node takes
  *   the mean of the 2^dim cells around it;
  * - Ji on the E nodes: the charge flux averaged there as that of the particles is
  *   (averageChargeFluxToENodes);
  * - the pressure term, given by the caller on the E edges from n (the hybrid electron
  *   closure, see pressure_term.hpp);
- * - J: the hybrid Ampere.
+ * - J: the hybrid Ampere, on B1 alone.
  * Ohm reads n, Ji and J one node beyond the domain, so they are computed on the domain grown by
  * one. That reads rho, rhoV and B two cells out, whose ghosts must be filled.
  *
@@ -79,16 +82,18 @@ public:
     }
 
     /**
-     * @brief E on the domain edges of the patch, from the fluid rho, rhoV and B1. B1h, J, n,
-     * chargeFlux (moment nodes), Ji (E nodes) and pressureTerm are hybrid fields of the patch the
-     * evaluation fills and reads.
+     * @brief E on the domain edges of the patch, from the fluid rho, rhoV and B1, and the external
+     * field on the fluid layout. B1h, J, n, chargeFlux (moment nodes), Ji (E nodes) and
+     * pressureTerm are hybrid fields of the patch the evaluation fills and reads. B1h is left
+     * holding B1, without the external field: finer hybrid levels refine their evolved B from it.
      * @param pressureTermFn called as pressureTermFn(hybridLayout, n, pressureTerm), gives
      * -grad(Pe)/n on the E edges
      */
     template<typename FluidField, typename FluidVecField, typename VecField, typename Field,
              typename PressureTermFn>
     void operator()(FluidField const& rho, FluidVecField const& rhoV, FluidVecField const& B1,
-                    VecField& B1h, VecField& J, Field& n, VecField& chargeFlux, VecField& Ji,
+                    ExternalFieldState<FluidVecField> const& externalField, VecField& B1h,
+                    VecField& J, Field& n, VecField& chargeFlux, VecField& Ji,
                     VecField& pressureTerm, PressureTermFn&& pressureTermFn, VecField& E) const
     {
         copyB_(B1, B1h);
@@ -96,12 +101,38 @@ public:
         nodeMoments_(rho, rhoV, n, chargeFlux);
         averageChargeFluxToENodes(hybridLayout_, chargeFlux, Ji);
         pressureTermFn(hybridLayout_, n, pressureTerm);
-        Ohm<HybridLayout>{ohmInfo_, hybridLayout_, hallDensity_,
-                          PlanetOhm<HybridLayout>{std::nullopt, hybridLayout_}}(n, Ji, pressureTerm,
-                                                                                B1h, J, E);
+
+        auto const ohm = [&](VecField const& B) {
+            Ohm<HybridLayout>{ohmInfo_, hybridLayout_, hallDensity_,
+                              PlanetOhm<HybridLayout>{std::nullopt, hybridLayout_}}(
+                n, Ji, pressureTerm, B, J, E);
+        };
+        if (!externalField.isEnabled())
+            return ohm(B1h);
+
+        constexpr auto quantity = VecField::tensor_t::B;
+        Scratch<typename VecField::value_type> scratch{
+            alloc_size<VecField>(quantity, hybridLayout_)};
+        auto B = view_on<VecField>("OhmFromFluid_B", scratch.span(), quantity, hybridLayout_);
+        sumB_(externalField.B0(), B1h, B);
+        ohm(B);
     }
 
 private:
+    // B := B0 + B1 on the hybrid ghost box, all that Ohm may read, B0 on the fluid layout
+    void sumB_(auto const& fluidB0, auto const& B1h, auto& B) const
+    {
+        for (auto const c : {Component::X, Component::Y, Component::Z})
+        {
+            auto& dst      = B(c);
+            auto const& b0 = fluidB0(c);
+            auto const& b1 = B1h(c);
+            hybridLayout_.ghost_amr_lcl_idx(dst, [&](auto const& amr, auto const& local) {
+                dst(local) = b0(fluidLayout_.AMRToLocal(amr)) + b1(local);
+            });
+        }
+    }
+
     void copyB_(auto const& fluidB, auto& B) const
     {
         for (auto const c : {Component::X, Component::Y, Component::Z})

@@ -4,7 +4,8 @@
 // charge density and flux are the means of the cells, one node beyond the patch too, the whole
 // converges to the continuous E at second order, and the E of a coarse patch refined onto a fine
 // one agrees with the hybrid Ohm of the fine patch on the same state, its resistive and
-// hyper-resistive part at second order.
+// hyper-resistive part at second order. With an external field B0 the law takes B0 + B1, and its J
+// the B1 of the fluid alone.
 
 #include "phare_core.hpp"
 #include "simulator/simulator_def.hpp"
@@ -16,6 +17,7 @@
 
 #include "tests/core/data/vecfield/test_vecfield_fixtures.hpp"
 #include "tests/core/data/vecfield/test_vecfield_fixtures_mhd.hpp"
+#include "tests/core/models/test_external_field_fixtures.hpp"
 
 #include "gtest/gtest.h"
 
@@ -26,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <vector>
 
 using namespace PHARE::core;
@@ -158,10 +161,16 @@ struct Patch
 
     void evaluate(bool const pressure, OhmInfo const& info, double const floor = noFloor)
     {
+        evaluate(pressure, info, floor, ExternalFieldState<VecFieldMHD<2>>{"none", false});
+    }
+
+    void evaluate(bool const pressure, OhmInfo const& info, double const floor,
+                  ExternalFieldState<VecFieldMHD<2>> const& externalField)
+    {
         HallDensity const hallDensity{ElectronDensityFloor{floor}};
         OhmFromFluid<HybridLayout, FluidLayout>{hybrid, fluid, chargePerMass, info, hallDensity}(
-            rho, rhoV.super(), Bf.super(), Bh.super(), Jh.super(), ne, chargeFlux.super(),
-            Ji.super(), pressureTerm.super(), pressureFn(pressure), E.super());
+            rho, rhoV.super(), Bf.super(), externalField, Bh.super(), Jh.super(), ne,
+            chargeFlux.super(), Ji.super(), pressureTerm.super(), pressureFn(pressure), E.super());
     }
 
     /**
@@ -413,6 +422,106 @@ TEST(OhmFromFluid, EachTermIsTheDiscreteFormula)
                 change          = std::max(change, std::abs(patch.E[c](lcl) - idealE[c][flat]));
             });
         EXPECT_GT(change, 0.01) << name;
+    }
+}
+
+
+namespace
+{
+// a uniform external field, and one that is not, without current: the curl of e^(x/2) sin(y/2) z
+std::array<double, 3> uniformB0(double, double)
+{
+    return {2., -1.5, 0.8};
+}
+std::array<double, 3> currentFreeB0(double const x, double const y)
+{
+    double const e = 0.5 * std::exp(0.5 * x);
+    return {e * std::cos(0.5 * y), -e * std::sin(0.5 * y), 0.};
+}
+
+struct ExternalField : UsableExternalFieldState<2>
+{
+    ExternalField(FluidLayout const& layout, auto const& B0)
+        : UsableExternalFieldState<2>{"external", layout, false}
+    {
+        for (int c = 0; c < 3; ++c)
+            Patch::set(layout, this->B0()[c],
+                       [&](double const x, double const y) { return B0(x, y)[c]; });
+    }
+};
+
+std::vector<OhmInfo> const allTerms{
+    ideal, bothResistive, {eta, nu, HyperMode::spatial}}; // |B| is in the last one
+} // namespace
+
+
+// the split of the field in B0 + B1 changes nothing of E, and the B left for the finer levels is B1
+TEST(OhmFromFluid, AUniformExternalFieldIsTheSameFieldHeldInB1)
+{
+    for (auto const& info : allTerms)
+    {
+        Patch split{0.1}, total{0.1};
+        ExternalField const B0{split.fluid, uniformB0};
+        for (int c = 0; c < 3; ++c)
+            Patch::set(total.fluid, total.Bf[c], [c](double const x, double const y) {
+                return uniformB0(x, y)[c] + ::B(x, y)[c];
+            });
+
+        split.evaluate(true, info, noFloor, B0);
+        total.evaluate(true, info);
+
+        auto const [diff, norm] = split.maxDiff([&](int const c, int const i, int const j, double,
+                                                    double) { return total.e(c, i, j); });
+        EXPECT_GT(norm, 0.1);
+        // the two B1 differ by the rounding of B0 + B1, which the hyper-resistive term takes over
+        // dx^3: 8 eps |B| nu (|B| / (n + 0.1) + 1) / dx^3 = 3e-12
+        EXPECT_LT(diff, 1e-11);
+
+        for (int c = 0; c < 3; ++c)
+            split.hybrid.ghost_amr_lcl_idx(split.Bh[c], [&](auto const& amr, auto const& lcl) {
+                ASSERT_EQ(split.Bh[c](lcl), split.b(c, amr[0], amr[1]));
+            });
+    }
+}
+
+
+// against the Ohm's law of a hybrid level given the total field, J being the curl of B1: the
+// discrete curl of this B0 is not 0
+TEST(OhmFromFluid, ACurrentFreeExternalFieldIsInTheLawAndNotInItsCurrent)
+{
+    for (auto const& info : allTerms)
+    {
+        Patch patch{0.1};
+        patch.evaluate(true, info, noFloor, ExternalField{patch.fluid, currentFreeB0});
+        auto const E = patch.saveE();
+
+        UsableVecField<2> B1{"B1", patch.hybrid, HybridQuantity::Vector::B};
+        UsableVecField<2> total{"total", patch.hybrid, HybridQuantity::Vector::B};
+        UsableVecField<2> J{"J", patch.hybrid, HybridQuantity::Vector::J};
+        for (int c = 0; c < 3; ++c)
+        {
+            Patch::set(patch.hybrid, B1[c],
+                       [c](double const x, double const y) { return ::B(x, y)[c]; });
+            Patch::set(patch.hybrid, total[c], [c](double const x, double const y) {
+                return currentFreeB0(x, y)[c] + ::B(x, y)[c];
+            });
+        }
+        Ampere<HybridLayout, AmpereBox{AmpereMode::GrownPhysical, 1}>{patch.hybrid}(B1.super(),
+                                                                                    J.super());
+        Ohm<HybridLayout>{info, patch.hybrid, HallDensity{ElectronDensityFloor{noFloor}},
+                          PlanetOhm<HybridLayout>{std::nullopt, patch.hybrid}}(
+            patch.ne, patch.Ji.super(), patch.pressureTerm.super(), total.super(), J.super(),
+            patch.E.super());
+
+        double diff = 0, norm = 0;
+        for (int c = 0; c < 3; ++c)
+            patch.hybrid.domain_amr_lcl_idx(patch.E[c], [&](auto const&, auto const& lcl) {
+                auto const flat = &patch.E[c](lcl) - patch.E[c].data();
+                diff            = std::max(diff, std::abs(patch.E[c](lcl) - E[c][flat]));
+                norm            = std::max(norm, std::abs(E[c][flat]));
+            });
+        EXPECT_GT(norm, 0.1);
+        EXPECT_LT(diff, 1e-13);
     }
 }
 
