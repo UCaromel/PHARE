@@ -1,6 +1,7 @@
 #include "phare_core.hpp"
 #include "simulator/simulator_def.hpp"
 #include "core/utilities/box/box.hpp"
+#include "core/data/field/zero_field.hpp"
 #include "core/numerics/ampere/ampere.hpp"
 #include "core/numerics/differential_operators.hpp"
 #include "core/numerics/constrained_transport/non_ideal_electric_field.hpp"
@@ -160,7 +161,7 @@ template<typename VecField, typename Field>
 struct MHDView
 {
     VecField& J;
-    VecField& B;
+    VecField& B1;
     Field& rho;
 };
 
@@ -175,7 +176,7 @@ struct NonIdealElectricFieldTest : public ::testing::Test
     Layout layout{leading<dim>(meshSizes), leading<dim>(cellCounts), Point<double, dim>{}};
 
     OwnedVecField<Model> J{layout, MHDQuantity::Vector::J};
-    OwnedVecField<Model> B{layout, MHDQuantity::Vector::B};
+    OwnedVecField<Model> B{layout, MHDQuantity::Vector::B1};
     OwnedVecField<Model> E{layout, MHDQuantity::Vector::E};
     OwnedField<Model> rho{layout, MHDQuantity::Scalar::rho};
 
@@ -183,7 +184,8 @@ struct NonIdealElectricFieldTest : public ::testing::Test
     {
         NonIdealState<typename Model::VecField_t> state{E.view};
         MHDView<typename Model::VecField_t, typename Model::Field_t> mhd{J.view, B.view, rho.field};
-        NonIdealElectricField<Layout>{info, layout}(state, mhd);
+        ZeroVecField<typename Model::VecField_t> const noExternalField{MHDQuantity::Vector::B};
+        NonIdealElectricField<Layout>{info, layout}(state, mhd, noExternalField);
     }
 
     void fillNonUniform()
