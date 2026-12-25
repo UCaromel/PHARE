@@ -9,6 +9,8 @@
 # and of `second` is compared byte for byte with `whole`, at every coarse step, the restart time
 # included for both. Runs on one rank or several (mpirun), the same number for all runs.
 #
+# With an external field, which a restart computes again, its files and those of B1 are compared too.
+#
 # Two things are as in a run with one model:
 # - The tags are those of the last regrid and are not in a restart file: a restarted run has
 #   none to write until its first regrid.
@@ -49,11 +51,13 @@ files_of_hybrid = [
     "ions_pop_protons_levelGhost",
 ]
 files_of_both = ["EM_B", "tags"]
+files_of_an_external_field = ["EM_B0", "EM_B1"]  # of both models
 
 
 def diagnostics(timestamps):
     when = {"write_timestamps": timestamps, "flush_every": 1}
-    for quantity in ("B", "E"):
+    with_external_field = global_vars.sim.external_field is not None
+    for quantity in ("B", "E") + (("B0", "B1") if with_external_field else ()):
         ph.ElectromagDiagnostics(quantity=quantity, **when)
     for quantity in ("rho", "rhoV", "Etot"):
         ph.MHDDiagnostics(quantity=quantity, **when)
@@ -78,8 +82,9 @@ def boxes_deck(**kwargs):
     return cu.config(ppc=10, **kwargs)
 
 
-def tagging_deck(seed=2026, **kwargs):
-    """level 1 tagged on a bump of Bz, regridded as the run goes"""
+def tagging_deck(seed=2026, external_field=None, **kwargs):
+    """level 1 tagged on a bump of Bz, regridded as the run goes; external_field is a potential a0z,
+    the field of the deck being then B1"""
     global_vars.sim = None
     sim = ph.Simulation(
         time_step=time_step,
@@ -100,15 +105,15 @@ def tagging_deck(seed=2026, **kwargs):
         hall=True,
         **kwargs,
     )
+    if external_field is not None:
+        ph.UserDefinedExternalField(a0z=external_field)
     ph.MHDModel(
         density=cu.density,
         vx=cu.vx,
         vy=cu.vy,
         vz=cu.vz,
-        bx=lambda x, y: 1.0 + 0 * x,
-        by=lambda x, y: 0.0 * x,
-        bz=bump,
         p=cu.pressure,
+        **cu.evolved_field(lambda x, y: 1.0 + 0 * x, lambda x, y: 0.0 * x, bump),
         **cu.populations(10, seed),
     )
     ph.ElectronModel(closure="isothermal", Te=cu.Te)
@@ -130,6 +135,7 @@ def time_key(time):
 class CoupledRestartTest(unittest.TestCase):
     def setUp(self):
         startMPI()
+        self.shared_files = files_of_both
 
     def tearDown(self):
         global_vars.sim = None
@@ -155,7 +161,7 @@ class CoupledRestartTest(unittest.TestCase):
         if cpp.mpi_rank() > 0:
             return 0
         files = sorted(p.stem for p in Path(expected).glob("*.h5"))
-        self.assertEqual(files, sorted(files_of_mhd + files_of_hybrid + files_of_both))
+        self.assertEqual(files, sorted(files_of_mhd + files_of_hybrid + self.shared_files))
         self.assertEqual(sorted(p.stem for p in Path(path).glob("*.h5")), files)
 
         compared = 0
@@ -254,6 +260,15 @@ class CoupledRestartTest(unittest.TestCase):
         written) and twice after. The tags tell: the restarted run has none until the
         regrid of its second step."""
         self.check(tagging_deck, "tagging", 2, nbr_steps=8, restart_step=4, tags_from=6)
+
+    def test_external_field(self):
+        """the restarted run holds the same B0 and goes on alike; that it computes B0 again, and
+        does not read it, is in test_coupled_external_field.py"""
+        self.shared_files = files_of_both + files_of_an_external_field
+        self.check(
+            tagging_deck, "external_field", 2, nbr_steps=8, restart_step=4, tags_from=6,
+            external_field=cu.dipoles,
+        )
 
     def test_population_without_seed(self):
         """Without a seed the particles made at the border of the hybrid level, at every

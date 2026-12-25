@@ -50,6 +50,30 @@ def pressure(x, y):
     return 1.0 + 0.25 * np.cos(kx * x) * np.sin(ky * y)
 
 
+def periodic_dipoles(center, moment, radius):
+    """The potential a0z(x, y) of one 2D dipole per box and its periodic images, each the uniformly
+    magnetized cylinder of DipoleExternalField: B0 is periodic, and carries no current but on the
+    surface of the cylinder. For the square box of this file. The sum over the images of a row is
+    a cotangent; those of the rows tend to a constant, exponentially."""
+    L = domain[0]
+    assert domain[0] == domain[1]
+
+    def a0z(x, y):
+        z = np.remainder(x - center[0] + L / 2, L) - L / 2 + 1j * (y - center[1])
+        nearest = z - 1j * L * np.round(z.imag / L)
+        images = sum(np.pi / L / np.tan(np.pi / L * (z - 1j * k * L)) for k in range(-8, 9))
+        # conj(1 / z) = z / |z|^2, |z| not below the radius in the nearest cylinder
+        r = np.conj(images - 1 / nearest) + nearest / np.maximum(np.abs(nearest), radius) ** 2
+        return (moment[0] * r.imag - moment[1] * r.real) / (2 * np.pi)
+
+    return a0z
+
+
+# in the box of level 1 of `config`, off the nodes of the levels and off the points where the
+# declaration checks that B0 carries no current; |B0| is 8 inside, 0.5 at 2 from the center
+dipoles = periodic_dipoles(center=(7.81, 7.81), moment=(7.5, -10.0), radius=0.5)
+
+
 def populations(ppc, seed=2026):
     """two populations of different mass and number fraction, one charge per unit mass each:
     with the Hall term in MHD the ions must carry one charge per unit mass (pharein);
@@ -72,6 +96,14 @@ def populations(ppc, seed=2026):
     }
 
 
+def evolved_field(x, y, z):
+    """the arguments of MHDModel that make this field the evolved one, B1. Without an external field
+    it is the total one"""
+    if global_vars.sim.external_field is None:
+        return {"bx": x, "by": y, "bz": z}
+    return {"b1x": x, "b1y": y, "b1z": z}
+
+
 def config(
     ppc=50,
     boxes=None,
@@ -82,10 +114,12 @@ def config(
     time_step_nbr=1,
     level1_boxes=None,
     interp_order=1,
+    external_field=None,
     **kwargs,
 ):
     """level 1 inside the level 0 boxes `boxes`, level 2 inside the level 1 boxes
-    `level1_boxes` if given; MHD on level 0 and hybrid above, or MHD everywhere"""
+    `level1_boxes` if given; MHD on level 0 and hybrid above, or MHD everywhere; external_field
+    is the potential a0z of an external field, which the fields of this deck are then added to"""
     global_vars.sim = None
     boxes = boxes if boxes is not None else {"B0": Box2D(8, 23)}
     refinement_boxes = {"L0": boxes}
@@ -111,8 +145,10 @@ def config(
         hall=True,
         **kwargs,
     )
+    if external_field is not None:
+        ph.UserDefinedExternalField(a0z=external_field)
     pops = populations(ppc, seed) if coupled else {}
-    ph.MHDModel(density=rho, vx=vx, vy=vy, vz=vz, bx=bx, by=by, bz=bz, p=p, **pops)
+    ph.MHDModel(density=rho, vx=vx, vy=vy, vz=vz, p=p, **evolved_field(bx, by, bz), **pops)
     if coupled:
         ph.ElectronModel(closure="isothermal", Te=Te)
     return sim

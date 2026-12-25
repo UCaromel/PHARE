@@ -26,6 +26,7 @@ add_no_mpi_python3_test(coupled_electric test_coupled_electric.py ${CMAKE_CURREN
 add_no_mpi_python3_test(coupled_three_levels test_coupled_three_levels.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_diagnostics test_coupled_diagnostics.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_restarts test_coupled_restarts.py ${CMAKE_CURRENT_BINARY_DIR})
+add_no_mpi_python3_test(coupled_external_field test_coupled_external_field.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(level_ghost_moments test_level_ghost_moments.py ${CMAKE_CURRENT_BINARY_DIR})
 
 if (useExceptionsInsteadOfMPIAbort)
