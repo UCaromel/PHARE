@@ -1530,33 +1530,38 @@ private:
             v[c] = bd(col(qC + dim + c));
     }
 
-    /** pushBlock_ (xsimd) for a block of the row of rowCell: lanes loaded from the particles
-     * (loadLanesAoS_); at mid step a uniform block interpolates from the cell's unions (loaded at
-     * the first uniform block of the row), any other block takes the row gather of gatherXs_.
+    /** the lanes of a block of the row of rowCell, loaded from the particles (loadLanesAoS_) and
+     * pushed in registers, cells after the first half step to midCell; false if a lane moves too
+     * far. At mid step a uniform block interpolates from the cell's unions (loaded at the first
+     * uniform block of the row), any other block takes the row gather of gatherXs_.
      */
-    template<typename Interpolator_t, typename Particles, typename Cache>
-    [[gnu::noinline]] bool pushBlockCell_(Particles const& particles, std::size_t const first,
-                                          std::size_t const n, std::array<int, dim> const& rowCell,
-                                          Cache& cache, BlockFields const& f, double const coef1,
-                                          PushBlock& b) const
+    template<typename Interpolator_t, typename Particles, typename Cache, typename MidCell>
+    [[gnu::always_inline]] inline bool
+    pushCellLanes_(Particles const& particles, std::size_t const first, std::size_t const n,
+                   std::array<int, dim> const& rowCell, Cache& cache, BlockFields const& f,
+                   double const coef1, hyb::xs::bd (&delta)[dim], hyb::xs::bi (&cell)[dim],
+                   hyb::xs::bd (&v)[3], MidCell& midCell) const
     {
         using namespace hyb::xs;
         constexpr std::size_t nbrPts = nbrPointsSupport(Interpolator_t::interp_order);
 
-        bd delta[dim], v[3];
-        bi cell[dim];
         loadLanesAoS_(particles, first, n, delta, cell, v);
 
         auto unionGather
-            = [&](bi const(&midCell)[dim], bd const(&midDelta)[dim], bd const(&dW)[dim][nbrPts],
+            = [&](bi const(&mid)[dim], bd const(&midDelta)[dim], bd const(&dW)[dim][nbrPts],
                   bd const(&pW)[dim][nbrPts], bd(&EB)[6]) __attribute__((always_inline)) -> bool {
-            return unionGatherXs_<Interpolator_t, nbrPts>(rowCell, cache, f, midCell, midDelta, dW,
-                                                          pW, EB);
+            return unionGatherXs_<Interpolator_t, nbrPts>(rowCell, cache, f, mid, midDelta, dW, pW,
+                                                          EB);
         };
 
-        if (!coreXs_<Interpolator_t>(delta, cell, v, b.midCell, f, coef1, unionGather)) [[unlikely]]
-            return false;
+        return coreXs_<Interpolator_t>(delta, cell, v, midCell, f, coef1, unionGather);
+    }
 
+    [[gnu::always_inline]] static void storeLanes_(PushBlock& b, hyb::xs::bd const (&delta)[dim],
+                                                   hyb::xs::bi const (&cell)[dim],
+                                                   hyb::xs::bd const (&v)[3])
+    {
+        using namespace hyb::xs;
         for (std::size_t iDim = 0; iDim < dim; ++iDim)
         {
             st(&b.delta[iDim][0], delta[iDim]);
@@ -1564,6 +1569,21 @@ private:
         }
         for (std::size_t c = 0; c < 3; ++c)
             st(&b.v[c][0], v[c]);
+    }
+
+    /** pushBlock_ (xsimd) for a block of the row of rowCell, see pushCellLanes_ */
+    template<typename Interpolator_t, typename Particles, typename Cache>
+    [[gnu::noinline]] bool pushBlockCell_(Particles const& particles, std::size_t const first,
+                                          std::size_t const n, std::array<int, dim> const& rowCell,
+                                          Cache& cache, BlockFields const& f, double const coef1,
+                                          PushBlock& b) const
+    {
+        hyb::xs::bd delta[dim], v[3];
+        hyb::xs::bi cell[dim];
+        if (!pushCellLanes_<Interpolator_t>(particles, first, n, rowCell, cache, f, coef1, delta,
+                                            cell, v, b.midCell)) [[unlikely]]
+            return false;
+        storeLanes_(b, delta, cell, v);
         return true;
     }
 
