@@ -3,6 +3,7 @@
 
 
 #include "amr/messengers/hybrid_messenger_info.hpp"
+#include "amr/physical_models/both_models.hpp"
 #include "amr/physical_models/external_field_manager.hpp"
 #include "amr/physical_models/ion_tally_restart.hpp"
 #include "amr/physical_models/physical_model.hpp"
@@ -138,8 +139,12 @@ public:
 
         if (dict.contains("grid"))
             core::validatePhysicalBoundariesDeclared<dimension>(dict["grid"]);
-        auto const has_bcs = dict.contains("grid") && dict["grid"].contains("domain_boundaries");
-        boundaryManager    = std::make_shared<boundary_manager_type>(
+        // with both models the faces are those of the MHD levels, and no hybrid level comes near
+        // one (MHDHybridMessengerStrategy::registerLevel): the manager holds no boundary, and a
+        // hybrid fill reaching a face throws
+        auto const has_bcs = dict.contains("grid") && dict["grid"].contains("domain_boundaries")
+                             && !amr::hasBothModels(dict);
+        boundaryManager = std::make_shared<boundary_manager_type>(
             has_bcs ? dict["grid"]["domain_boundaries"] : PHARE::initializer::PHAREDict{},
             scalarQuantities, vectorQuantities,
             typename boundary_manager_type::Options{

@@ -150,7 +150,7 @@ class OpenBoundary(Boundary):
     """Open face. MHD: zero-gradient. Hybrid: outflow (particles leave, nothing comes back),
     with an optional damping layer (see normalize_damping_layer). The layer is taken by hybrid
     open faces only (and later daughton-open); inflow and reflective faces refuse the key, and
-    in a mixed hybrid/MHD run the MHD levels ignore it.
+    so do the faces of a mixed hybrid/MHD run, which belong to the MHD levels.
 
     Hybrid outflow is only valid for a plasma that leaves faster than its fast speed (see
     warn_hybrid_open_faces_need_super_fast_outflow)."""
@@ -950,7 +950,8 @@ def warn_hybrid_open_faces_need_super_fast_outflow(boundaries, model_options):
     the fields, the particles are missing). Returns True if it warned."""
     import warnings
 
-    if "HybridModel" not in model_options:
+    # with both models the faces belong to the MHD levels
+    if "HybridModel" not in model_options or "MHDModel" in model_options:
         return False
     locations = [
         location

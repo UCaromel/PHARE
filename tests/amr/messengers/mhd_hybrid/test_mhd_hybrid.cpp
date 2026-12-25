@@ -783,14 +783,27 @@ TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
                   sim["external_field"]["is_time_dependent"] = isTimeDependent;
               };
           };
+    using PHARE::core::BoundaryType;
     using PHARE::core::ExternalFieldUpdaterType;
+    auto const face = [](BoundaryType const type) {
+        return [=](PHAREDict& sim) {
+            sim["grid"]["periodicities"]["y"]                  = false;
+            sim["grid"]["domain_boundaries"]["ylower"]["type"] = static_cast<int>(type);
+        };
+    };
 
     std::map<std::string, std::function<void(PHAREDict&)>> const refused{
         {"dipole", externalField(ExternalFieldUpdaterType::Dipole, false)},
         {"time dependent external field",
          externalField(ExternalFieldUpdaterType::UserDefined, true)},
         {"planet", [](auto& sim) { sim["planet"]["radius"] = 1.; }},
-        {"physical face", [](auto& sim) { sim["grid"]["periodicities"]["y"] = false; }},
+        {"dipole with a periodic direction",
+         [=](auto& sim) {
+             externalField(ExternalFieldUpdaterType::Dipole, false)(sim);
+             sim["grid"]["periodicities"]["x"] = false;
+         }},
+        {"reflective face", face(BoundaryType::Reflective)},
+        {"hybrid inflow face", face(BoundaryType::SuperMagnetofastHybridInflow)},
         {"Hall limiter of the hybrid levels only",
          [](auto& sim) { sim["electrons"]["hall_limiter_coefficient"] = 0.1; }},
         {"other density floor in MHD",
@@ -807,6 +820,7 @@ TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
         PHAREDict dict;
         auto& sim                         = dict["simulation"];
         sim["models"]                     = models;
+        sim["dimension"]                  = 2;
         sim["algo"]["fv_method"]["hall"]  = true;
         sim["grid"]["periodicities"]["x"] = true;
         sim["grid"]["periodicities"]["y"] = true;
@@ -826,6 +840,13 @@ TEST(MHDHybridConfig, WhatOnlyOneModelSupportsIsRefusedWithBothModels)
     EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"}, [](auto& sim) {
         sim["electrons"]["hall_limiter_coefficient"]         = 0.1;
         sim["algo"]["fv_method"]["hall_limiter_coefficient"] = 0.1;
+    }));
+    for (auto const type : {BoundaryType::Open, BoundaryType::SuperMagnetofastInflow})
+        EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"}, face(type)));
+    EXPECT_NO_THROW(configOf({"MHDModel", "HybridModel"}, [&](auto& sim) {
+        externalField(ExternalFieldUpdaterType::Dipole, false)(sim);
+        sim["grid"]["periodicities"]["x"] = false;
+        sim["grid"]["periodicities"]["y"] = false;
     }));
     for (auto const& [name, change] : refused)
     {

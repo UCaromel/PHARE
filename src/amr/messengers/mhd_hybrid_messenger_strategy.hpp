@@ -2,6 +2,7 @@
 #define PHARE_MHD_HYBRID_MESSENGER_STRATEGY_HPP
 
 #include "core/def.hpp"
+#include "core/boundary/boundary_defs.hpp"
 #include "core/logger.hpp"
 #include "core/data/ndarray/ndarray_vector.hpp"
 #include "core/models/external_field_updater_defs.hpp"
@@ -25,6 +26,7 @@
 #include "amr/messengers/composite_refine_patch_strategy.hpp"
 #include "amr/messengers/refinement_config.hpp"
 #include "amr/messengers/refiner_pool.hpp"
+#include "amr/physical_models/both_models.hpp"
 #include "amr/resources_manager/amr_utils.hpp"
 #include "amr/samrai.hpp"
 #include "amr/data/field/field_variable_fill_pattern.hpp"
@@ -102,7 +104,7 @@ namespace amr
         static MHDHybridConfig FROM(PHARE::initializer::PHAREDict const& dict)
         {
             auto const& simulation = dict["simulation"];
-            if (bothModels_(simulation))
+            if (hasBothModels(simulation))
                 refuseUnsupported_(simulation);
             bool const hasOhm = simulation.contains("algo") and simulation["algo"].contains("ohm");
             auto const ohm    = hasOhm ? core::OhmInfo::FROM(simulation["algo"]["ohm"])
@@ -139,17 +141,6 @@ namespace amr
         }
 
     private:
-        static bool bothModels_(PHARE::initializer::PHAREDict const& simulation)
-        {
-            if (!simulation.contains("models"))
-                return false;
-            auto const models = simulation["models"].template to<std::vector<std::string>>();
-            auto const has    = [&](std::string const& name) {
-                return std::find(models.begin(), models.end(), name) != models.end();
-            };
-            return has("MHDModel") and has("HybridModel");
-        }
-
         static void refuseUnsupported_(PHARE::initializer::PHAREDict const& simulation)
         {
             auto const refuseIf = [](bool const isAsked, std::string const& why) {
@@ -160,11 +151,18 @@ namespace amr
                      "the MHD levels of a run with both models must solve Hall MHD (hall = true), "
                      "ideal MHD below a hybrid level is not supported");
             if (simulation.contains("external_field"))
-                refuseUnsupportedExternalField_(simulation["external_field"]);
+                refuseUnsupportedExternalField_(simulation);
             refuseIf(simulation.contains("planet"), "a planet is not supported with both models");
             for (std::string const direction : {"x", "y", "z"})
-                refuseIf(!cppdict::get_value(simulation, "grid/periodicities/" + direction, true),
-                         "a run with both models is periodic in every direction");
+                for (std::string const side : {"lower", "upper"})
+                    refuseIf(!isSupportedFace_(cppdict::get_value(
+                                 simulation, "grid/domain_boundaries/" + direction + side + "/type",
+                                 core::BoundaryType::None)),
+                             "the " + direction + side
+                                 + " face must be open or super-magnetofast-inflow");
+            refuseIf(simulation.contains("algo") and simulation["algo"].contains("ohm")
+                         and simulation["algo"]["ohm"].contains("damping_layers"),
+                     "the faces belong to the MHD levels, which have no damping layer");
             for (std::string const option : {"density_floor", "hall_limiter_coefficient"})
                 refuseIf(cppdict::get_value(simulation, "algo/fv_method/" + option, 0.)
                              != cppdict::get_value(simulation, "electrons/" + option, 0.),
@@ -172,16 +170,34 @@ namespace amr
             refuseIf(anyIonSource_(simulation), "an ion source is not supported with both models");
         }
 
-        static void
-        refuseUnsupportedExternalField_(PHARE::initializer::PHAREDict const& externalField)
+        // None: a periodic direction (core::validatePhysicalBoundariesDeclared)
+        static bool isSupportedFace_(core::BoundaryType const type)
         {
+            return type == core::BoundaryType::None or type == core::BoundaryType::Open
+                   or type == core::BoundaryType::SuperMagnetofastInflow;
+        }
+
+        static void refuseUnsupportedExternalField_(PHARE::initializer::PHAREDict const& simulation)
+        {
+            auto const& externalField = simulation["external_field"];
             if (cppdict::get_value(externalField, "is_time_dependent", false))
                 throw std::runtime_error("MHD-hybrid coupling: the external field must be static, "
                                          "the hybrid solver has no dB0/dt term");
             if (externalField["type"].template to<int>()
-                == static_cast<int>(core::ExternalFieldUpdaterType::Dipole))
-                throw std::runtime_error("MHD-hybrid coupling: a dipole is not periodic, a run "
-                                         "with both models is, in every direction");
+                    == static_cast<int>(core::ExternalFieldUpdaterType::Dipole)
+                and anyPeriodicDirection_(simulation))
+                throw std::runtime_error("MHD-hybrid coupling: a dipole is not periodic, it needs "
+                                         "physical faces in every direction");
+        }
+
+        static bool anyPeriodicDirection_(PHARE::initializer::PHAREDict const& simulation)
+        {
+            std::array<std::string, 3> const directions{"x", "y", "z"};
+            auto const dimension = cppdict::get_value(simulation, "dimension", 3);
+            return std::any_of(
+                directions.begin(), directions.begin() + dimension, [&](auto const& direction) {
+                    return cppdict::get_value(simulation, "grid/periodicities/" + direction, true);
+                });
         }
 
         static bool anyIonSource_(PHARE::initializer::PHAREDict const& simulation)
@@ -435,6 +451,7 @@ namespace amr
         void registerLevel(hierarchy_ptr const& hierarchy, int const levelNumber) override
         {
             assertFirstLevel_(levelNumber);
+            throwIfNearPhysicalFace_(*hierarchy, levelNumber);
             hierarchy_ = hierarchy;
             interLevelBuiltOn_.reset();
             removeInterLevelSchedules_(levelNumber);
@@ -654,7 +671,7 @@ namespace amr
         }
 
 
-        // nothing to apply: a run with both models has no physical face (MHDHybridConfig)
+        // nothing to apply: no hybrid level comes near a physical face (throwIfNearPhysicalFace_)
         void applyParticleBoundaryConditions(IonsT& /*ions*/, level_t& /*level*/,
                                              double const /*time*/,
                                              core::ParticleBoundaryStage const /*stage*/) override
@@ -1053,6 +1070,73 @@ namespace amr
                     "MHD-hybrid messenger used for level " + std::to_string(levelNumber)
                     + ", it handles the first hybrid level " + std::to_string(firstLevel_)
                     + " only (finer hybrid levels are not supported yet)");
+        }
+
+
+        /**
+         * @brief The physical faces have a boundary condition on the MHD levels only: throws if the
+         * first hybrid level, just made, regridded or restarted, is so close to one that a fill of
+         * a hybrid level would need values beyond it. Finer hybrid levels are nested in this one.
+         * Every rank sees the boxes of all of them, so all throw or none does.
+         */
+        void throwIfNearPhysicalFace_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                      int const levelNumber) const
+        {
+            auto const& level    = *hierarchy.getPatchLevel(levelNumber);
+            auto const ratio     = level.getRatioToCoarserLevel();
+            auto const domain    = physicalDomainClipFor<dimension>(hierarchy, level);
+            int const cellsAsked = cellsFromPhysicalFaces_(hierarchy);
+
+            for (auto const& box : level.getBoxLevel()->getGlobalizedVersion().getGlobalBoxes())
+            {
+                if (box.isPeriodicImage())
+                    continue;
+                for (int d = 0; d < static_cast<int>(dimension); ++d)
+                {
+                    int const toLower = (box.lower(d) - domain.lower[d]) / ratio(d);
+                    int const toUpper = (domain.upper[d] - box.upper(d)) / ratio(d);
+                    if (std::min(toLower, toUpper) >= cellsAsked)
+                        continue;
+                    throw std::runtime_error(
+                        "MHD-hybrid coupling: level " + std::to_string(levelNumber)
+                        + ", the first hybrid level, comes to "
+                        + std::to_string(std::min(toLower, toUpper)) + " cells of level "
+                        + std::to_string(levelNumber - 1) + " from the " + std::string{"xyz"[d]}
+                        + (toLower < toUpper ? "lower" : "upper")
+                        + " face, which only the MHD levels can touch: it must stay at least "
+                        + std::to_string(cellsAsked) + " cells away");
+                }
+            }
+        }
+
+        /**
+         * @brief How far from a physical face the first hybrid level must stay, in cells of the
+         * last MHD level: the ghosts of the widest field filled on it (the MHD state), in these
+         * cells, and the stencil of the refinement they are filled with. The cells read are then
+         * all in the domain, for E and the ion moments too, which have no boundary condition.
+         *
+         * A second hybrid level whose border is that of the first one reads as far with the same
+         * stencil: with g ghosts and a stencil of w cells, it reads r = g/2 + w cells of the first
+         * hybrid level beyond it, hence r/2 + w <= r cells of the MHD level (g <= 4, w >= 1,
+         * rounded up). Its level ghost particles are split in the same fills as the MHD state: w is
+         * then at least the stencil of the split.
+         */
+        int cellsFromPhysicalFaces_(SAMRAI::hier::PatchHierarchy const& hierarchy) const
+        {
+            SAMRAI::tbox::Dimension const dim{static_cast<unsigned short>(dimension)};
+            auto stencil = makeShadowStrategy_()->getRefineOpStencilWidth(dim);
+            for (auto const& op :
+                 {mhdFieldRefineOp_, mhdVecFieldRefineOp_, mhdBRefineOp_, Etot1RefineOp_,
+                  EfieldRefineOp_, chargeDensityRefineOp_, chargeFluxRefineOp_})
+                stencil.max(op->getStencilWidth(dim));
+            int width = stencil.max();
+            if (hierarchy.getMaxNumberOfLevels() > firstLevel_ + 1)
+                width = std::max(width,
+                                 static_cast<int>(core::ghostWidthForParticles<interpOrder>()));
+
+            auto constexpr ratio  = static_cast<int>(refinementRatio);
+            auto constexpr ghosts = static_cast<int>(MHDLayout::options.field_ghost_width);
+            return (ghosts + ratio - 1) / ratio + width;
         }
 
 

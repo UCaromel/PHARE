@@ -11,7 +11,6 @@ import numpy as np
 
 from ..core import phare_utilities
 from . import global_vars
-from .simulation import is_coupled
 
 _AXES = ("x", "y", "z")
 _CPPDICT_PATH = "simulation/external_field"
@@ -321,8 +320,8 @@ class DipoleExternalField(ExternalMagneticField):
     after the :class:`~pyphare.pharein.Simulation` and before the model.
 
     In a Hybrid simulation the magnetic field given to the model is then the part the
-    run evolves, B1 = B - B0, and no direction can be periodic, as a dipole is not. A run
-    with both models, periodic in every direction, does not accept a dipole.
+    run evolves, B1 = B - B0. In a Hybrid simulation, and in a run with both models, no
+    direction can be periodic, as a dipole is not.
 
     **Usage example:**
 
@@ -362,15 +361,11 @@ class DipoleExternalField(ExternalMagneticField):
         self.potential = tuple(self._potential_component(k) for k in range(3))
         self.mesh_size = sim.dl
 
-        if is_coupled(sim.model_options):
-            raise ValueError(
-                "Error: a dipole external field is not periodic, and a run with both models is "
-                "in every direction: give a periodic potential to UserDefinedExternalField"
-            )
         if _is_hybrid(sim) and any(sim.periodicities):
             raise ValueError(
                 "Error: a dipole external field is not periodic, it needs domain_boundaries "
-                f"in every direction of a hybrid simulation; periodic: {sim.periodicities}"
+                "in every direction of a hybrid simulation, or of a run with both models; "
+                f"periodic: {sim.periodicities}"
             )
 
         sim.set_external_field(self)

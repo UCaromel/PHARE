@@ -796,12 +796,7 @@ def check_coupled_run(**kwargs):
     if kwargs["time_stepper"].mode != "constant":
         raise ValueError("Error: a run with both models needs a fixed time_step")
 
-    # the hybrid level ghosts beyond a physical face have no boundary condition in such a run
-    if not all(kwargs["periodicities"]):
-        raise ValueError(
-            "Error: a run with both models is periodic in every direction, "
-            "domain_boundaries are not supported"
-        )
+    check_coupled_face_types(kwargs["domain_boundaries"])
 
     # each model writes its own levels: files of one layout for the whole hierarchy are not
     # written
@@ -823,6 +818,55 @@ def check_coupled_run(**kwargs):
             f"Error: a run with both models needs smallest_patch_size({smallest_patch_size}) "
             f"larger than the widest ghost layer of the two models ({ghosts})"
         )
+
+    if kwargs["refinement"] == "boxes":
+        check_hybrid_boxes_away_from_faces(ghosts, **kwargs)
+
+
+def check_coupled_face_types(domain_boundaries):
+    """The faces of a run with both models belong to the MHD levels."""
+    for location, face in domain_boundaries.items():
+        if face.type not in ("none", "open", "super-magnetofast-inflow"):
+            raise ValueError(
+                f"Error: a run with both models does not support the boundary type {face.type!r} "
+                f"at {location!r}, only 'open' and 'super-magnetofast-inflow'"
+            )
+        if getattr(face, "damping_layer", None) is not None:
+            raise ValueError(
+                f"Error: 'damping_layer' at {location!r}: the faces of a run with both models "
+                "belong to the MHD levels, which have no damping layer"
+            )
+
+
+def hybrid_cells_from_faces(ghosts, interp_order, several_hybrid_levels):
+    """How far from a physical face the first hybrid level must stay, in cells of the last MHD
+    level: its ghosts and the stencil they are refined with, all inside the domain. As
+    MHDHybridMessengerStrategy::cellsFromPhysicalFaces_ in C++, which checks every level made."""
+    # 1 for the fields; a finer hybrid level also splits particles, over their ghost width
+    stencil = [1, 2, 2][interp_order - 1] if several_hybrid_levels else 1
+    return (ghosts + 1) // 2 + stencil
+
+
+def check_hybrid_boxes_away_from_faces(ghosts, **kwargs):
+    """With tagging, where the levels are not known yet, C++ alone checks it."""
+    first_hybrid_level = kwargs["max_mhd_level"]
+    several_hybrid_levels = kwargs["max_nbr_levels"] > first_hybrid_level + 1
+    asked = hybrid_cells_from_faces(
+        ghosts, kwargs["interp_order"], several_hybrid_levels
+    )
+    level = first_hybrid_level - 1
+    boxes = as_list_per_level(kwargs["refinement_boxes"])[f"L{level}"]
+    cells = np.asarray(kwargs["cells"]) * kwargs["refinement_ratio"] ** level
+    for box in boxes:
+        for d, periodic in enumerate(kwargs["periodicities"]):
+            distances = {"lower": box.lower[d], "upper": cells[d] - 1 - box.upper[d]}
+            side = min(distances, key=distances.get)
+            if not periodic and distances[side] < asked:
+                raise ValueError(
+                    f"Error: Box({box}) of level {level} makes a hybrid level "
+                    f"{distances[side]} cells away from the {'xyz'[d]}{side} face, which only "
+                    f"the MHD levels can touch: it must stay at least {asked} cells away"
+                )
 
 
 coupled_boundary_fluxes = ["moments", "crossings_mass", "crossings"]
@@ -1441,7 +1485,7 @@ class Simulation:
         currently runs either a Hybrid (kinetic ions / fluid electrons) or an MHD
         simulation, never a mix of both in the same hierarchy.
 
-        * **model_options** (``str`` or ``list``), {"HybridModel" (default), "MHDModel"}, which physics this simulation evolves. ``["MHDModel", "HybridModel"]`` runs MHD on the coarse levels and hybrid on the finer ones (in development). Such a run needs the Hall term in MHD (`hall=True`; ideal MHD below a hybrid level is not supported), an ion charge per unit mass of 1 over its populations, `gamma` equal to the adiabatic index of the particles (5/3), a fixed `time_step`, a `smallest_patch_size` larger than the widest ghost layer of the two models, and a domain periodic in every direction; it takes no :class:`~pyphare.pharein.Planet` and no ion source, and an external field only if it is static and periodic; its ion populations are declared in :class:`~pyphare.pharein.MHDModel`. Its diagnostics are written in the "phareh5" format only, each quantity on the levels of its model: :class:`~pyphare.pharein.MHDDiagnostics` on the MHD levels, fluid, particle and E diagnostics on the hybrid levels, B (and tags) on every level of one file. When the regrid removes hybrid cells, they keep the MHD density of the last synchronisation rather than the mass of their particles, so the total mass changes there by a zero-mean amount of the size of the particle noise (cells that become hybrid conserve mass exactly).
+        * **model_options** (``str`` or ``list``), {"HybridModel" (default), "MHDModel"}, which physics this simulation evolves. ``["MHDModel", "HybridModel"]`` runs MHD on the coarse levels and hybrid on the finer ones (in development). Such a run needs the Hall term in MHD (`hall=True`; ideal MHD below a hybrid level is not supported), an ion charge per unit mass of 1 over its populations, `gamma` equal to the adiabatic index of the particles (5/3), a fixed `time_step`, and a `smallest_patch_size` larger than the widest ghost layer of the two models. The physical faces (`domain_boundaries`, of type "open" or "super-magnetofast-inflow") belong to the MHD levels: the hybrid levels must stay a few cells of the last MHD level away from them (2 to 4, given by the error raised otherwise, when the boxes are read or when a level is made). Such a run takes no :class:`~pyphare.pharein.Planet` and no ion source, and an external field only if it is static, and periodic in the periodic directions; its ion populations are declared in :class:`~pyphare.pharein.MHDModel`. Its diagnostics are written in the "phareh5" format only, each quantity on the levels of its model: :class:`~pyphare.pharein.MHDDiagnostics` on the MHD levels, fluid, particle and E diagnostics on the hybrid levels, B (and tags) on every level of one file. When the regrid removes hybrid cells, they keep the MHD density of the last synchronisation rather than the mass of their particles, so the total mass changes there by a zero-mean amount of the size of the particle noise (cells that become hybrid conserve mass exactly).
         * **max_mhd_level** (``int``), default=0, number of AMR levels evolved with MHD. Must be <= `max_nbr_levels`; for an MHD simulation it is typically set equal to `max_nbr_levels` (every level is MHD). With both models, levels [0, max_mhd_level) are MHD and the levels above are hybrid, so 0 < max_mhd_level < max_nbr_levels.
         * **gamma** (``float``), default=5/3, adiabatic index (heat capacity ratio) of the MHD fluid.
         * **eta** (``float``), default=0.0, MHD resistivity.
@@ -1464,7 +1508,7 @@ class Simulation:
         * **description** (``string``), [default=None] arbitrary string for per simulation context - injected in output files when feasible
         * **strict** (``bool``), turns warnings into errors (default False)
         * **dry_run** (``bool``), default=False (or the `PHARE_DRY_RUN` environment variable if set), builds and validates the simulation - constructing models, populating the dict, building the hierarchy - without actually initializing or advancing it. `Simulator.initialize()`, `advance()` and `run()` become no-ops. Useful to check that a script is well-formed without paying for a real run.
-        * **domain_boundaries** (``dict``) domain boundaries per location (e.g. "xlower"); a direction is periodic unless both of its locations are given (MHD only)
+        * **domain_boundaries** (``dict``) domain boundaries per location (e.g. "xlower"); a direction is periodic unless both of its locations are given
     """
 
     @checker

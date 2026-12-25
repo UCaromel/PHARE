@@ -796,7 +796,8 @@ class TestDampingLayer(unittest.TestCase):
         self.assertEqual(1, len(messages))
         self.assertIn("'xlower'", messages[0])
         self.assertIn("'xupper'", messages[0])
-        self.assertEqual(1, len(warned(two_open, ["MHDModel", "HybridModel"])))
+        # the faces of a run with both models are those of MHD
+        self.assertEqual([], warned(two_open, ["MHDModel", "HybridModel"]))
         self.assertEqual([], warned(two_open, ["MHDModel"]))
         _, periodic = boundary.resolve_boundaries(2)
         self.assertEqual([], warned(periodic, ["HybridModel"]))

@@ -73,6 +73,7 @@ set( SOURCES_INC
      solvers/solver_ppc.hpp
      solvers/solver_mhd.hpp
      physical_models/physical_model.hpp
+     physical_models/both_models.hpp
      physical_models/hybrid_model.hpp
      physical_models/mhd_model.hpp
      multiphysics_integrator.hpp

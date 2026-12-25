@@ -1088,10 +1088,6 @@ class TestCoupledSimulation(unittest.TestCase):
     def test_what_only_one_model_supports_is_refused(self):
         refused = "a run with both models does not support"
 
-        faces = {"xlower": {"type": "open"}, "xupper": {"type": "open"}}
-        with self.assertRaisesRegex(ValueError, "periodic in every direction"):
-            self.simulation(domain_boundaries=faces)
-
         self.simulation()
         with self.assertRaisesRegex(ValueError, "planet"):
             ph.Planet(center=(10.0, 10.0), radius=2.0)
@@ -1102,6 +1098,117 @@ class TestCoupledSimulation(unittest.TestCase):
         self.simulation()
         ph.MHDModel(protons={})
         ph.ElectronModel(closure="isothermal", Te=0.1, density_floor=0.02)
+
+    @staticmethod
+    def faces(directions, **face):
+        face = face or {"type": "open"}
+        return {f"{d}{side}": face for d in directions for side in ("lower", "upper")}
+
+    def test_the_hybrid_boxes_stay_away_from_the_faces(self):
+        """both sides of the check: the smallest distance, and one cell closer"""
+        from pyphare.core.box import Box2D
+
+        # interpolation order, reconstruction, second hybrid level, cells asked
+        cases = [
+            (1, "Constant", False, 2),
+            (1, "WENOZ", False, 3),
+            (2, "Constant", False, 3),
+            (3, "WENOZ", False, 3),
+            (1, "WENOZ", True, 3),
+            (2, "WENOZ", True, 4),
+            (3, "Constant", True, 4),
+        ]
+        for interp_order, reconstruction, second_level, asked in cases:
+
+            def simulation(directions, lower, upper):
+                boxes = {"L0": {"B0": [lower, upper]}}
+                if second_level:
+                    boxes["L1"] = {"B0": Box2D(30, 49)}
+                return self.simulation(
+                    interp_order=interp_order,
+                    reconstruction=reconstruction,
+                    refinement_boxes=boxes,
+                    domain_boundaries=self.faces(directions),
+                )
+
+            near, far = asked, 39 - asked
+            with self.subTest(interp_order=interp_order, reconstruction=reconstruction):
+                sim = simulation("xy", (near, near), (far, far))
+                self.assertEqual(list(sim.periodicities), [False, False])
+                for lower, upper, face in (
+                    ((near - 1, near), (far, far), "xlower"),
+                    ((near, near - 1), (far, far), "ylower"),
+                    ((near, near), (far + 1, far), "xupper"),
+                    ((near, near), (far, far + 1), "yupper"),
+                ):
+                    refusal = f"{asked - 1} cells away from the {face} face.* {asked} cells"
+                    with self.assertRaisesRegex(ValueError, refusal):
+                        simulation("xy", lower, upper)
+                # a periodic direction is not looked at
+                simulation("x", (near, near - 1), (far, far + 1))
+                with self.assertRaisesRegex(ValueError, "xlower"):
+                    simulation("x", (near - 1, near), (far, far))
+
+    def test_the_boxes_are_counted_in_cells_of_the_last_mhd_level(self):
+        from pyphare.core.box import Box2D
+
+        def simulation(lower):
+            return self.simulation(
+                refinement_boxes={"L0": {"B0": Box2D(0, 39)}, "L1": {"B0": Box2D(lower, 76)}},
+                max_mhd_level=2,
+                domain_boundaries=self.faces("xy"),
+            )
+
+        simulation(3)
+        with self.assertRaisesRegex(ValueError, "of level 1 makes a hybrid level 2 cells"):
+            simulation(2)
+
+    def test_with_tagging_the_faces_are_checked_when_a_level_is_made(self):
+        kwargs = self.kwargs(domain_boundaries=self.faces("xy"))
+        del kwargs["refinement_boxes"]
+        simulation.Simulation(**kwargs, refinement="tagging", max_nbr_levels=2)
+
+    def test_the_faces_are_those_of_mhd(self):
+        import warnings
+
+        inflow = {
+            "type": "super-magnetofast-inflow",
+            "density": 1.0,
+            "velocity": (4.0, 0.0, 0.0),
+            "B": (0.5, 0.0, 0.0),
+            "pressure": 1.0,
+        }
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # nor the warning of the hybrid open faces
+            self.simulation(
+                domain_boundaries={"xlower": inflow, "xupper": {"type": "open"}}
+            )
+        wind = {
+            "type": "super-magnetofast-hybrid-inflow",
+            "B": (0.5, 0.0, 0.0),
+            "velocity": (4.0, 0.0, 0.0),
+            "populations": {"protons": {"density": 1.0, "vth": (0.3, 0.3, 0.3)}},
+        }
+        for face in ({"type": "reflective"}, wind):
+            with self.assertRaisesRegex(ValueError, f"boundary type '{face['type']}'"):
+                self.simulation(
+                    domain_boundaries={"xlower": face, "xupper": {"type": "open"}}
+                )
+        layer = {"thickness": 2, "eta_max": 0.1}
+        with self.assertRaisesRegex(ValueError, "no damping layer"):
+            self.simulation(
+                domain_boundaries=self.faces("x", type="open", damping_layer=layer)
+            )
+
+    def test_a_dipole_needs_faces_in_every_direction(self):
+        dipole = dict(position=(10.0, 10.0), moment=(0.0, 1.0), radius=2.0)
+        for directions in ("", "x", "y"):
+            sim = self.simulation(domain_boundaries=self.faces(directions))
+            with self.assertRaisesRegex(ValueError, "not periodic"):
+                ph.DipoleExternalField(**dipole)
+            self.assertIsNone(sim.external_field)
+        sim = self.simulation(domain_boundaries=self.faces("xy"))
+        self.assertIs(ph.DipoleExternalField(**dipole), sim.external_field)
 
     def test_the_mhd_hall_term_takes_the_density_of_the_electron_model(self):
         self.simulation()
@@ -1122,7 +1229,7 @@ class TestCoupledSimulation(unittest.TestCase):
                 self.simulation(**option)
 
     def test_external_field(self):
-        """static and periodic only, as the hybrid model and the box of such a run are"""
+        """static, as in the hybrid model, and a dipole in a box without a periodic direction"""
         sim = self.simulation()
         with self.assertRaisesRegex(ValueError, "a dipole external field is not periodic"):
             ph.DipoleExternalField(position=(10.0, 10.0), moment=(0.0, 1.0), radius=2.0)
