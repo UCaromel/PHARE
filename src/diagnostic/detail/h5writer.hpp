@@ -157,7 +157,7 @@ public:
 
     static std::string getFullPatchPath(std::string timestamp, int iLevel, std::string globalCoords)
     {
-        return "/t/" + timestamp + "/pl" + std::to_string(iLevel) + "/p" + globalCoords;
+        return timePath_(timestamp) + "/pl" + std::to_string(iLevel) + "/p" + globalCoords;
     }
 
     template<typename Type, typename Size>
@@ -226,6 +226,8 @@ public:
 
 
 private:
+    static std::string timePath_(std::string const& timestamp) { return "/t/" + timestamp; }
+
     double timestamp_ = 0;
     std::string filePath_;
     std::string patchPath_; // is passed around as "virtual write()" has no parameters
@@ -274,6 +276,11 @@ private:
     friend class H5TypeWriter<This>;
 
     // used by friends start
+    std::string timePath() const
+    {
+        return timePath_(core::to_string_with_precision(timestamp_, timestamp_precision));
+    }
+
     std::string getPatchPathAddTimestamp(int iLevel, std::string globalCoords)
     {
         return getFullPatchPath(core::to_string_with_precision(timestamp_, timestamp_precision),
@@ -296,6 +303,8 @@ void H5Writer<ModelView>::dump(std::vector<DiagnosticProperties*> const& diagnos
     if constexpr (solver::is_hybrid_model_v<Model_t>)
         fileAttributes_["interpOrder"] = GridLayout::options.interp_order;
     fileAttributes_["layoutType"] = modelView_.getLayoutTypeString();
+    if (modelView_.externalFieldInB()) // read by pharesee: J is not the curl of EM_B
+        fileAttributes_["external_field_in_B"] = std::size_t{1};
     fileAttributes_["domain_box"] = modelView_.domainBox();
     fileAttributes_["cell_width"] = modelView_.cellWidth();
     fileAttributes_["origin"]     = modelView_.origin();

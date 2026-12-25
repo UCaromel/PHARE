@@ -91,7 +91,9 @@ namespace solver
             model.initialize(level);
             messenger.fillRootGhosts(model, level, time);
             keepOwnedParticles_(hierarchy, 0, level, model);
+            model.removeIonsInsidePlanet(level);
             depositMoments_(0, level, model, messenger, time);
+            fillIonMomentGhosts_(hierarchy, level, model, messenger, time);
             computeJ_(level, model, time);
             computeE_(level, model, messenger, time);
             messenger.prepareStep(model, level, time);
@@ -109,6 +111,7 @@ namespace solver
                                          "its old level");
             auto& level = amr_types::getLevel(*hierarchy, 0);
             messenger.regrid(hierarchy, 0, oldLevel, model, time);
+            fillIonMomentGhosts_(hierarchy, level, model, messenger, time);
             keepOwnedParticles_(hierarchy, 0, level, model);
             computeJ_(level, model, time);
             messenger.prepareStep(model, level, time);
@@ -138,14 +141,34 @@ namespace solver
         }
 
         // a finer level's particles and fields in place (initLevel or regrid): the particles
-        // kept on their owning patch, the moments deposited, J, the old copies for the next step
+        // kept on their owning patch and out of the planet, the moments deposited, J, E in the
+        // planet, the old copies for the next step
         void finishRefined_(hierarchy_ptr const& hierarchy, int const levelNumber, auto& level,
                             HybridModel& model, HybridMessenger& messenger, double const time)
         {
             keepOwnedParticles_(hierarchy, levelNumber, level, model);
+            model.removeIonsInsidePlanet(level);
             depositMoments_(levelNumber, level, model, messenger, time);
+            fillIonMomentGhosts_(hierarchy, level, model, messenger, time);
             computeJ_(level, model, time);
+            setElectricFieldInsidePlanet(level, model);
             messenger.prepareStep(model, level, time);
+        }
+
+        // the level ghost particles complete the domain nodes, border included, but not the
+        // node beyond the level that Ohm reads: the total density and charge flux ghosts are
+        // refined from the coarser level in space and time, like E and B. On all the levels, the
+        // node beyond a physical face takes the value of the face's boundary condition
+        void fillIonMomentGhosts_(hierarchy_ptr const& hierarchy, auto& level, HybridModel& model,
+                                  HybridMessenger& messenger, double const time)
+        {
+            auto& ions = model.state.ions;
+            {
+                // the time interpolation weight comes from the destination's time stamp
+                TimeSetter setIonsTime{level, model, time};
+                setIonsTime(ions);
+            }
+            messenger.fillIonMomentGhosts(hierarchy, ions, level, time);
         }
 
         // overlapping patches were each filled over their whole domain, keep particles only on
@@ -162,8 +185,8 @@ namespace solver
 
         // the moments from the particles: the domain ones, the level ghost ones (held by every
         // patch whose ghost box covers them, deposited by one of them), the border sums, then
-        // the totals. Moments are not time interpolated: their level ghost nodes come from the
-        // level ghost particles
+        // the totals. The level ghost nodes stay incomplete: fillIonMomentGhosts_ refines those of
+        // the totals
         void depositMoments_(int const levelNumber, auto& level, HybridModel& model,
                              HybridMessenger& messenger, double const time)
         {
@@ -179,17 +202,20 @@ namespace solver
             if (!isRootLevel(levelNumber))
                 messenger.depositLevelGhostParticlesOld(ions, level);
 
+            // add what the physical faces give to the moments (the stock beyond an inflow or
+            // open face, the mirror of a reflective face), as the solver does after each push.
+            // On a refined level, only the conditions that act there (actsOnRefinedLevels).
+            messenger.applyParticleBoundaryConditions(ions, level, time,
+                                                      core::ParticleBoundaryStage::Moments);
+
             // nodes on ghost box overlaps lack the neighbours' contributions: += them
             messenger.fillFluxBorders(ions, level, time);
             messenger.fillDensityBorders(ions, level, time);
 
-            // every domain node complete, the totals
-            for (auto& patch : rm.enumerate(level, ions))
-            {
-                ions.computeChargeDensity();
-                ions.computeBulkVelocity();
-                ions.computeChargeFlux();
-            }
+            // every domain node complete, the totals. The ghost node beyond a refined level
+            // that Ohm reads is not: fillIonMomentGhosts_
+            for ([[maybe_unused]] auto& patch : rm.enumerate(level, ions))
+                ions.computeDensitiesAndFluxes();
         }
 
         // J is never communicated: Ampere on physical+1 (the layer Ohm reads) on every level and
@@ -209,8 +235,7 @@ namespace solver
             TimeSetter setTime{level, model, time};
             auto& E         = model.state.electromag.E;
             auto& electrons = model.state.electrons;
-            for (auto& patch : model.resourcesManager->enumerate(level, electrons))
-                electrons.update(amr::layoutFromPatch<GridLayoutT>(*patch));
+            updateElectrons(level, model);
             Ohm_t{ohm_info, level, model}(model.state.electromag.B, model.state.J, E, electrons);
             setTime(E);
             messenger.fillElectricGhosts(E, level, 0.);

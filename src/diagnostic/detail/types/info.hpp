@@ -44,6 +44,20 @@ public:
         DiagnosticProperties&, Attributes&,
         std::unordered_map<std::size_t, std::vector<std::pair<std::string, Attributes>>>&,
         std::size_t maxLevel) override;
+
+private:
+    using PatchAttributes
+        = std::unordered_map<std::size_t, std::vector<std::pair<std::string, Attributes>>>;
+
+    void writeParticleCounts_(DiagnosticProperties& diagnostic, Attributes& fileAttributes,
+                              PatchAttributes& patchAttributes, std::size_t maxLevel);
+
+    // totals over the domain, without the tree of levels and patches
+    void writeIonTalliesFile_(DiagnosticProperties& diagnostic, Attributes& fileAttributes,
+                              auto const& tallyOf);
+
+    // one group per population: its tally since the start of the run
+    void writeIonTallies_(HighFiveFile& file, auto const& tallyOf);
 };
 
 
@@ -51,7 +65,8 @@ template<typename H5Writer>
 void InfoDiagnosticWriter<H5Writer>::createFiles(DiagnosticProperties& diagnostic)
 {
     std::string tree{"/"};
-    checkCreateFileFor_(diagnostic, fileData_, tree, "particle_count");
+    checkCreateFileFor_(diagnostic, fileData_, tree, "particle_count", "absorbed_ions",
+                        "created_ions");
 }
 
 
@@ -86,6 +101,23 @@ void InfoDiagnosticWriter<H5Writer>::writeAttributes(
         patchAttributes,
     std::size_t maxLevel)
 {
+    if (diagnostic.quantity == "/absorbed_ions")
+        writeIonTalliesFile_(diagnostic, fileAttributes,
+                             [](auto const& pop) { return pop.absorbed(); });
+    else if (diagnostic.quantity == "/created_ions")
+        writeIonTalliesFile_(diagnostic, fileAttributes,
+                             [](auto const& pop) { return pop.created(); });
+    else
+        writeParticleCounts_(diagnostic, fileAttributes, patchAttributes, maxLevel);
+}
+
+
+template<typename H5Writer>
+void InfoDiagnosticWriter<H5Writer>::writeParticleCounts_(DiagnosticProperties& diagnostic,
+                                                          Attributes& fileAttributes,
+                                                          PatchAttributes& patchAttributes,
+                                                          std::size_t maxLevel)
+{
     auto& h5Writer = this->h5Writer_;
 
     std::size_t lvl_idx = -1, p_idx = 0;
@@ -115,6 +147,37 @@ void InfoDiagnosticWriter<H5Writer>::writeAttributes(
 
     writeAttributes_(diagnostic, Super::h5FileForQuantity(diagnostic), fileAttributes,
                      patchAttributes, maxLevel, defaultPatchAttributes);
+}
+
+
+template<typename H5Writer>
+void InfoDiagnosticWriter<H5Writer>::writeIonTalliesFile_(DiagnosticProperties& diagnostic,
+                                                          Attributes& fileAttributes,
+                                                          auto const& tallyOf)
+{
+    auto& file = Super::h5FileForQuantity(diagnostic);
+    writeIonTallies_(file, tallyOf);
+    Super::writeFileAttributes_(diagnostic, file, fileAttributes);
+}
+
+
+template<typename H5Writer>
+void InfoDiagnosticWriter<H5Writer>::writeIonTallies_(HighFiveFile& file, auto const& tallyOf)
+{
+    for (auto const& pop : h5Writer_.modelView().getIons())
+    {
+        core::IonTally const tally = tallyOf(pop);
+        std::vector<double> momentum;
+        for (double const component : tally.momentum)
+            momentum.push_back(mpi::sum(component));
+
+        Attributes totals;
+        totals["particles"]      = mpi::sum(static_cast<double>(tally.particles));
+        totals["mass"]           = mpi::sum(tally.mass);
+        totals["momentum"]       = momentum;
+        totals["kinetic_energy"] = mpi::sum(tally.kineticEnergy);
+        h5Writer_.writeGlobalAttributeDict(file, totals, h5Writer_.timePath() + "/" + pop.name());
+    }
 }
 
 

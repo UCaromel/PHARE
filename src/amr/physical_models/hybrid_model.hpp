@@ -4,16 +4,22 @@
 
 #include "amr/messengers/hybrid_messenger_info.hpp"
 #include "amr/physical_models/external_field_manager.hpp"
+#include "amr/physical_models/ion_tally_restart.hpp"
 #include "amr/physical_models/physical_model.hpp"
 #include "amr/resources_manager/resources_manager.hpp"
+#include "amr/physical_models/hybrid_lazy_moments.hpp"
 
 #include "core/boundary/boundary_manager.hpp"
 #include "core/data/ions/particle_initializers/particle_initializer_factory.hpp"
 #include "core/def.hpp"
 #include "core/models/hybrid_state.hpp"
+#include "core/models/planet.hpp"
 
 #include "initializer/data_provider.hpp"
 
+#include <array>
+#include <memory>
+#include <optional>
 #include <string>
 
 namespace PHARE::solver
@@ -44,7 +50,8 @@ public:
     using ions_type              = Ions;
     using particle_array_type    = Ions::particle_array_type;
     using resources_manager_type = amr::ResourcesManager<gridlayout_type, grid_type>;
-    using boundary_manager_type  = core::BoundaryManager<gridlayout_type, field_type>;
+    using boundary_manager_type
+        = core::BoundaryManager<gridlayout_type, field_type, particle_array_type>;
     using ParticleInitializerFactory
         = core::ParticleInitializerFactory<particle_array_type, gridlayout_type>;
     using external_field_manager_type = ExternalFieldManager<vecfield_type, gridlayout_type>;
@@ -55,8 +62,12 @@ public:
 
     core::HybridState<Electromag, Ions, Electrons> state;
     external_field_manager_type externalFieldManager;
+    std::optional<core::Planet<dimension>> const planet;
     std::shared_ptr<resources_manager_type> resourcesManager;
     std::shared_ptr<boundary_manager_type> boundaryManager;
+
+    // the ion momentum tensors, which only outputs need, computed when a diagnostic asks for them
+    amr::HybridLazyMoments<resources_manager_type, Ions, GridLayoutT> lazyMoments;
 
 
     void initialize(level_t& level) override;
@@ -70,6 +81,12 @@ public:
     {
         resourcesManager->allocate(state, patch, allocateTime);
         resourcesManager->allocate(externalFieldManager.state(), patch, allocateTime);
+    }
+
+
+    std::vector<std::pair<std::string, int>> restartPatchData() const override
+    {
+        return resourcesManager->restart_patch_data(externalFieldManager.state());
     }
 
 
@@ -93,17 +110,41 @@ public:
         : IPhysicalModel<AMR_Types>{model_name}
         , state{dict}
         , externalFieldManager{model_name, dict}
+        , planet{core::Planet<dimension>::FROM(dict)}
         , resourcesManager{_resourcesManager}
     {
-        // no boundary conditions in hybrid for now, but boundaryManager needed by the messenger, so
-        // we create a dummy one
+        if (externalFieldManager.isTimeDependent())
+            throw std::runtime_error("HybridModel: the external field must be static, the solver "
+                                     "has no dB0/dt term.");
+        if (planet)
+            absorbedIonsRestart_ = std::make_unique<IonTallyRestart<Ions>>(
+                state.ions, [](auto& pop) -> auto& { return pop.absorbed(); },
+                "PHARE_absorbed_ions");
+        if (state.ions.hasSource())
+            createdIonsRestart_ = std::make_unique<IonTallyRestart<Ions>>(
+                state.ions, [](auto& pop) -> auto& { return pop.created(); }, "PHARE_created_ions");
+
+        // Boundary conditions are registered for B and E, for the ion charge density and charge
+        // flux that Ohm's law needs one node beyond the domain, and one particle condition per ion
+        // population.
+        std::vector<core::HybridQuantity::Scalar> const scalarQuantities = {
+            core::HybridQuantity::Scalar::rho,
+        };
+        std::vector<core::HybridQuantity::Vector> const vectorQuantities = {
+            core::HybridQuantity::Vector::B,
+            core::HybridQuantity::Vector::E,
+            core::HybridQuantity::Vector::V,
+        };
+
         if (dict.contains("grid"))
             core::validatePhysicalBoundariesDeclared<dimension>(dict["grid"]);
         auto const has_bcs = dict.contains("grid") && dict["grid"].contains("domain_boundaries");
         boundaryManager    = std::make_shared<boundary_manager_type>(
             has_bcs ? dict["grid"]["domain_boundaries"] : PHARE::initializer::PHAREDict{},
-            std::vector<core::HybridQuantity::Scalar>{},
-            std::vector<core::HybridQuantity::Vector>{});
+            scalarQuantities, vectorQuantities,
+            typename boundary_manager_type::Options{
+                .populations = boundaryPopulations_(state.ions),
+            });
     }
 
     void initializeExternalField(level_t& level, double time) override
@@ -114,6 +155,25 @@ public:
     void updateExternalField(level_t& level, double time) override
     {
         externalFieldManager.update(*resourcesManager, level, time);
+    }
+
+    /**
+     * @brief Empties the planet of the ions the level was just given: loaded, split from the
+     * coarser level or taken from the level it replaces. They are not counted as absorbed.
+     */
+    void removeIonsInsidePlanet(level_t& level)
+    {
+        removeInsidePlanet_(level, [](auto& pop) { return std::array{&pop.domainParticles()}; });
+        removeLevelGhostIonsInsidePlanet(level);
+    }
+
+    //! same, for the level ghost ions only
+    void removeLevelGhostIonsInsidePlanet(level_t& level)
+    {
+        removeInsidePlanet_(level, [](auto& pop) {
+            return std::array{&pop.levelGhostParticles(), &pop.levelGhostParticlesOld(),
+                              &pop.levelGhostParticlesNew()};
+        });
     }
 
     virtual ~HybridModel() override {}
@@ -143,6 +203,54 @@ public:
     //-------------------------------------------------------------------------
 
     std::unordered_map<std::string, std::shared_ptr<core::NdArrayVector<dimension, int>>> tags;
+
+private:
+    std::unique_ptr<IonTallyRestart<Ions>> absorbedIonsRestart_; // with a planet only
+    std::unique_ptr<IonTallyRestart<Ions>> createdIonsRestart_;  // with an ion source only
+
+    void removeInsidePlanet_(level_t& level, auto const& particleArraysOf)
+    {
+        if (!planet)
+            return;
+
+        for (auto& patch : resourcesManager->enumerate(level, state.ions))
+        {
+            core::PlanetCells const insidePlanet{planet,
+                                                 amr::layoutFromPatch<gridlayout_type>(*patch)};
+            if (insidePlanet.empty())
+                continue;
+            for (auto& pop : state.ions)
+                for (auto* particles : particleArraysOf(pop))
+                    particles->erase_if(insidePlanet);
+        }
+    }
+
+    /** @brief Name, particles per cell, seed and charge of each population, read from its
+     *  particle initializer as ParticleInitializerFactory does, for the boundary conditions. */
+    static std::vector<core::ParticleBoundaryInfo> boundaryPopulations_(Ions const& ions)
+    {
+        std::vector<core::ParticleBoundaryInfo> populations;
+        populations.reserve(ions.size());
+        for (auto const& pop : ions)
+        {
+            auto const& info = pop.particleInitializerInfo();
+
+            std::optional<std::size_t> seed;
+            if (info.contains("init") and info["init"].contains("seed"))
+                seed = info["init"]["seed"].template to<std::optional<std::size_t>>();
+
+            // 0 if missing: only an inflow face needs it, and it refuses 0
+            std::uint32_t ppc = 0;
+            if (info.contains("nbr_part_per_cell"))
+                ppc = static_cast<std::uint32_t>(info["nbr_part_per_cell"].template to<int>());
+
+            populations.push_back({.name                = pop.name(),
+                                   .nbrParticlesPerCell = ppc,
+                                   .seed                = seed,
+                                   .charge              = pop.charge()});
+        }
+        return populations;
+    }
 };
 
 
@@ -185,8 +293,10 @@ void HybridModel<GridLayoutT, Electromag, Ions, Electrons, AMR_Types, Grid_t>::f
 {
     auto& hybridInfo = dynamic_cast<amr::HybridMessengerInfo&>(*info);
 
-    // only the charge density and the charge flux, which give the electron velocity,
-    // are communicated. The mass density and the bulk velocity are diagnostics only
+    // only the charge density and the charge flux are communicated: Ohm reads the density and
+    // the charge flux averaged to the E nodes, an average made after each communication
+    // (fillIonMomentGhosts, postSynchronize). The mass density and the bulk velocity are
+    // diagnostics only
     hybridInfo.modelMagnetic      = state.electromag.B.name();
     hybridInfo.modelElectric      = state.electromag.E.name();
     hybridInfo.modelIonDensity    = state.ions.chargeDensityName();
@@ -205,7 +315,8 @@ void HybridModel<GridLayoutT, Electromag, Ions, Electrons, AMR_Types, Grid_t>::f
     transform_(state.ions, hybridInfo.interiorParticles);
     transform_(state.ions, hybridInfo.levelGhostParticlesOld);
     transform_(state.ions, hybridInfo.levelGhostParticlesNew);
-    transform_(state.ions, hybridInfo.patchGhostParticles);
+    transform_(state.ions, hybridInfo.patchGhostParticles); // Might add more particle types in the
+                                                            // future, for reflective BC for example
 
     for (auto const& pop : state.ions)
     {

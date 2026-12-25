@@ -483,6 +483,20 @@ namespace amr
             copyLevelGhostOldToPushable_(level, ions);
             levelAt_(hybridModel, initDataTime);
         }
+        void fillIonMomentGhosts(IonsT& /*ions*/, level_t& /*level*/,
+                                 double const /*fillTime*/) override
+        {
+        }
+        void fillIonMomentGhosts(hierarchy_ptr const& /*hierarchy*/, IonsT& /*ions*/,
+                                 level_t& /*level*/, double const /*fillTime*/) override
+        {
+        }
+
+        void applyParticleBoundaryConditions(IonsT& /*ions*/, level_t& /*level*/,
+                                             double const /*time*/,
+                                             core::ParticleBoundaryStage const /*stage*/) override
+        {
+        }
 
 
         /**

@@ -75,6 +75,12 @@ public:
     }
 
 
+    std::vector<std::pair<std::string, int>> restartPatchData() const override
+    {
+        return resourcesManager->restart_patch_data(externalFieldManager.state());
+    }
+
+
     void fillMessengerInfo(std::unique_ptr<amr::IMessengerInfo> const& info) const override;
 
     NO_DISCARD auto setOnPatch(patch_t& patch)
@@ -108,7 +114,8 @@ public:
         auto const has_bcs = dict.contains("grid") && dict["grid"].contains("domain_boundaries");
         boundaryManager    = std::make_shared<boundary_manager_type>(
             has_bcs ? dict["grid"]["domain_boundaries"] : PHARE::initializer::PHAREDict{},
-            scalarQuantities, vectorQuantities, gamma_);
+            scalarQuantities, vectorQuantities,
+            typename boundary_manager_type::Options{.gamma = gamma_});
     }
 
     void initializeExternalField(level_t& level, double time) override

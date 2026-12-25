@@ -336,7 +336,12 @@ struct MockHybridModel
     };
 
     explicit MockHybridModel(std::uint32_t cells = 20)
-        : layout{TestGridLayout<gridlayout_type>::make(cells)}
+        : MockHybridModel{gridlayout_type{TestGridLayout<gridlayout_type>::make(cells)}}
+    {
+    }
+
+    explicit MockHybridModel(gridlayout_type const& patchLayout)
+        : layout{patchLayout}
         , state{{{"EM_E", layout, PHARE::core::HybridQuantity::Vector::E},
                  {"EM_B", layout, PHARE::core::HybridQuantity::Vector::B}}}
     {
@@ -861,6 +866,61 @@ TEST(PerQuantity, IndicatorReceivesThePatchLayout)
         allEqual(tagsOf(MeshSizeCriterion<Model>{quantitiesDict({{"rho", 0.9 * dx}})}, model), 1));
     EXPECT_TRUE(
         allEqual(tagsOf(MeshSizeCriterion<Model>{quantitiesDict({{"rho", 1.1 * dx}})}, model), 0));
+}
+
+// a patch of 20 x 20 cells of 0.05 whose lower corner is at (5, 5) in the domain
+template<typename GridLayout>
+GridLayout patchAwayFromDomainCorner(int levelNumber = 0)
+{
+    using PHARE::core::ConstArray;
+    using PHARE::core::Point;
+    return GridLayout{
+        ConstArray<double, 2>(0.05), ConstArray<std::uint32_t, 2>(20), Point<double, 2>{5., 5.},
+        PHARE::core::Box<int, 2>{Point<int, 2>{100, 100}, Point<int, 2>{119, 119}}, levelNumber};
+}
+
+TEST(PerQuantity, TagsOnlyInItsRegion)
+{
+    using Model = MockHybridModel<2>;
+    Model model{patchAwayFromDomainCorner<Model::gridlayout_type>()};
+    fillB(model, 1., 1., 0.);
+
+    auto dict                          = quantitiesDict({{"Bx", 0.5}, {"By", 2.}});
+    dict["Q0"]["region"]["lower"]["x"] = 5.1; // columns 2 to 4
+    dict["Q0"]["region"]["upper"]["x"] = 5.25;
+    dict["Q0"]["region"]["lower"]["y"] = 5.5; // rows 10 and above
+    dict["Q0"]["region"]["upper"]["y"] = 100.;
+
+    auto const tags = tagsOf(CellValueCriterion<Model>{dict}, model);
+    for (std::uint32_t iy = 0; iy < 20; ++iy)
+        for (std::uint32_t ix = 0; ix < 20; ++ix)
+            EXPECT_EQ(tagged(model, tags, ix, iy), ix >= 2 and ix <= 4 and iy >= 10)
+                << ix << " " << iy;
+
+    dict["Q1"]["threshold"] = 0.5; // the region of a quantity does not hold for the others
+    EXPECT_TRUE(allEqual(tagsOf(CellValueCriterion<Model>{dict}, model), 1));
+}
+
+TEST(PerQuantity, RefinesUpToItsFinestLevel)
+{
+    using Model = MockHybridModel<2>;
+    auto dict   = quantitiesDict({{"Bx", 0.5}, {"By", 0.5}});
+
+    dict["Q0"]["finest_level"] = 2;
+    dict["Q1"]["finest_level"] = 1;
+
+    auto const allTagged = [&](int levelNumber, double bx, double by) {
+        Model model{patchAwayFromDomainCorner<Model::gridlayout_type>(levelNumber)};
+        fillB(model, bx, by, 0.);
+        auto const tags = tagsOf(CellValueCriterion<Model>{dict}, model);
+        EXPECT_TRUE(allEqual(tags, 0) or allEqual(tags, 1));
+        return allEqual(tags, 1);
+    };
+    EXPECT_TRUE(allTagged(0, 1., 0.));
+    EXPECT_TRUE(allTagged(1, 1., 0.));
+    EXPECT_FALSE(allTagged(2, 1., 0.));
+    EXPECT_TRUE(allTagged(0, 0., 1.));
+    EXPECT_FALSE(allTagged(1, 0., 1.));
 }
 
 TEST(PerQuantity, InvalidQuantityThrowsAtConstruction)
@@ -1777,6 +1837,21 @@ TEST(GradientScale, PerQuantityRefMagnitudes)
         quantitiesDict({{"rho", 0.2}, {"rhoV", 0.2}},
                        {{"rho", {{"ref_magnitude", 100.}}}, {"rhoV", {{"ref_magnitude", 1e-8}}}}));
     expectColumns(model, both, {4, 5}, allColumnsBut({4, 5}));
+}
+
+TEST(TaggerFactory, denoise)
+{
+    using hybrid_model = PHARE::solver::PHARE_Types<PHARE::SimOpts{1ul, 1ul, 2ul}>::Hybrid::Model_t;
+    using mhd_model    = PHARE::solver::PHARE_Types<mhdOpts(1)>::MHD::Model_t;
+
+    PHARE::initializer::PHAREDict dict;
+    dict["hybrid_method"] = std::string{"default"};
+    dict["mhd_method"]    = std::string{"default"};
+    EXPECT_EQ(TaggerFactory<hybrid_model>::make(dict)->minTaggedAround(), 0); // absent: off
+    dict["hybrid_denoise"] = 2;
+    dict["mhd_denoise"]    = 3;
+    EXPECT_EQ(TaggerFactory<hybrid_model>::make(dict)->minTaggedAround(), 2);
+    EXPECT_EQ(TaggerFactory<mhd_model>::make(dict)->minTaggedAround(), 3);
 }
 
 TEST(TaggerFactory, hybridAndMHDMethods)

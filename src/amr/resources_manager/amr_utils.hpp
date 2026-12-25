@@ -29,6 +29,7 @@
 #include <SAMRAI/geom/CartesianPatchGeometry.h>
 
 #include <limits>
+#include <map>
 #include <optional>
 #include <vector>
 #include <sstream>
@@ -361,6 +362,22 @@ namespace amr
     }
 
 
+    // makeLevelGhostOwnershipFor every local patch of level `ilvl`, by GlobalId: the one recipe
+    // for the time loop's deposit (messenger) and the outputs' (HybridLazyMoments)
+    template<typename GridLayoutT>
+    NO_DISCARD auto makeLevelGhostOwnershipOfLevel(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                                   int const ilvl)
+    {
+        std::map<SAMRAI::hier::GlobalId, core::LevelGhostOwnership<GridLayoutT::dimension>>
+            ownership;
+        auto const neighbors = makeLevelGhostNeighbors<GridLayoutT>(hierarchy, ilvl);
+        for (auto const& patch : *hierarchy.getPatchLevel(ilvl))
+            ownership.emplace(patch->getGlobalId(),
+                              makeLevelGhostOwnershipFor<GridLayoutT>(*patch, neighbors));
+        return ownership;
+    }
+
+
     // all boxes of `level`, from every rank (MPI collective), and their periodic images, each with
     // the GlobalId of its patch
     template<std::size_t dimension>
@@ -395,6 +412,19 @@ namespace amr
             }
         }
         return images;
+    }
+
+
+    // all boxes of `finerLevel`, from every rank (MPI collective), in the index space of the next
+    // coarser level: the cells of that level it covers
+    template<std::size_t dimension>
+    NO_DISCARD auto coarsenedBoxesOf(SAMRAI::hier::PatchLevel const& finerLevel)
+    {
+        std::vector<core::Box<int, dimension>> covered;
+        for (auto const& box : finerLevel.getBoxLevel()->getGlobalizedVersion().getGlobalBoxes())
+            if (not box.isPeriodicImage())
+                covered.emplace_back(coarsen(phare_box_from<dimension>(box)));
+        return covered;
     }
 
 

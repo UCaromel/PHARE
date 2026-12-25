@@ -1,0 +1,132 @@
+"""
+The limits the time step sets on the explicit terms of the hybrid Ohm's law.
+
+A term that makes a wave of the mesh oscillate or decay at the rate r is stable if r dt < 2: it is
+the boundary of the predictor-corrector, G(z) = 1 + z + z^2/2 + z^3/4 for z = +-i r dt and
+z = -r dt. The budget is half of it, r dt <= 1.
+
+Fastest rates on a mesh of sizes dx_i, S = sum_i 4 / dx_i^2:
+
+    whistler (Hall term)    4 |B| / (n min(dx_i)^2)     in 1D, 2D and 3D: the averages between
+                                                        edges and nodes remove the diagonal waves
+    resistivity             eta S
+    hyper-resistivity       nu S^2                      nu (|B|/(n + 0.1) + 1) / 4^level S^2 if
+                                                        hyper_mode is "spatial"
+
+The mantle of a planet has its own resistivity and no other term. A point has the terms of the plasma
+or that of the mantle; next to the surface both may act, and two rates within the budget still add
+up to a stable one.
+
+A finer level has dx / 2 and dt / 4: r dt is the same on all levels, but for the constant
+hyper-resistivity, 4 times larger on each finer level.
+"""
+
+import warnings
+
+import numpy as np
+
+stability_boundary = 2.0
+stability_budget = 1.0
+
+
+def _runs_no_step(sim):
+    return sim.time_stepper.time_step_nbr == 0  # its time_step then means nothing
+
+
+def hall_limiter_coefficient(sim):
+    """C such that a density n >= C |B| under the Hall current keeps the whistlers in the budget,
+    on every level. 0, no limiter, if the run makes no step."""
+    if sim.time_stepper.mode != "constant":
+        raise ValueError("Error: hall_limiter needs a constant time step")
+    if _runs_no_step(sim):
+        return 0.0
+    return 4.0 * sim.time_stepper.time_step / (stability_budget * min(sim.dl) ** 2)
+
+
+def _cell_centers_by_plane(sim):
+    """The positions of the cells of level 0, one array per direction, one plane x = constant at
+    a time: a 3D domain does not fit in memory."""
+    centers = [
+        (np.arange(nbr_cells) + 0.5) * dl for nbr_cells, dl in zip(sim.cells, sim.dl)
+    ]
+    in_plane = [c.ravel() for c in np.meshgrid(*centers[1:], indexing="ij")]
+    nbr_points = in_plane[0].size if in_plane else 1
+    for x in centers[0]:
+        yield (np.full(nbr_points, x), *in_plane)
+
+
+def _hyper_resistivity_factor(sim, *positions):
+    """|B|/(n + 0.1) + 1, of the 'spatial' mode, in the initial state. B is the total field."""
+    initial_state = sim.model.model_dict
+    B = [initial_state[component](*positions) for component in ("bx", "by", "bz")]
+    if sim.external_field is not None:
+        B0 = sim.external_field.field(*positions)
+        B = [evolved + external for evolved, external in zip(B, B0)]
+    populations = [initial_state[name] for name in sim.model.populations]
+    n = sum(pop["charge"] * pop["density"](*positions) for pop in populations)
+    return np.sqrt(sum(component**2 for component in B)) / (n + 0.1) + 1
+
+
+def _hyper_resistivity_factor_range(sim):
+    """Out of the planet if it has an interior: the term does not act there."""
+    centers = _cell_centers_by_plane(sim)
+    if sim.planet is not None and sim.planet.has_interior():
+        centers = (sim.planet.positions_outside(*plane) for plane in centers)
+    planes = (_hyper_resistivity_factor(sim, *plane) for plane in centers)
+    smallest, largest = zip(*((np.min(plane), np.max(plane)) for plane in planes))
+    return min(smallest), max(largest)
+
+
+def _mantle_dissipation_number(sim, S):
+    """r dt of the resistivity of the mantle, 0 without one. The same on every level: dt S is."""
+    if sim.planet is None or sim.planet.mantle_resistivity is None:
+        return 0.0
+    return sim.time_stepper.time_step * sim.planet.mantle_resistivity * S
+
+
+def dissipation_number_range(sim):
+    """r dt of the resistivity and hyper-resistivity together, on the finest level the run may
+    have: the smallest and the largest over the domain in its initial state. Neither is below r dt
+    of the mantle of the planet, which makes the run blow up whatever the plasma does."""
+    S = sum(4.0 / dl**2 for dl in sim.dl)
+    if sim.hyper_mode == "spatial":
+        factors = _hyper_resistivity_factor_range(sim)
+    else:
+        factors = (4.0 ** (sim.max_nbr_levels - 1),) * 2
+    mantle_number = _mantle_dissipation_number(sim, S)
+    return tuple(
+        max(
+            mantle_number,
+            sim.time_stepper.time_step
+            * (sim.resistivity * S + factor * sim.hyper_resistivity * S**2),
+        )
+        for factor in factors
+    )
+
+
+def check_dissipation(sim):
+    """Raises if the (hyper-)resistivity makes the run blow up for sure, warns if it may.
+    Nothing to check with an adaptive time step, which the solver refuses."""
+    if sim.time_stepper.mode != "constant" or _runs_no_step(sim):
+        return
+
+    smallest, largest = dissipation_number_range(sim)
+    number = "dt (resistivity S + hyper_resistivity f S^2)"
+    advice = (
+        "with S = sum 4/dx^2, dt and dx those of level 0, and f the local factor of hyper_mode"
+        " 'spatial' (else 4 per finer level); in the mantle of a planet, dt mantle_resistivity S."
+        " Lower the time step, resistivity, hyper_resistivity or mantle_resistivity"
+    )
+    # a run exactly on the boundary holds: round-off must not refuse it
+    on_the_boundary = np.isclose(smallest, stability_boundary)
+    if smallest > stability_boundary and not on_the_boundary:
+        raise ValueError(
+            f"Error: the run would blow up: {number} = {smallest:.3g} is above"
+            f" {stability_boundary:g}, {advice}"
+        )
+    if largest > stability_budget:
+        warnings.warn(
+            f"{number} reaches {largest:.3g}, above {stability_budget:g} (a uniform plasma"
+            f" blows up above {stability_boundary:g}), {advice}",
+            stacklevel=2,
+        )

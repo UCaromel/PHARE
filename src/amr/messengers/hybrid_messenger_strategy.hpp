@@ -4,6 +4,7 @@
 #include "phare_mpi.hpp" // IWYU pragma: keep
 
 #include "amr/messengers/messenger_info.hpp"
+#include "core/numerics/boundary_condition/particle_boundary_condition.hpp"
 #include "core/numerics/ion_updater/boundary_crossings.hpp"
 
 #include <SAMRAI/hier/PatchLevel.h>
@@ -174,6 +175,23 @@ namespace amr
          * messenger hands quantities built from them back to the coarser level; none otherwise.
          */
         virtual Crossings* boundaryCrossings(patch_t const& /*patch*/) { return nullptr; }
+
+        // apply the particle boundary conditions that act at this moment of the step
+        virtual void applyParticleBoundaryConditions(IonsT& ions, level_t& level,
+                                                     double const time,
+                                                     core::ParticleBoundaryStage const stage)
+            = 0;
+
+        // ghost nodes of the total ion charge density and charge flux: same-level copies, coarse
+        // values refined in space and time on level ghosts, boundary conditions beyond physical
+        // faces. Then the flux is averaged to the E nodes, for Ohm (#1577)
+        virtual void fillIonMomentGhosts(IonsT& ions, level_t& level, double const fillTime) = 0;
+
+        // same, on a level being created or regridded: its inter-level schedules are built only
+        // once the hierarchy settles (onHierarchyChanged), so this one is built for the fill
+        virtual void fillIonMomentGhosts(hierarchy_ptr const& hierarchy, IonsT& ions,
+                                         level_t& level, double const fillTime)
+            = 0;
 
 
         std::string name() const { return stratname_; }

@@ -3,10 +3,16 @@
 
 #include "core/def.hpp"
 #include "core/models/quantities/hybrid_quantities.hpp"
+#include "core/data/electrons/density_floor.hpp"
+#include "core/data/electrons/hall_density.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/numerics/pressure_term/pressure_term.hpp"
+#include "core/numerics/ion_friction/ion_friction.hpp"
+#include "core/utilities/logic.hpp"
 
 #include "initializer/data_provider.hpp"
+
+#include <vector>
 
 
 namespace PHARE::core
@@ -20,13 +26,16 @@ public:
     using VecField   = Ions::vecfield_type;
     using Field      = Ions::field_type;
     using GridLayout = Ions::gridlayout_type;
-    using Scalar     = GridLayout::Scalar;
 
-    StandardHybridElectronFluxComputer(Ions& ions, VecField& J)
-        : ions_{ions}
-        , J_{J}
-        , Ve_{"StandardHybridElectronFluxComputer_Ve", HybridQuantity::Vector::V}
+    StandardHybridElectronFluxComputer(Ions& ions, HallDensity const& hallDensity)
+        : hallDensity_{hallDensity}
+        , ions_{ions}
     {
+        // the differential drift term of Ohm's law is zero unless the charges differ: its field
+        // exists, and is allocated, only then
+        if (IonDrift::hasMixedCharges(ions_))
+            driftTerm_.emplace_back("StandardHybridElectronFluxComputer_driftTerm",
+                                    HybridQuantity::Vector::V);
     }
 
     //-------------------------------------------------------------------------
@@ -34,21 +43,27 @@ public:
     //-------------------------------------------------------------------------
 
 
-    NO_DISCARD bool isUsable() const { return ions_.isUsable() && J_.isUsable() && Ve_.isUsable(); }
+    NO_DISCARD bool isUsable() const
+    {
+        return ions_.isUsable()
+               && core::all(driftTerm_, [](auto const& G) { return G.isUsable(); });
+    }
 
     NO_DISCARD bool isSettable() const
     {
-        return Ve_.isSettable() && ions_.isSettable() && J_.isSettable();
+        return ions_.isSettable()
+               && core::all(driftTerm_, [](auto const& G) { return G.isSettable(); });
     }
 
-    NO_DISCARD auto getCompileTimeResourcesViewList() const
-    {
-        return std::forward_as_tuple(Ve_, ions_, J_);
-    }
+    NO_DISCARD auto getCompileTimeResourcesViewList() const { return std::forward_as_tuple(ions_); }
 
-    NO_DISCARD auto getCompileTimeResourcesViewList()
+    NO_DISCARD auto getCompileTimeResourcesViewList() { return std::forward_as_tuple(ions_); }
+
+    // the drift term field, when there is one
+    NO_DISCARD std::vector<VecField>& getRunTimeResourcesViewList() { return driftTerm_; }
+    NO_DISCARD std::vector<VecField> const& getRunTimeResourcesViewList() const
     {
-        return std::forward_as_tuple(Ve_, ions_, J_);
+        return driftTerm_;
     }
 
     //-------------------------------------------------------------------------
@@ -63,48 +78,33 @@ public:
     NO_DISCARD Field& density() { return ions_.chargeDensity(); }
 
 
-    NO_DISCARD VecField& velocity() { return Ve_; }
+    // the density under the Hall current: Ve = Ji / n - J / nHall
+    NO_DISCARD HallDensity const& hallDensity() const { return hallDensity_; }
 
 
     void computeDensity() {}
 
-    void computeBulkVelocity(GridLayout const& layout)
+
+    // G of the differential drift term D = eta G of Ohm's law (IonDrift in ion_friction.hpp),
+    // from the ion moments. Nothing to do when the charges are all equal (D = 0)
+    void computeDriftTerm()
     {
-        auto const& Jx = J_(Component::X);
-        auto const& Jy = J_(Component::Y);
-        auto const& Jz = J_(Component::Z);
-        // Ve = (sum_s q_s F_s - J) / Ne, with Ne the total ion charge density.
-        // The ion bulk velocity is mass weighted and cannot be used here, see #1466
-        auto const& Fx = ions_.chargeFlux()(Component::X);
-        auto const& Fy = ions_.chargeFlux()(Component::Y);
-        auto const& Fz = ions_.chargeFlux()(Component::Z);
-        auto const& Ne = ions_.chargeDensity();
-
-        auto& Vex = Ve_(Component::X);
-        auto& Vey = Ve_(Component::Y);
-        auto& Vez = Ve_(Component::Z);
-
-        // from Ni because all components defined on primal
-        layout.evalOnBox(Ne, [&](auto const&... args) {
-            auto arr = std::array{args...};
-
-            auto const JxOnVx = GridLayout::template project<Scalar::Jx, Scalar::Vx>(Jx, arr);
-            auto const JyOnVy = GridLayout::template project<Scalar::Jy, Scalar::Vy>(Jy, arr);
-            auto const JzOnVz = GridLayout::template project<Scalar::Jz, Scalar::Vz>(Jz, arr);
-
-            Vex(arr) = (Fx(arr) - JxOnVx) / Ne(arr);
-            Vey(arr) = (Fy(arr) - JyOnVy) / Ne(arr);
-            Vez(arr) = (Fz(arr) - JzOnVz) / Ne(arr);
-        });
+        if (!driftTerm_.empty())
+            IonDrift::drift(ions_, driftTerm_[0]);
     }
 
+    // nullptr when the charges are all equal
+    NO_DISCARD VecField const* driftTerm() const
+    {
+        return driftTerm_.empty() ? nullptr : &driftTerm_[0];
+    }
 
     auto& getIons() const { return ions_; }
 
 private:
+    HallDensity hallDensity_;
     Ions ions_;
-    VecField J_;
-    VecField Ve_;
+    std::vector<VecField> driftTerm_; // empty, or the G of the drift term
 };
 
 
@@ -119,12 +119,13 @@ class IsothermalElectronPressureClosure
 public:
     using field_type = Field;
 
-    IsothermalElectronPressureClosure(PHARE::initializer::PHAREDict const& dict, Ions const& ions)
+    IsothermalElectronPressureClosure(PHARE::initializer::PHAREDict const& dict, Ions const& ions,
+                                      ElectronDensityFloor const& densityFloor)
         : ions_{ions}
         , Te_{dict["Te"].template to<double>()}
         , Pe_{"Pe", HybridQuantity::Scalar::P}
         , pressureTerm_{"pressureTerm", HybridQuantity::Vector::E}
-        , isothermalPressureTerm_{Te_}
+        , isothermalPressureTerm_{Te_, densityFloor}
     {
     }
 
@@ -221,9 +222,10 @@ class ElectronMomentModel
     using FluxComputer = StandardHybridElectronFluxComputer<Ions>;
 
 public:
-    ElectronMomentModel(PHARE::initializer::PHAREDict const& dict, Ions& ions, VecField& J)
-        : fluxComput_{ions, J}
-        , pressureClosure_{dict["pressure_closure"], fluxComput_.getIons()}
+    ElectronMomentModel(PHARE::initializer::PHAREDict const& dict, Ions& ions)
+        : fluxComput_{ions, HallDensity::FROM(dict)}
+        , pressureClosure_{dict["pressure_closure"], fluxComput_.getIons(),
+                           ElectronDensityFloor::FROM(dict)}
     {
     }
 
@@ -258,9 +260,7 @@ public:
     NO_DISCARD Field& density() { return fluxComput_.density(); }
 
 
-    NO_DISCARD VecField const& velocity() const { return fluxComput_.velocity(); }
-
-    NO_DISCARD VecField& velocity() { return fluxComput_.velocity(); }
+    NO_DISCARD HallDensity const& hallDensity() const { return fluxComput_.hallDensity(); }
 
 
     NO_DISCARD Field const& pressure() const { return pressureClosure_.pressure(); }
@@ -269,7 +269,7 @@ public:
 
 
     void computeDensity() { fluxComput_.computeDensity(); }
-    void computeBulkVelocity(GridLayout const& layout) { fluxComput_.computeBulkVelocity(layout); }
+    void computeDriftTerm() { fluxComput_.computeDriftTerm(); }
     void computePressure(GridLayout const& layout) { pressureClosure_.computePressure(layout); }
 
     void computePressureTerm(GridLayout const& layout)
@@ -278,6 +278,8 @@ public:
     }
 
     NO_DISCARD VecField const& pressureTerm() const { return pressureClosure_.pressureTerm(); }
+
+    NO_DISCARD VecField const* driftTerm() const { return fluxComput_.driftTerm(); }
 
     NO_DISCARD double pressureAt(double const ne) const { return pressureClosure_.pressureAt(ne); }
 
@@ -302,8 +304,8 @@ class Electrons
     using GridLayout = Ions::gridlayout_type;
 
 public:
-    Electrons(PHARE::initializer::PHAREDict const& dict, Ions& ions, VecField& J)
-        : momentModel_{dict, ions, J}
+    Electrons(PHARE::initializer::PHAREDict const& dict, Ions& ions)
+        : momentModel_{dict, ions}
     {
     }
 
@@ -314,7 +316,7 @@ public:
             throw std::runtime_error("Error - Electron is not usable");
 
         momentModel_.computeDensity();
-        momentModel_.computeBulkVelocity(layout);
+        momentModel_.computeDriftTerm();
         momentModel_.computePressure(layout);
         momentModel_.computePressureTerm(layout);
     }
@@ -348,16 +350,18 @@ public:
 
 
     NO_DISCARD Field const& density() const { return momentModel_.density(); }
-    NO_DISCARD VecField const& velocity() const { return momentModel_.velocity(); }
+    NO_DISCARD HallDensity const& hallDensity() const { return momentModel_.hallDensity(); }
     NO_DISCARD Field const& pressure() const { return momentModel_.pressure(); }
 
 
     NO_DISCARD Field& density() { return momentModel_.density(); }
-    NO_DISCARD VecField& velocity() { return momentModel_.velocity(); }
     NO_DISCARD Field& pressure() { return momentModel_.pressure(); }
 
     void computePressureTerm(GridLayout const& layout) { momentModel_.computePressureTerm(layout); }
     NO_DISCARD VecField const& pressureTerm() const { return momentModel_.pressureTerm(); }
+
+    // G of the differential drift term of Ohm's law, nullptr when the charges are all equal
+    NO_DISCARD VecField const* driftTerm() const { return momentModel_.driftTerm(); }
 
     //! the electron pressure the closure gives at electron density (ion charge density) ne
     NO_DISCARD double pressureAt(double const ne) const { return momentModel_.pressureAt(ne); }

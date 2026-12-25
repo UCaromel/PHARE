@@ -37,3 +37,17 @@ target_link_libraries(test-ohm-from-fluid PRIVATE
   ${GTEST_LIBS})
 
 add_no_mpi_phare_test(test-ohm-from-fluid ${CMAKE_CURRENT_BINARY_DIR})
+
+
+add_executable(test-planet-ohm test_planet_ohm.cpp)
+
+target_include_directories(test-planet-ohm PRIVATE
+  ${GTEST_INCLUDE_DIRS}
+  )
+
+target_link_libraries(test-planet-ohm PRIVATE
+  phare_core
+  phare_initializer
+  ${GTEST_LIBS})
+
+add_no_mpi_phare_test(test-planet-ohm ${CMAKE_CURRENT_BINARY_DIR})

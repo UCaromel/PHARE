@@ -1,11 +1,46 @@
 #ifndef PHARE_AMR_SOLVERS_SOLVER_HYBRID_FIELD_EVOLVERS_HPP
 #define PHARE_AMR_SOLVERS_SOLVER_HYBRID_FIELD_EVOLVERS_HPP
 
+#include "core/models/total_magnetic_field.hpp"
 #include "core/numerics/ohm/ohm.hpp"
+#include "core/numerics/ohm/planet_ohm.hpp"
 #include "solver_field_evolvers.hpp"
 
 namespace PHARE::solver
 {
+
+// What Ohm's law reads of the electrons besides the ion moments (pressure and drift terms), on all
+// the patches of a level
+template<typename Model>
+void updateElectrons(typename Model::amr_types::level_t& level, Model& model)
+{
+    auto& electrons = model.state.electrons;
+    for (auto& patch : model.resourcesManager->enumerate(level, electrons))
+        electrons.update(amr::layoutFromPatch<typename Model::gridlayout_type>(*patch));
+}
+
+
+/* E inside the planet, from the moments and the J of the level: after a level is made or regridded,
+ * for E is then refined from a coarser level whose cells are not the same in the planet. The next
+ * step starts from it. The points out of the planet are not touched.
+ */
+template<typename Model>
+void setElectricFieldInsidePlanet(typename Model::amr_types::level_t& level, Model& model)
+{
+    if (not model.planet or not model.planet->hasInterior())
+        return;
+
+    auto& E         = model.state.electromag.E;
+    auto& J         = model.state.J;
+    auto& electrons = model.state.electrons;
+    updateElectrons(level, model);
+    for (auto& patch : model.resourcesManager->enumerate(level, electrons, J, E))
+    {
+        auto const layout = amr::layoutFromPatch<typename Model::gridlayout_type>(*patch);
+        core::PlanetOhm const planetOhm{model.planet, layout};
+        planetOhm(electrons.pressureTerm(), J, E);
+    }
+}
 
 
 template<typename Model>
@@ -24,22 +59,31 @@ public:
     {
     }
 
-    void operator()(GridLayout& layout, auto&&... args) { core_type{info_, layout}(args...); }
-
-    void operator()(auto& B, auto& J, auto& E, auto& electrons)
+    // B1: the evolved magnetic field. Ohm's law takes the total one, B0 + B1; J = curl B1
+    void operator()(auto& B1, auto& J, auto& E, auto& electrons)
     {
-        auto& rm = *model_.resourcesManager;
-        for (auto& patch : rm.enumerate(level_, electrons, B, J, E))
+        auto& rm            = *model_.resourcesManager;
+        auto& ions          = model_.state.ions;
+        auto& externalField = model_.externalFieldManager.state();
+        for (auto& patch : rm.enumerate(level_, electrons, ions, B1, J, E, externalField))
         {
-            auto layout = amr::layoutFromPatch<GridLayout>(*patch);
-            auto& n     = electrons.density();
-            auto& Ve    = electrons.velocity();
-            (*this)(layout, n, Ve, electrons.pressureTerm(), B, J, E);
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            core::TotalMagneticField const B{externalField, B1};
+            core::PlanetOhm const planetOhm{model_.planet, layout};
+
+            core_type ohm{info_, layout, electrons.hallDensity(), planetOhm};
+            ohm(ions.chargeDensity(), ions.chargeFluxE(), electrons.pressureTerm(), *B, J,
+                electrons.driftTerm(), E);
+            planetOhm(electrons.pressureTerm(), J, E);
         }
     }
 
-    void operator()(auto& B, auto& E, auto& electrons) { (*this)(B, model_.state.J, E, electrons); }
+    void operator()(auto& B1, auto& E, auto& electrons)
+    {
+        (*this)(B1, model_.state.J, E, electrons);
+    }
 
+private:
     info_type info_;
     level_t& level_;
     Model& model_;

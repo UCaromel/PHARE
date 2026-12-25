@@ -1,3 +1,4 @@
+import numbers
 import os
 from copy import deepcopy
 
@@ -289,6 +290,28 @@ def as_list_per_level(refinement_boxes):
     return list_per_level
 
 
+def with_nesting_buffer(box, nesting_buffer, level_domain_box, periodicities):
+    """
+    What the coarser level has to cover for a finer box to nest in it: the box and the nesting
+    buffer around it. The buffer stops at a non-periodic domain face: a fine patch may touch the
+    physical boundary (tagging-driven refinement produces such patches), whereas a periodic edge
+    is not an edge and the fine level must nest properly across it.
+    """
+    buffered = boxm.grow(box, nesting_buffer)
+    # the box itself is never cut: one that leaves the domain is not covered
+    lower_in_domain = np.minimum(
+        box.lower, np.maximum(buffered.lower, level_domain_box.lower)
+    )
+    upper_in_domain = np.maximum(
+        box.upper, np.minimum(buffered.upper, level_domain_box.upper)
+    )
+    periodic = np.asarray(periodicities, dtype=bool)
+    return Box(
+        np.where(periodic, buffered.lower, lower_in_domain),
+        np.where(periodic, buffered.upper, upper_in_domain),
+    )
+
+
 def check_refinement_boxes(ndim, **kwargs):
     """
     returns tuple ( { "L0" : [Boxes]}, max_nbr_levels)
@@ -307,6 +330,8 @@ def check_refinement_boxes(ndim, **kwargs):
 
     refinement_boxes = as_list_per_level(refinement_boxes)
     domain_box = Box([0] * ndim, np.asarray(kwargs["cells"]) - 1)
+
+    periodicities = kwargs["periodicities"]
 
     boxes_per_level = {0: [domain_box]}
 
@@ -329,13 +354,14 @@ def check_refinement_boxes(ndim, **kwargs):
 
         for box in boxes:
             refined_coarser_boxes = boxes_per_level[ilvl]
+            level_domain_box = boxm.refine(domain_box, refinement_ratio**ilvl)
 
-            coarse_nCell = 0
-            for refined_coarser in refined_coarser_boxes:
-                intersection = box * boxm.shrink(refined_coarser, nesting_buffer)
-                coarse_nCell += 0 if intersection is None else intersection.nCells()
-
-            if coarse_nCell != box.nCells():
+            # the buffer may lie across coarser boxes that touch: they are one region
+            to_cover = with_nesting_buffer(
+                box, nesting_buffer, level_domain_box, periodicities
+            )
+            not_covered = to_cover - refined_coarser_boxes
+            if not_covered:
                 raise ValueError(
                     f"Box({box}) is incompatible with coarser boxes({refined_coarser_boxes}) and nest_buffer({nesting_buffer})"
                 )
@@ -601,6 +627,32 @@ def check_hyper_resistivity(**kwargs):
     return hyper_resistivity, hyper_mode
 
 
+def check_regrid(**kwargs):
+    valid_keys = ["auto", "always"]
+    regrid = kwargs.get("regrid", "auto")
+    if regrid not in valid_keys:
+        raise ValueError(f"Error: regrid must be one of {valid_keys}, got {regrid!r}")
+    return regrid
+
+
+def check_regrid_margin(**kwargs):
+    margin, tag_buffer = kwargs.get("regrid_margin", 0), kwargs["tag_buffer"]
+    if not isinstance(margin, numbers.Integral) or not 0 <= margin <= max(tag_buffer, 0):
+        raise ValueError(
+            f"Error: regrid_margin must be an integer between 0 and tag_buffer ({tag_buffer}),"
+            f" the margin a regrid gives, got {margin!r}"
+        )
+    regrids_when_needed = (
+        kwargs.get("refinement") == "tagging" and kwargs["regrid"] == "auto"
+    )
+    if margin > 0 and not regrids_when_needed:
+        raise ValueError(
+            "Error: regrid_margin is for refinement='tagging' with regrid='auto'."
+            " With regrid='always' the tag_buffer is the margin"
+        )
+    return margin
+
+
 def check_clustering(**kwargs):
     valid_keys = ["berger", "tile"]
     clustering = kwargs.get("clustering", "tile")
@@ -818,6 +870,8 @@ def checker(func):
             "strict",
             "restart_options",
             "tag_buffer",
+            "regrid",
+            "regrid_margin",
             "description",
             "dry_run",
             "write_reports",
@@ -875,6 +929,19 @@ def checker(func):
         kwargs["periodicities"], kwargs["domain_boundaries"] = boundary.resolve_boundaries(
             ndim, **kwargs
         )
+        boundary.check_ghost_layer_crossing(
+            kwargs["domain_boundaries"],
+            getattr(time_stepper, "time_step", None),
+            cells,
+            dl,
+            kwargs["interp_order"],
+        )
+        boundary.check_damping_layers(kwargs["domain_boundaries"], cells)
+        boundary.warn_hybrid_open_faces_need_super_fast_outflow(
+            kwargs["domain_boundaries"],
+            phare_utilities.listify(kwargs.get("model_options", "HybridModel")),
+        )
+        boundary.check_function_winds_enter(kwargs["domain_boundaries"], cells, dl)
 
         kwargs["refined_particle_nbr"] = check_refined_particle_nbr(ndim, **kwargs)
 
@@ -885,8 +952,13 @@ def checker(func):
         kwargs["nesting_buffer"] = check_nesting_buffer(ndim, **kwargs)
 
         kwargs["tag_buffer"] = kwargs.get("tag_buffer", 1)
+        kwargs["regrid"] = check_regrid(**kwargs)
+        kwargs["regrid_margin"] = check_regrid_margin(**kwargs)
 
         kwargs["tagging"] = resolve_tagging(**kwargs)
+        if kwargs["tagging"] is not None:
+            kwargs["tagging"].check_denoise(ndim)
+            kwargs["tagging"].check_regions(ndim)
         kwargs["refinement"] = check_refinement(**kwargs)
         if kwargs["refinement"] == "boxes":
             (
@@ -906,6 +978,13 @@ def checker(func):
         nu, hyper_mode = check_hyper_resistivity(**kwargs)
         kwargs["hyper_resistivity"] = nu
         kwargs["hyper_mode"] = hyper_mode
+        boundary.warn_if_damping_layer_unstable(
+            kwargs["domain_boundaries"],
+            getattr(time_stepper, "time_step", None),
+            dl,
+            kwargs["resistivity"],
+            nu,
+        )
 
         kwargs["dry_run"] = kwargs.get(
             "dry_run", os.environ.get("PHARE_DRY_RUN", "0") == "1"
@@ -1149,13 +1228,15 @@ class Simulation:
 
         * **refinement** (``str``), {"boxes" (default), "tagging"}, how refined regions are chosen.
 
-            * "tagging" - refined regions are recomputed at run time from the solution itself: cells where a criterion is met are tagged, then clustered into patches (buffered by `tag_buffer`). Refined regions therefore move and grow/shrink as the physics evolves. This is the mode used for actual science production runs. See :doc:`/usage/amr_tagging`.
+            * "tagging" - refined regions are recomputed at run time from the solution itself: cells where a criterion is met are tagged, then clustered into patches (buffered by `tag_buffer`). Refined regions therefore move and grow/shrink as the physics evolves. This is the mode used for actual science production runs. See :doc:`/user_guide/amr_tagging`.
             * "boxes" - refined regions are the fixed, user-given `refinement_boxes`, identical at every time step. Mostly used in tests, where fully deterministic, reproducible refined regions matter more than adapting to the physics.
 
-        * **tagging_threshold** (``float``), default=0.1, used only when `refinement="tagging"`. Threshold applied to the magnetic field when `tagging` gives no quantities. See :doc:`/usage/amr_tagging`.
-        * **tagging** (``dict``), default=None, used only when `refinement="tagging"`. Tagging criterion and tagged quantities, each with its threshold and the per-quantity parameters of the criterion, as ``{"method": ..., "quantities": {name: threshold or {"threshold": ..., <parameter>: ...}, ...}}``. See :doc:`/usage/amr_tagging`.
+        * **tagging_threshold** (``float``), default=0.1, used only when `refinement="tagging"`. Threshold applied to the magnetic field when `tagging` gives no quantities. See :doc:`/user_guide/amr_tagging`.
+        * **tagging** (``dict``), default=None, used only when `refinement="tagging"`. Tagging criterion and tagged quantities, each with its threshold, the per-quantity parameters of the criterion and two optional limits, a `region` ``(lower, upper)``, a box outside which this quantity tags nothing, and a `finest_level`, the finest level its tags may create, as ``{"method": ..., "quantities": {name: threshold or {"threshold": ..., <parameter>: ...}, ...}}``. See :doc:`/user_guide/amr_tagging`. An optional ``"denoise": K`` removes isolated tags before they are clustered: a tagged cell stays tagged only if at least K cells of its 3^ndim block (itself included) are tagged. It acts on the tags only, not on the fields. Default: 2 / 4 / 7 in 1D / 2D / 3D on hybrid levels, 0 (off) on MHD levels; ``"denoise": 0`` keeps every tag.
         * **max_nbr_levels** (``int``), default=1, max number of levels in the hierarchy. With `refinement="boxes"` this is derived automatically from the number of levels given in `refinement_boxes`; with `refinement="tagging"` it must be given explicitly (it otherwise silently defaults to 1, i.e. no refinement).
         * **tag_buffer** (``int``), default=1, number of cells by which each tagged cell is grown, in every direction, before clustering into boxes. E.g. with `tag_buffer=1`, a single tagged cell becomes surrounded by a 1-cell-wide layer of also-tagged cells: 3 tagged cells in 1D, 9 in 2D. The larger `tag_buffer`, the wider refined regions will be around tagged cells.
+        * **regrid** (``str``), {"auto" (default), "always"}, used only when `refinement="tagging"`. SAMRAI offers each level a regrid every 2 of its own steps. "always" accepts every offer. "auto" regrids only when needed: a tag outside the finer level, a tag the finer level can't reach until its parent grows, or a finer level whose excess cells cost more time than a regrid.
+        * **regrid_margin** (``int``), default=0, used only when `refinement="tagging"` and `regrid="auto"`. The fewest cells to keep between a tagged cell and the border of the finer level: a regrid is also made when there are fewer. A regrid gives `tag_buffer` cells, and without this margin "auto" waits until a tag has left the finer level. At most `tag_buffer`; the difference is what the tags may move between two regrids.
         * **clustering** (``str``), {"berger", "tile" (default)}, type of :ref:`clustering` to use for AMR. :ref:`tile <tiling>` results in wider patches, less artifacts and better scalability than :ref:`berger <berger-rigoutsos>`.
 
         **Expert parameters:**
@@ -1292,6 +1373,7 @@ class Simulation:
         self.model = None
         self.electrons = None
         self.external_field = None
+        self.planet = None
         self.load_balancer = None
 
         validate_restart_options(self)
@@ -1405,6 +1487,13 @@ class Simulation:
         :meta private:
         """
         self.external_field = external_field
+
+    def set_planet(self, planet):
+        """
+
+        :meta private:
+        """
+        self.planet = planet
 
 
 # ------------------------------------------------------------------------------

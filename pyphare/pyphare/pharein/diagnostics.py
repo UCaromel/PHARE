@@ -338,10 +338,12 @@ class ElectromagDiagnostics(Diagnostics):
     **quantity**, one of: "E" (electric field), "B" (magnetic field),
     "B0" (external magnetic field, requires a
     :class:`~pyphare.pharein.DipoleExternalField` or a
-    :class:`~pyphare.pharein.UserDefinedExternalField`).
+    :class:`~pyphare.pharein.UserDefinedExternalField`), "B1" (magnetic field minus
+    the external field, for a Hybrid simulation with one: "B" is then the total field,
+    and the current is computed from "B1").
     """
 
-    em_quantities = ("E", "B", "B0")
+    em_quantities = ("E", "B", "B0", "B1")
     type = "electromag"
 
     def __init__(self, **kwargs):
@@ -352,17 +354,23 @@ class ElectromagDiagnostics(Diagnostics):
         )
 
     def _setSubTypeAttributes(self, **kwargs):
-        if kwargs["quantity"] not in ElectromagDiagnostics.em_quantities:
+        quantity, sim = kwargs["quantity"], global_vars.sim
+        if quantity not in ElectromagDiagnostics.em_quantities:
             error_msg = "Error: '{}' not a valid electromag diagnostics : " + ", ".join(
                 ElectromagDiagnostics.em_quantities
             )
-            raise ValueError(error_msg.format(kwargs["quantity"]))
-        if kwargs["quantity"] == "B0" and global_vars.sim.external_field is None:
+            raise ValueError(error_msg.format(quantity))
+        if quantity in ("B0", "B1") and sim.external_field is None:
             raise RuntimeError(
-                "Error: 'B0' diagnostics require an external field "
+                f"Error: '{quantity}' diagnostics require an external field "
                 "(DipoleExternalField or UserDefinedExternalField)"
             )
-        self.quantity = "/EM_" + kwargs["quantity"]
+        if quantity == "B1" and "HybridModel" not in sim.model_options:
+            raise RuntimeError(
+                "Error: 'B1' diagnostics are for the hybrid model only, "
+                "the MHD model does not split its magnetic field"
+            )
+        self.quantity = "/EM_" + quantity
 
     def to_dict(self):
         return super().to_dict(type(self).type)
@@ -638,6 +646,11 @@ class MetaDiagnostics(Diagnostics):
 # ------------------------------------------------------------------------------
 
 
+def _has_ion_source(model):
+    """False without a model yet: only a MaxwellianFluidModel can have a source."""
+    return hasattr(model, "has_ion_source") and model.has_ion_source()
+
+
 class InfoDiagnostics(Diagnostics):
     """
     Writes lightweight run-monitoring information to disk, cheap enough to
@@ -655,13 +668,46 @@ class InfoDiagnostics(Diagnostics):
 
         * "particle_count" - number of particles per patch/level, useful to
           monitor AMR/load-balancing behavior over the run.
+        * "absorbed_ions" - what the :class:`~pyphare.pharein.Planet` has
+          absorbed since the start of the run, for each population and over
+          the whole domain: number of macro-particles, mass, momentum and
+          kinetic energy. Read it with ``Run.GetAbsorbedIons``. Needs the
+          "phareh5" format.
+        * "created_ions" - the same for the ions created by the ``source`` of
+          the populations (:class:`~pyphare.pharein.MaxwellianFluidModel`).
+          Read it with ``Run.GetCreatedIons``.
 
     Unlike other diagnostics, **write_timestamps** defaults to every
     simulation time step if not given explicitly.
     """
 
-    info_quantities = ("particle_count",)
+    ion_tallies = ("absorbed_ions", "created_ions")
+    info_quantities = ("particle_count", *ion_tallies)
     type = "info"
+
+    @staticmethod
+    def _check_ion_tally_can_be_written(quantity, sim):
+        if quantity == "absorbed_ions" and sim.planet is None:
+            raise RuntimeError(
+                "Error: the 'absorbed_ions' diagnostics needs a Planet, declared before it"
+            )
+        if quantity == "created_ions" and not _has_ion_source(sim.model):
+            raise RuntimeError(
+                "Error: the 'created_ions' diagnostics needs a population with a 'source',"
+                " declared before it"
+            )
+        file_format = (sim.diag_options or {}).get("format", "phareh5")
+        if file_format != "phareh5":
+            raise RuntimeError(
+                f"Error: the '{quantity}' diagnostics is written in the 'phareh5' format "
+                f"only, not in '{file_format}'"
+            )
+        options = (sim.diag_options or {}).get("options", {})
+        if options.get("fine_dump_lvl_max"):
+            raise RuntimeError(
+                f"Error: the '{quantity}' diagnostics cannot be used with 'fine_dump_lvl_max': "
+                "it is a total over the levels, which are not at the same time in a fine dump"
+            )
 
     @classmethod
     def default_kwargs(cls, **kwargs):
@@ -682,6 +728,8 @@ class InfoDiagnostics(Diagnostics):
                 InfoDiagnostics.info_quantities
             )
             raise ValueError(error_msg.format(kwargs["quantity"]))
+        if kwargs["quantity"] in self.ion_tallies:
+            self._check_ion_tally_can_be_written(kwargs["quantity"], global_vars.sim)
 
         self.quantity = f"/{kwargs['quantity']}"
 

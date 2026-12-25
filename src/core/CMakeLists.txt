@@ -17,6 +17,8 @@ set( SOURCES_INC
      data/ions/ion_population/particle_pack.hpp
      data/ions/ion_population/ion_population.hpp
      data/ions/ions.hpp
+     data/ions/ion_source.hpp
+     data/ions/ion_tally.hpp
      data/electrons/electrons.hpp
      data/ions/particle_initializers/particle_initializer.hpp
      data/ions/particle_initializers/maxwellian_particle_initializer.hpp
@@ -31,6 +33,7 @@ set( SOURCES_INC
      boundary/boundary_defs.hpp
      boundary/boundary_factory.hpp
      boundary/boundary_manager.hpp
+     numerics/hybrid_inflow/hybrid_inflow_wind.hpp
      numerics/boundary_condition/boundary_condition.hpp
      numerics/boundary_condition/field_boundary_condition.hpp
      numerics/boundary_condition/field_boundary_condition_resolver.hpp
@@ -47,7 +50,9 @@ set( SOURCES_INC
      numerics/ampere/ampere.hpp
      numerics/faraday/faraday.hpp
      numerics/ohm/ohm.hpp
+     numerics/mask_layer/mask_layer.hpp
      numerics/moments/moments.hpp
+     numerics/ion_updater/ion_births.hpp
      numerics/ion_updater/ion_updater.hpp
      models/physical_state.hpp
      models/hybrid_state.hpp

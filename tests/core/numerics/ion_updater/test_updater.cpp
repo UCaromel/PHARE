@@ -228,6 +228,7 @@ struct IonsBuffers
     Grid alphaChargeDensity;
 
     UsableVecFieldND protonF, alphaF, Vi, chargeFlux;
+    UsableVecFieldND chargeFluxE; // the charge flux averaged to the E nodes
     UsableTensorField<dim> M, alpha_M, protons_M;
 
     static constexpr int ghostSafeMapLayer
@@ -266,6 +267,7 @@ struct IonsBuffers
         , alphaF{"alpha_flux", layout, HybridQuantity::Vector::V}
         , Vi{"bulkVel", layout, HybridQuantity::Vector::V}
         , chargeFlux{"chargeFlux", layout, HybridQuantity::Vector::V}
+        , chargeFluxE{"chargeFluxE", layout, HybridQuantity::Vector::J}
         , M{"momentumTensor", layout, HybridQuantity::Tensor::M}
         , alpha_M{"alpha_momentumTensor", layout, HybridQuantity::Tensor::M}
         , protons_M{"protons_momentumTensor", layout, HybridQuantity::Tensor::M}
@@ -304,6 +306,7 @@ struct IonsBuffers
         , alphaF{"alpha_flux", layout, HybridQuantity::Vector::V}
         , Vi{"bulkVel", layout, HybridQuantity::Vector::V}
         , chargeFlux{"chargeFlux", layout, HybridQuantity::Vector::V}
+        , chargeFluxE{"chargeFluxE", layout, HybridQuantity::Vector::J}
         , M{"momentumTensor", layout, HybridQuantity::Tensor::M}
         , alpha_M{"alpha_momentumTensor", layout, HybridQuantity::Tensor::M}
         , protons_M{"protons_momentumTensor", layout, HybridQuantity::Tensor::M}
@@ -334,14 +337,16 @@ struct IonsBuffers
         alphaF.copyData(source.alphaF);
         Vi.copyData(source.Vi);
         chargeFlux.copyData(source.chargeFlux);
+        chargeFluxE.copyData(source.chargeFluxE);
     }
 
     void setBuffers(Ions& ions)
     {
         {
-            auto const& [V, m, cd, md, cf] = ions.getCompileTimeResourcesViewList();
+            auto const& [V, m, cd, md, cf, cfE] = ions.getCompileTimeResourcesViewList();
             Vi.set_on(V);
             chargeFlux.set_on(cf);
+            chargeFluxE.set_on(cfE);
             M.set_on(m);
             cd.setBuffer(&ionChargeDensity);
             md.setBuffer(&ionMassDensity);
@@ -873,6 +878,53 @@ TYPED_TEST(IonUpdaterTest, momentsAreChangedInMomentsOnlyMode)
 
     this->checkMomentsHaveEvolved(ionsBufferCpy);
     this->checkDensityIsAsPrescribed();
+}
+
+
+
+// updatePopulations with a function giving the fields of each population (ion friction): the
+// function is called once per population, and only the population given other fields is pushed
+// differently
+TYPED_TEST(IonUpdaterTest, eachPopulationIsPushedWithItsOwnFields)
+{
+    using Electromag = TestFixture::Electromag;
+    typename TestFixture::IonUpdater_t ionUpdater{init_dict["simulation"]["algo"]["ion_updater"]};
+
+    // the same fields, E_x shifted for the second population
+    ElectromagBuffers<TestFixture::dim, TestFixture::interp_order> shiftedBuffers{this->emBuffers,
+                                                                                  this->layout};
+    Electromag shifted{init_dict["electromag"]};
+    shiftedBuffers.setBuffers(shifted);
+    for (auto& e : shiftedBuffers.E[0])
+        e += 0.5;
+
+    auto const moments = [&]() {
+        std::vector<std::vector<double>> all;
+        for (auto const& pop : this->ions)
+        {
+            auto const& n = pop.particleDensity();
+            all.emplace_back(n.data(), n.data() + n.size());
+            for (auto const& f : pop.flux())
+                all.emplace_back(f.data(), f.data() + f.size());
+        }
+        return all;
+    };
+
+    ionUpdater.updatePopulations(this->ions, this->EM, this->boxing, this->dt,
+                                 UpdaterMode::domain_only);
+    auto const shared = moments();
+
+    auto calls = 0u;
+    ionUpdater.updatePopulations(
+        this->ions,
+        [&](auto const&) -> Electromag const& { return ++calls == 1 ? this->EM : shifted; },
+        this->boxing, this->dt, UpdaterMode::domain_only);
+    auto const perPopulation = moments();
+
+    ASSERT_EQ(calls, 2u);
+    for (std::size_t i = 0; i < 4; ++i) // first population: same fields, same bits
+        EXPECT_EQ(perPopulation[i], shared[i]);
+    EXPECT_NE(perPopulation[5], shared[5]); // second population, flux x: pushed by shifted E_x
 }
 
 

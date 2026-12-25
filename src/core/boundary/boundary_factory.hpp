@@ -4,17 +4,22 @@
 #include "core/boundary/boundary.hpp"
 #include "core/boundary/boundary_defs.hpp"
 #include "core/data/field/field_traits.hpp"
+#include "core/models/quantities/hybrid_quantities.hpp"
 #include "core/models/quantities/mhd_quantities.hpp"
+#include "core/numerics/boundary_condition/face_profile.hpp"
+#include "core/numerics/hybrid_inflow/hybrid_inflow_wind.hpp"
 #include "core/numerics/primite_conservative_converter/to_conservative_converter.hpp"
 
 #include "initializer/data_provider.hpp"
 #include "initializer/dict_utils.hpp"
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace PHARE::core
@@ -22,6 +27,9 @@ namespace PHARE::core
 
 template<typename T>
 concept IsMHDQuantity = std::same_as<T, MHDQuantity>;
+
+template<typename T>
+concept IsHybridQuantity = std::same_as<T, HybridQuantity>;
 
 /**
  * @brief Contains all the recipes to create a boundary object according to the desired
@@ -32,13 +40,13 @@ concept IsMHDQuantity = std::same_as<T, MHDQuantity>;
  *
  * @tparam GridLayoutT The type for the grid layout.
  */
-template<typename GridLayoutT, IsField FieldT>
+template<typename GridLayoutT, IsField FieldT, typename ParticleArrayT = void>
 class BoundaryFactory
 {
 public:
     using physical_quantity_type    = decltype(GridLayoutT::options.field_options)::Quantity;
     using field_type                = FieldT;
-    using boundary_type             = Boundary<GridLayoutT, FieldT>;
+    using boundary_type             = Boundary<GridLayoutT, FieldT, ParticleArrayT>;
     using boundary_ptr_type         = std::unique_ptr<boundary_type>;
     using scalar_quantity_list_type = std::vector<typename physical_quantity_type::Scalar>;
     using vector_quantity_list_type = std::vector<typename physical_quantity_type::Vector>;
@@ -58,16 +66,19 @@ public:
      * @param vectors Vector quantities for which it is necessary to register a field boundary
      *                condition.
      * @param gamma Heat capacity ratio, used to compute the inflow total energy.
+     * @param populations The ion populations for which it is necessary to register a particle
+     *                    boundary condition.
      *
      * @return A unique pointer to the created @c Boundary object.
      */
     static boundary_ptr_type create(BoundaryLocation location, initializer::PHAREDict const& dict,
                                     scalar_quantity_list_type const& scalars,
                                     vector_quantity_list_type const& vectors,
-                                    double const gamma = 0.0)
+                                    double const gamma                              = 0.0,
+                                    std::vector<ParticleBoundaryInfo> const& populations = {})
     {
         BoundaryType const type = cppdict::get_value(dict, "type", BoundaryType::None);
-        _model_menu_type const quantities{scalars, vectors};
+        _model_menu_type const quantities{scalars, vectors, populations};
 
         // initialize the boundary
         boundary_ptr_type boundary = std::make_unique<boundary_type>(type, location);
@@ -83,6 +94,9 @@ public:
                 register_inflow_conditions_(boundary, dict, quantities, gamma);
                 break;
             case BoundaryType::Open: register_open_conditions_(boundary, quantities); break;
+            case BoundaryType::SuperMagnetofastHybridInflow:
+                register_super_magnetofast_hybrid_inflow_conditions_(boundary, dict, quantities);
+                break;
             default: throw std::runtime_error("Boundary type not implemented.");
         }
         return boundary;
@@ -94,6 +108,7 @@ private:
     {
         scalar_quantity_list_type const& scalars;
         vector_quantity_list_type const& vectors;
+        std::vector<ParticleBoundaryInfo> const& populations;
     };
 
 
@@ -106,15 +121,29 @@ private:
             boundary->template registerFieldCondition<FieldBoundaryConditionType::None>(quantity);
         for (auto const quantity : quantities.vectors)
             boundary->template registerFieldCondition<FieldBoundaryConditionType::None>(quantity);
+        if constexpr (!std::is_void_v<ParticleArrayT>)
+        {
+            for (auto const& pop : quantities.populations)
+                boundary->template registerParticleCondition<ParticleBoundaryConditionType::None>(
+                    pop.name);
+        }
     }
 
     /** @brief Register boundary conditions to make a reflective boundary */
     static void register_reflective_conditions_(boundary_ptr_type& boundary,
                                                 _model_menu_type const& quantities)
     {
-        if constexpr (!IsMHDQuantity<physical_quantity_type>)
+        if constexpr (IsHybridQuantity<physical_quantity_type>)
+        {
+            // B and E follow a perfect conductor, as in MHD. No ion crosses the face.
+            register_hybrid_fields_<FieldBoundaryConditionType::DivergenceFreeTransverseNeumann,
+                                    FieldBoundaryConditionType::AntiSymmetric,
+                                    FieldBoundaryConditionType::Symmetric>(boundary, quantities);
+            register_particles_<ParticleBoundaryConditionType::Reflective>(boundary, quantities);
+        }
+        else if constexpr (!IsMHDQuantity<physical_quantity_type>)
             throw std::runtime_error(
-                "Reflective boundary type is only supported by the MHD model.");
+                "Reflective boundary type is only supported by the MHD and hybrid models.");
         else
         {
             for (auto const quantity : quantities.scalars)
@@ -153,8 +182,18 @@ private:
     static void register_open_conditions_(boundary_ptr_type& boundary,
                                           _model_menu_type const& quantities)
     {
-        if constexpr (!IsMHDQuantity<physical_quantity_type>)
-            throw std::runtime_error("Open boundary type is only supported by the MHD model.");
+        if constexpr (IsHybridQuantity<physical_quantity_type>)
+        {
+            // Zero-gradient B and E. Particles: outflow, the updater erases those that cross the
+            // face, nothing is kept beyond it.
+            register_hybrid_fields_<FieldBoundaryConditionType::DivergenceFreeTransverseNeumann,
+                                    FieldBoundaryConditionType::Neumann,
+                                    FieldBoundaryConditionType::Neumann>(boundary, quantities);
+            register_particles_<ParticleBoundaryConditionType::Outflow>(boundary, quantities);
+        }
+        else if constexpr (!IsMHDQuantity<physical_quantity_type>)
+            throw std::runtime_error(
+                "Open boundary type is only supported by the MHD and hybrid models.");
         else
         {
             for (auto const quantity : quantities.scalars)
@@ -276,6 +315,183 @@ private:
                         break;
                 }
             }
+        }
+    }
+
+    /** @brief Register boundary conditions to make a super-magnetofast hybrid inflow boundary.
+     *
+     *  Super-magnetofast: the field conditions are those of SuperMagnetofastInflow (MHD), right
+     *  only while the wind is faster than the fast wave. With a slower wind, B piles up against
+     *  the fixed ghost B. Only these field conditions depend on that: the particles
+     *  (register_hybrid_inflow_particles_) do not, and a sub-fast type would reuse them.
+     *
+     *  The magnetic field is imposed through the motional electric field E = -v x B on the
+     *  boundary, and its ghosts are filled with the inflow B by a divergence-free transverse
+     *  Dirichlet condition. B belongs to the face; v is the charge-weighted velocity of the
+     *  wind (windChargeVelocity), so that E matches Ohm's law on the other side of the face.
+     *  With an external field B0, the face's B is the evolved part of the wind's field, as in the
+     *  ghosts, and E takes the total one.
+     *
+     *  Particles, population by population:
+     *
+     *      listed in data["populations"]   ->  Inflow, with its own density, velocity, vth
+     *      not listed                      ->  Outflow: its particles leave freely
+     *
+     *  The wind is usually made of a few populations only (protons, alphas). The others must
+     *  not be drawn at this face, but their particles may still leave through it.
+     *  The ion moments are not imposed: the particles give them on the domain nodes, and the ghost
+     *  nodes take the values inside (zero gradient).
+     */
+    static void
+    register_super_magnetofast_hybrid_inflow_conditions_(boundary_ptr_type& boundary,
+                                                         initializer::PHAREDict const& data,
+                                                         _model_menu_type const& quantities)
+    {
+        if constexpr (!IsHybridQuantity<physical_quantity_type>)
+            throw std::runtime_error("SuperMagnetofastHybridInflow boundary type is only supported "
+                                     "by the hybrid model.");
+        else
+        {
+            for (auto const key : {"B", "populations"})
+                if (!data.contains(key))
+                    throw std::runtime_error(
+                        std::string{"BoundaryFactory: SuperMagnetofastHybridInflow requires '"}
+                        + key + "'.");
+
+            // first: windChargeVelocity skips an unknown name, and with a typo as the only wind
+            // population it would only say "no positive charge density", without the name
+            refuse_unknown_wind_populations_(data["populations"], quantities);
+
+            auto const Vq
+                = windChargeVelocity<dimension>(data["populations"], quantities.populations);
+            auto const B = face_B_(data);
+
+            register_scalars_zero_gradient_(boundary, quantities);
+            for (auto const quantity : quantities.vectors)
+            {
+                switch (quantity)
+                {
+                    case (physical_quantity_type::Vector::B):
+                        boundary->template registerFieldCondition<
+                            FieldBoundaryConditionType::DivergenceFreeTransverseDirichlet>(
+                            quantity, B, DirichletExtrapolation::Constant);
+                        break;
+                    case (physical_quantity_type::Vector::E):
+                        boundary->template registerFieldCondition<
+                            FieldBoundaryConditionType::Dirichlet>(
+                            quantity, motionalElectricField(Vq, totalFaceField(B, data)),
+                            DirichletExtrapolation::Constant);
+                        break;
+                    case (physical_quantity_type::Vector::V):
+                        boundary
+                            ->template registerFieldCondition<FieldBoundaryConditionType::Neumann>(
+                                quantity);
+                        break;
+                    default:
+                        boundary->template registerFieldCondition<FieldBoundaryConditionType::None>(
+                            quantity);
+                        break;
+                }
+            }
+            register_hybrid_inflow_particles_(boundary, data["populations"], quantities);
+        }
+    }
+
+    //! the "B" of a hybrid inflow face, each component a number or a function (FaceProfile)
+    static std::array<FaceProfile<dimension>, 3> face_B_(initializer::PHAREDict const& data)
+    {
+        return faceProfiles<dimension>(data, "B");
+    }
+
+    /** @brief A typo in a wind population name would silently give no wind: refuse it, naming
+     *  it. pyphare refuses it first (boundary.check_wind_populations_exist); this is the safety
+     *  net for a dict written by hand. */
+    static void refuse_unknown_wind_populations_(initializer::PHAREDict const& windPopulations,
+                                                 _model_menu_type const& quantities)
+    {
+        auto const& pops = quantities.populations;
+        for (auto const& [name, _] : windPopulations)
+            if (std::none_of(pops.begin(), pops.end(),
+                             [&](auto const& pop) { return pop.name == name; }))
+                throw std::runtime_error(
+                    "BoundaryFactory: SuperMagnetofastHybridInflow lists population '" + name
+                    + "', which the model does not have.");
+    }
+
+    /** @brief Particle conditions of a hybrid inflow face: Inflow for the populations of the
+     *  wind, Outflow for the others. See register_super_magnetofast_hybrid_inflow_conditions_. */
+    static void register_hybrid_inflow_particles_(boundary_ptr_type& boundary,
+                                                  initializer::PHAREDict const& windPopulations,
+                                                  _model_menu_type const& quantities)
+    {
+        if constexpr (!std::is_void_v<ParticleArrayT>)
+        {
+            // the wind names were checked by
+            // register_super_magnetofast_hybrid_inflow_conditions_, which calls this
+            auto const& pops = quantities.populations;
+
+            for (auto const& pop : pops)
+            {
+                if (windPopulations.contains(pop.name))
+                {
+                    auto const& wind   = windPopulations[pop.name];
+                    auto const density = faceProfile<dimension>(wind["density"]);
+                    auto const v       = faceProfiles<dimension>(wind, "velocity");
+                    auto const vth     = faceProfiles<dimension>(wind, "vth");
+                    boundary
+                        ->template registerParticleCondition<ParticleBoundaryConditionType::Inflow>(
+                            pop.name, density, v, vth, pop);
+                }
+                else
+                    boundary->template registerParticleCondition<
+                        ParticleBoundaryConditionType::Outflow>(pop.name);
+            }
+        }
+    }
+
+    /** @brief Hybrid fields of a face: B gets @p BType, E gets @p EType. Ohm's law needs the ion
+     *  charge density and charge flux one node beyond the face, where few or no particles are
+     *  deposited: the flux gets @p IonFluxType, the density a zero gradient. */
+    template<FieldBoundaryConditionType BType, FieldBoundaryConditionType EType,
+             FieldBoundaryConditionType IonFluxType>
+    static void register_hybrid_fields_(boundary_ptr_type& boundary,
+                                        _model_menu_type const& quantities)
+    {
+        register_scalars_zero_gradient_(boundary, quantities);
+        for (auto const quantity : quantities.vectors)
+        {
+            if (quantity == physical_quantity_type::Vector::B)
+                boundary->template registerFieldCondition<BType>(quantity);
+            else if (quantity == physical_quantity_type::Vector::E)
+                boundary->template registerFieldCondition<EType>(quantity);
+            else if (quantity == physical_quantity_type::Vector::V)
+                boundary->template registerFieldCondition<IonFluxType>(quantity);
+            else
+                boundary->template registerFieldCondition<FieldBoundaryConditionType::None>(
+                    quantity);
+        }
+    }
+
+    /** @brief All the scalars of the model, for the hybrid one the ion charge density, have a zero
+     *  gradient at the face. */
+    static void register_scalars_zero_gradient_(boundary_ptr_type& boundary,
+                                                _model_menu_type const& quantities)
+    {
+        for (auto const quantity : quantities.scalars)
+            boundary->template registerFieldCondition<FieldBoundaryConditionType::Neumann>(
+                quantity);
+    }
+
+    /** @brief Register the particle condition @p type, built from @p args, for every population.
+     *  Does nothing when the boundary has no particle array type. */
+    template<ParticleBoundaryConditionType type, typename... Args>
+    static void register_particles_(boundary_ptr_type& boundary,
+                                    _model_menu_type const& quantities, Args const&... args)
+    {
+        if constexpr (!std::is_void_v<ParticleArrayT>)
+        {
+            for (auto const& pop : quantities.populations)
+                boundary->template registerParticleCondition<type>(pop.name, args...);
         }
     }
 };

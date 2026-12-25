@@ -107,13 +107,17 @@ Electromagnetic fields
        ``E not currently available in MHD diagnostics``)
      - ``EM_E.h5``
    * - ``"B"``
-     - magnetic field
+     - magnetic field; the total one with an external field
      - ``EM_B.h5``
    * - ``"B0"``
      - external magnetic field (needs an external field block, see
        :doc:`external_field`; without one the script stops with
        ``'B0' diagnostics require an external field``)
      - ``EM_B0.h5``
+   * - ``"B1"``
+     - magnetic field evolved by a hybrid run with an external field,
+       ``B - B0``
+     - ``EM_B1.h5``
 
 Ion fluid moments (hybrid model)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -236,6 +240,13 @@ Run monitoring
    * - ``"particle_count"``
      - number of particles per patch, to follow the balance between patches over the run
      - ``particle_count.h5``
+   * - ``"absorbed_ions"``
+     - ions absorbed by the :doc:`planet` since the start of the run
+     - ``absorbed_ions.h5``
+   * - ``"created_ions"``
+     - ions created by the ``source`` of the populations since the start of the run, see
+       :doc:`hybrid_inputs`
+     - ``created_ions.h5``
 
 ``MetaDiagnostics(quantity="tags")`` writes the refinement tags (cells marked
 for refinement) to ``tags.h5``.
@@ -340,6 +351,11 @@ diagnostics blocks themselves.
   the schedule, at the current time, when the run stops on an error in the
   particle update, in the initialisation of the hybrid levels, or in the MHD
   solver. Use it to look at the state just before a crash.
+* The momentum tensors are computed from the particles when they are written, with all
+  levels at the same time. The extra times of ``fine_dump_lvl_max`` and the emergency dumps
+  write one level while the others are at another time, so they add no momentum tensor data
+  to the files at those times (the log says so once). They write all the other quantities
+  that the file format supports.
 * An invalid ``format`` or ``mode``, or a non-boolean ``allow_emergency_dumps``,
   raises ``ValueError`` (checked only when ``format`` is given: always give it).
 

@@ -35,10 +35,12 @@ namespace core
             : electromag{dict["electromag"]}
             , ions{dict["ions"]}
             , J{"J", HybridQuantity::Vector::J}
-            , electrons{dict["electrons"], ions, J}
+            , electrons{dict["electrons"], ions}
         {
         }
 
+        //! electromag.B is the magnetic field the solver evolves. With an external field B0, it is
+        //! B1 = B - B0: whoever needs the physical field takes TotalMagneticField
         Electromag electromag;
         Ions ions;
         VecField J;

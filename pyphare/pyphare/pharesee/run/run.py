@@ -36,6 +36,7 @@ quantities_per_file = {
     "EM_B": "B",
     "EM_E": "E",
     "EM_B0": "B0",
+    "EM_B1": "B1",
     "ions_bulkVelocity": "Vi",
     "ions_charge_flux": "CF",
     "ions_charge_density": "Ni",
@@ -47,6 +48,40 @@ quantities_per_file = {
     "mhd_rhoV": "mhd_rhoV",
     "mhd_Etot": "mhd_Etot",
 }
+
+
+def _stem_whose_curl_is_J(run_path):
+    """File stem of the field whose curl is J: "EM_B", or "EM_B1" with an external field.
+
+    With an external field B0 the hybrid model evolves B1 = B - B0 and its current is curl B1.
+    The discrete curl of B0 is not zero next to a dipole: the curl of the total field EM_B
+    would show a current that does not exist. ValueError when such a run did
+    not write EM_B1.
+    """
+    from pyphare.pharesee.amr.io.files import scan
+
+    files = scan(run_path)
+    B_paths = files.get("EM_B", {}).values()
+    B_is_total = any("external_field_in_B" in _h5_root_attrs(path) for path in B_paths)
+    if B_is_total and "EM_B1" not in files:
+        raise ValueError(
+            f"{run_path}: EM_B is the total magnetic field of a run with an external field, its "
+            'curl is not the current. Write ElectromagDiagnostics(quantity="B1") too'
+        )
+    # an EM_B1 next to an EM_B that is not a total field was left there by an older run
+    only_B1_written = "EM_B1" in files and "EM_B" not in files
+    return "EM_B1" if B_is_total or only_B1_written else "EM_B"
+
+
+class IonTally(NamedTuple):
+    """What the planet has absorbed of a population, or its source created, from the start of the
+    run to each time."""
+
+    times: np.ndarray
+    particles: np.ndarray  # macro-particles
+    mass: np.ndarray
+    momentum: np.ndarray  # (times, 3)
+    kinetic_energy: np.ndarray
 
 
 class LegacyRun:
@@ -137,6 +172,16 @@ class LegacyRun:
         h = compute_hier_from(_compute_to_primal, hier, x="B0x", y="B0y", z="B0z")
         return VectorField.FROM(h)
 
+    def GetB1(self, time, merged=False, interp="nearest", all_primal=True, **kwargs):
+        if merged:
+            all_primal = False
+        hier = self._get_hierarchy(time, "EM_B1.h5", **kwargs)
+        if not all_primal:
+            return self._get(hier, time, merged, interp)
+
+        h = compute_hier_from(_compute_to_primal, hier, x="B1x", y="B1y", z="B1z")
+        return VectorField.FROM(h)
+
     def GetMassDensity(self, time, merged=False, interp="nearest", **kwargs):
         hier = self._get_hierarchy(time, "ions_mass_density.h5", **kwargs)
         return ScalarField.FROM(self._get(hier, time, merged, interp))
@@ -196,8 +241,11 @@ class LegacyRun:
     def GetJ(self, time, merged=False, interp="nearest", all_primal=True, **kwargs):
         if merged:
             all_primal = False
-        B = self.GetB(time, all_primal=False, **kwargs)
-        J = compute_hier_from(_compute_current, B)
+        stem = _stem_whose_curl_is_J(self.path)
+        hier = self._get_hierarchy(time, f"{stem}.h5", **kwargs)
+        J = compute_hier_from(
+            _compute_current, hier, field_name=quantities_per_file[stem]
+        )
         if not all_primal:
             return self._get(J, time, merged, interp)
         h = compute_hier_from(_compute_to_primal, J, x="Jx", y="Jy", z="Jz")
@@ -793,7 +841,7 @@ class Run(LegacyRun):
         return self._above_level0[path]
 
     # master's getters call other getters on ``self`` (GetPressure calls GetFlux,
-    # GetN, GetMass; GetPi calls GetMassDensity; GetJ/GetDivB/GetRanks call GetB). Called on
+    # GetN, GetMass; GetPi calls GetMassDensity; GetDivB/GetRanks call GetB). Called on
     # this Run they would get the new reader's node-centred fields; a plain LegacyRun with
     # the same state keeps every call inside master's code.
     def _master(self):
@@ -1005,17 +1053,18 @@ class Run(LegacyRun):
         # master's object: it cannot be combined with fields of the new reader
         return self._legacy(getter, args, kwargs)
 
-    def _derived(self, name, time, extent, selection=None, **options):
+    def _derived(self, name, time, extent, selection=None, stand_ins=None, **options):
         """Result of recipe ``name`` (amr.recipes) on the new reader.
 
         selection: a MasterSelection (selection_box=) choosing the input patches, or None.
+        stand_ins: ``{stem: stem}``, files read in place of some of the recipe's inputs.
         """
         from pyphare.pharesee.amr.recipes import RECIPES, evaluate
 
         recipe = RECIPES[name]
         paths, formats = {}, {}
         for stem in recipe.inputs:
-            route = self._route(stem)
+            route = self._route((stand_ins or {}).get(stem, stem))
             paths[stem], formats[stem] = route.path, route.fmt
         first = paths[recipe.inputs[0]]
         dl0 = self._backend(first).meta().dl0
@@ -1065,7 +1114,8 @@ class Run(LegacyRun):
 
     # ------------------------------------------------------------------ stored quantities
     def GetB(self, time, merged=False, interp="nearest", all_primal=True, **kwargs):
-        """Magnetic field (EM_B) -> VectorField ("x", "y", "z").
+        """Magnetic field (EM_B) -> VectorField ("x", "y", "z"). The total field, external
+        field included; the part the run evolves is GetB1.
 
         New reader: lazy node-centred field; keywords box=, selection_box=.
         all_primal=False: master's Yee hierarchy on h5 (legacy object), ValueError on vtkhdf.
@@ -1078,6 +1128,11 @@ class Run(LegacyRun):
 
     def GetB0(self, time, merged=False, interp="nearest", all_primal=True, **kwargs):
         return self._stored("GetB0", "EM_B0", (time, merged, interp, all_primal), kwargs)
+
+    def GetB1(self, time, merged=False, interp="nearest", all_primal=True, **kwargs):
+        """Evolved magnetic field B1 = B - B0 of a hybrid run with an external field (EM_B1)
+        -> VectorField; same rules as GetB."""
+        return self._stored("GetB1", "EM_B1", (time, merged, interp, all_primal), kwargs)
 
     def GetMassDensity(self, time, merged=False, interp="nearest", **kwargs):
         """Ion mass density (ions_mass_density) -> ScalarField."""
@@ -1132,6 +1187,8 @@ class Run(LegacyRun):
     def GetJ(self, time, merged=False, interp="nearest", all_primal=True, **kwargs):
         """Current density curl(B) -> VectorField.
 
+        In a hybrid run with an external field, curl(B1): needs the "B1" diagnostics.
+
         Default stencil: ``"yee"`` on phareh5 files, ``"node"`` on vtkhdf; an explicit
         ``stencil=`` wins.
         ``stencil="yee"`` (phareh5 only): master's Yee stencil per patch, averaged to nodes,
@@ -1146,12 +1203,13 @@ class Run(LegacyRun):
         the default title.
         Computed at the call (in memory): pass ``box=`` for a region. With ``box=``, B is read
         on the box grown by one level-0 cell so that nodes strictly inside the box get the
-        same values as without ``box=``. A whole-domain B this Run returned and the caller
-        still holds is reused (no second read once it is loaded). all_primal=False on h5:
+        same values as without ``box=``. A whole-domain B (B1 with an external field) this
+        Run returned and the caller still holds is reused (no second read once it is loaded). all_primal=False on h5:
         master's Yee object.
         """
         args = (time, merged, interp, all_primal)
-        route = self._new_route("GetJ", "EM_B", args, kwargs, extra=("stencil",))
+        source = _stem_whose_curl_is_J(self.path)
+        route = self._new_route("GetJ", source, args, kwargs, extra=("stencil",))
         if route is None:
             return self._legacy("GetJ", args, kwargs)
         explicit_stencil = "stencil" in kwargs
@@ -1162,8 +1220,8 @@ class Run(LegacyRun):
             if explicit_stencil:
                 raise TypeError("GetJ(all_primal=False) returns master's Yee J; drop stencil=")
             return self._yee_on_legacy("GetJ", route, args, kwargs)
-        return self._derived_getter("GetJ", "J" if stencil == "node" else "J_yee", "EM_B",
-                                    args, kwargs)
+        return self._derived_getter("GetJ", "J" if stencil == "node" else "J_yee", source,
+                                    args, kwargs, stand_ins={"EM_B": source})
 
     def GetDivB(self, time, merged=False, interp="nearest", **kwargs):
         """Divergence of B -> ScalarField; ``stencil=`` alone chooses which one.
@@ -1328,6 +1386,39 @@ class Run(LegacyRun):
         return self._unavailable("GetParticleCount", "particle_count", "particle counts",
                                  (time,), kwargs)
 
+    def GetAbsorbedIons(self, pop_name):
+        """What the planet has absorbed of a population since the start of the run, an
+        :class:`IonTally`: one value per time written by
+        ``InfoDiagnostics(quantity="absorbed_ions")``. The time derivative is the flux."""
+        return self._ion_tally("absorbed_ions", pop_name)
+
+    def GetCreatedIons(self, pop_name):
+        """What the source of a population has created since the start of the run, an
+        :class:`IonTally`: one value per time written by
+        ``InfoDiagnostics(quantity="created_ions")``. The time derivative is the rate."""
+        return self._ion_tally("created_ions", pop_name)
+
+    def _ion_tally(self, quantity, pop_name):
+        import h5py
+
+        with h5py.File(os.path.join(self.path, f"{quantity}.h5"), "r") as h5_file:
+            totals = {
+                float(time): dict(populations[pop_name].attrs)
+                for time, populations in h5_file["t"].items()
+            }
+        times = sorted(totals)
+
+        def time_series(name):
+            return np.array([totals[time][name] for time in times])
+
+        return IonTally(
+            times=np.array(times),
+            particles=time_series("particles").astype(int),
+            mass=time_series("mass"),
+            momentum=time_series("momentum"),
+            kinetic_energy=time_series("kinetic_energy"),
+        )
+
     # ------------------------------------------------------------------ metadata
     def _pop_attribute(self, pop_name, attribute):
         from pyphare.pharesee.amr.errors import FormatError
@@ -1464,7 +1555,10 @@ class Run(LegacyRun):
         from pyphare.pharesee.amr.io.files import quantity_stem
         from pyphare.pharesee.amr.recipes import RECIPES, VECTOR_NAMES, widen
 
-        stem = "EM_B" if qty in ("J", "divB") else quantity_stem(qty)
+        if qty == "J":
+            stem = _stem_whose_curl_is_J(self.path)
+        else:
+            stem = "EM_B" if qty == "divB" else quantity_stem(qty)
         route = self._route(stem)
         if route.legacy:
             raise ValueError(f"plan(): {stem} is served by the legacy reader, which has no "

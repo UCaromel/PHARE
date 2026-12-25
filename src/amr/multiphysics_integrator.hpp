@@ -9,10 +9,14 @@
 #include "amr/messenger_registration.hpp"
 #include "amr/messengers/messenger.hpp"
 #include "amr/physical_models/physical_model.hpp"
+#include "amr/resources_manager/resources_manager.hpp"
 #include "amr/solvers/solver.hpp"
+#include "amr/tagging/planet_tags.hpp"
 #include "amr/tagging/tagger.hpp"
+#include "amr/tagging/tag_filter.hpp"
 
 #include "core/logger.hpp"
+#include "core/models/planet.hpp"
 #include "core/utilities/scratch.hpp"
 #include "core/utilities/algorithm.hpp"
 #include "core/utilities/timestamps.hpp"
@@ -30,6 +34,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -116,8 +121,11 @@ namespace solver
             , fineLevelSubstepsMax_{isAdaptive_ ? dict["time_step"]["fine_level_substeps_max"]
                                                       .template to<int>()
                                                 : 0}
-            , level0DtShrinkMax_{
-                  isAdaptive_ ? dict["time_step"]["level0_dt_shrink_max"].template to<int>() : 0}
+            , level0DtShrinkMax_{isAdaptive_
+                                     ? dict["time_step"]["level0_dt_shrink_max"].template to<int>()
+                                     : 0}
+            , tagFilter_{nbrOfLevels_, SAMRAI::tbox::Dimension(dimension)}
+            , planet_{core::Planet<dimension>::FROM(dict)}
 
         {
             // auto mhdSolver = std::make_unique<SolverMHD<ResourcesManager>>(resourcesManager_);
@@ -367,6 +375,53 @@ namespace solver
 
 
 
+        // A restart file restores the patch data it contains, and leaves any other registered data
+        // unallocated. Data registered after the file was written (e.g. the ion current on the E
+        // nodes, #1577) would then be read unallocated: refuse the file instead.
+        void checkRestartRestoredAllData_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                          int const coarsestLevel, int const finestLevel) const
+        {
+            // a level only holds the resources of the model it uses: in a mixed MHD/hybrid
+            // hierarchy the other model's resources are legitimately absent from it
+            std::vector<std::string> missing;
+            for (auto ilvl = coarsestLevel; ilvl <= finestLevel; ++ilvl)
+            {
+                auto const& level = *hierarchy.getPatchLevel(ilvl);
+                for (auto const& [name, id] : getModel_(ilvl).restartPatchData())
+                    if (not allocatedOnWholeLevel_(level, id)
+                        and not core::containsValue(missing, name))
+                        missing.push_back(name);
+            }
+
+            // decided on every rank: a rank throwing alone would leave the others waiting in the
+            // next collective call
+            if (mpi::any(not missing.empty()))
+                throw restartLacksDataError_(missing);
+        }
+
+        // a range-for: SAMRAI's PatchLevel::Iterator has no iterator traits, so std::all_of does
+        // not compile on it with libstdc++ 13
+        static bool allocatedOnWholeLevel_(SAMRAI::hier::PatchLevel const& level, int const id)
+        {
+            for (auto const& patch : level)
+                if (not patch->checkAllocated(id))
+                    return false;
+            return true;
+        }
+
+        // `missing` is empty on a rank whose patches all hold the data
+        static std::runtime_error restartLacksDataError_(std::vector<std::string> const& missing)
+        {
+            std::string names = missing.empty() ? " found missing on another rank" : "";
+            for (auto const& name : missing)
+                names += " " + name;
+            return std::runtime_error(
+                "Error - restart: the restart file does not contain data this version of PHARE "
+                "needs ("
+                + names + " ). It was probably written by an earlier version of PHARE.");
+        }
+
+
         void
         resetHierarchyConfiguration(std::shared_ptr<SAMRAI::hier::PatchHierarchy> const& hierarchy,
                                     int const coarsestLevel, int const finestLevel) override
@@ -380,13 +435,23 @@ namespace solver
                 {
                     getMessengerWithCoarser_(ilvl).registerLevel(hierarchy, ilvl);
 
+                    for (auto& patch : *hierarchy->getPatchLevel(ilvl))
+                    {
+                        load_balancer_manager_->allocate(*patch, restartTime_);
+                        // allocated, not checked below: the solver recomputes its fields at each
+                        // step, and a restart may switch on a term the file never held
+                        getSolver_(ilvl).allocate(getModel_(ilvl), *patch, restartTime_);
+                    }
+                }
+                // before model.allocate, which would allocate what the file lacks, and before
+                // anything reads the ions, starting with the load balancer estimate below
+                checkRestartRestoredAllData_(*hierarchy, coarsestLevel, finestLevel);
+                for (auto ilvl = coarsestLevel; ilvl <= finestLevel; ++ilvl)
+                {
                     auto& model = getModel_(ilvl);
                     auto level  = hierarchy->getPatchLevel(ilvl);
                     for (auto& patch : *level)
-                    {
-                        load_balancer_manager_->allocate(*patch, restartTime_);
                         model.allocate(*patch, restartTime_);
-                    }
 
                     model.initializeExternalField(*level, restartTime_);
 
@@ -410,6 +475,9 @@ namespace solver
             for (auto ilvl = hierarchy->getFinestLevelNumber() + 1; ilvl < nbrOfLevels_; ++ilvl)
                 getMessengerWithCoarser_(ilvl).removeLevel(ilvl);
 
+            pairFineToCoarseConnectors_(*hierarchy);
+
+            tagFilter_.onHierarchyChanged(*hierarchy);
             core::clean_scratch<double>();
         }
 
@@ -436,7 +504,7 @@ namespace solver
 
 
         void applyGradientDetector(std::shared_ptr<SAMRAI::hier::PatchHierarchy> const& hierarchy,
-                                   int const levelNumber, double const /*error_data_time*/,
+                                   int const levelNumber, double const error_data_time,
                                    int const tag_index, bool const /*initialTime*/,
                                    bool const /*usesRichardsonExtrapolationToo*/) override
         {
@@ -449,6 +517,14 @@ namespace solver
                 auto& tagger = getTagger_(levelNumber);
                 tagger.tag(model, *patch, tag_index);
             }
+            if (auto const minTaggedAround = getTagger_(levelNumber).minTaggedAround();
+                minTaggedAround > 0)
+                tagFilter_(hierarchy, levelNumber, tag_index, error_data_time, minTaggedAround);
+
+            // after the filter, which would take cells off the rim
+            if (planet_ and planet_->hasInterior())
+                amr::tagPlanetAndMargin(*planet_, *level, tag_index,
+                                        amr::marginAroundPlanet(*hierarchy, levelNumber));
         }
 
 
@@ -788,6 +864,25 @@ namespace solver
 
 
     private:
+        /**
+         * SAMRAI's CascadePartitioner looks up the fine-to-coarse Connector at exactly the required
+         * width and dereferences its transpose. In a domain periodic in one direction and not in
+         * another, GriddingAlgorithm caches that Connector wider than required along the
+         * non-periodic directions, and the exact-width copy SAMRAI then extracts has no transpose:
+         * null dereference at the first regrid of an existing level. Asking for the exact-width
+         * pair here, after every level creation and regrid, makes SAMRAI find one with its
+         * transpose. Level 0 has no coarser level, whatever range SAMRAI reports.
+         */
+        void pairFineToCoarseConnectors_(SAMRAI::hier::PatchHierarchy const& hierarchy) const
+        {
+            for (auto ilvl = 1; ilvl <= hierarchy.getFinestLevelNumber(); ++ilvl)
+                hierarchy.getPatchLevel(ilvl)->findConnectorWithTranspose(
+                    *hierarchy.getPatchLevel(ilvl - 1),
+                    hierarchy.getRequiredConnectorWidth(ilvl, ilvl - 1),
+                    hierarchy.getRequiredConnectorWidth(ilvl - 1, ilvl),
+                    SAMRAI::hier::CONNECTOR_CREATE, /*exact_width_only=*/true);
+        }
+
         bool restartInitialized_ = false;
         double restartTime_      = 0;
         int nbrOfLevels_;
@@ -819,6 +914,8 @@ namespace solver
         CFLNumbers const cfl_;
         int const fineLevelSubstepsMax_; //!< limit on the number of substeps of a fine level
         int const level0DtShrinkMax_;    //!< limit on the level 0 dt decrease during the run
+        amr::TagFilter tagFilter_;       //!< drops isolated tags (tagging "denoise")
+        std::optional<core::Planet<dimension>> const planet_; //!< tagged levels cover its interior
         double firstLevel0Dt_ = std::numeric_limits<double>::quiet_NaN(); //!< first L0 stable dt
 
 

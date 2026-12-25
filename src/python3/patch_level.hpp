@@ -1,6 +1,7 @@
 #ifndef PHARE_PYTHON_PATCH_LEVEL_HPP
 #define PHARE_PYTHON_PATCH_LEVEL_HPP
 
+#include "core/models/total_magnetic_field.hpp"
 #include "phare_solver.hpp"
 #include "python3/patch_data.hpp"
 
@@ -138,35 +139,56 @@ public:
 
         std::unordered_map<std::string, Inner> em_data;
 
-        auto& em = model_.state.electromag;
+        auto& em            = model_.state.electromag;
+        auto& externalField = model_.externalFieldManager.state();
 
         auto visit = [&](GridLayout& grid, std::string patchID, std::size_t /*iLevel*/) {
-            for (auto& vecFieldPtr : {&em.B, &em.E})
-            {
-                getVecFields(*vecFieldPtr, em_data, grid, patchID, vecFieldPtr->name());
-            }
+            core::TotalMagneticField B{externalField, em.B};
+            getVecFields(*B, em_data, grid, patchID, B->name());
+            getVecFields(em.E, em_data, grid, patchID, em.E.name());
         };
 
         PHARE::amr::visitLevel<GridLayout>(*hierarchy_.getPatchLevel(lvl_),
-                                           *model_.resourcesManager, visit, em);
+                                           *model_.resourcesManager, visit, em, externalField);
 
         return em_data;
     }
 
 
+    // the total magnetic field: with an external field B0, the evolved field is getB1
     auto getB(std::string componentName)
     {
         std::vector<PatchData<std::vector<double>, dimension>> patchDatas;
 
-        auto& B = model_.state.electromag.B;
+        auto& B1            = model_.state.electromag.B;
+        auto& externalField = model_.externalFieldManager.state();
 
         auto visit = [&](GridLayout& grid, std::string patchID, std::size_t /*iLevel*/) {
             auto compo = PHARE::core::Components::componentMap().at(componentName);
-            setPatchDataFromField(patchDatas.emplace_back(), B.getComponent(compo), grid, patchID);
+            core::TotalMagneticField const B{externalField, B1};
+            setPatchDataFromField(patchDatas.emplace_back(), B->getComponent(compo), grid, patchID);
         };
 
         PHARE::amr::visitLevel<GridLayout>(*hierarchy_.getPatchLevel(lvl_),
-                                           *model_.resourcesManager, visit, B);
+                                           *model_.resourcesManager, visit, B1, externalField);
+
+        return patchDatas;
+    }
+
+
+    auto getB1(std::string componentName)
+    {
+        std::vector<PatchData<std::vector<double>, dimension>> patchDatas;
+
+        auto& B1 = model_.state.electromag.B;
+
+        auto visit = [&](GridLayout& grid, std::string patchID, std::size_t /*iLevel*/) {
+            auto compo = PHARE::core::Components::componentMap().at(componentName);
+            setPatchDataFromField(patchDatas.emplace_back(), B1.getComponent(compo), grid, patchID);
+        };
+
+        PHARE::amr::visitLevel<GridLayout>(*hierarchy_.getPatchLevel(lvl_),
+                                           *model_.resourcesManager, visit, B1);
 
         return patchDatas;
     }
@@ -262,6 +284,10 @@ public:
     auto getB0y() { return getB0("y"); }
     auto getB0z() { return getB0("z"); }
 
+    auto getB1x() { return getB1("x"); }
+    auto getB1y() { return getB1("y"); }
+    auto getB1z() { return getB1("z"); }
+
 
     auto getVix() { return getVi("x"); }
     auto getViy() { return getVi("y"); }
@@ -270,6 +296,19 @@ public:
     auto getFx(std::string pop) { return getPopFluxCompo("x", pop); }
     auto getFy(std::string pop) { return getPopFluxCompo("y", pop); }
     auto getFz(std::string pop) { return getPopFluxCompo("z", pop); }
+
+    // total ion charge flux on the moment nodes (kept up to date by the time loop)
+    auto getChargeFlux(std::string component)
+    {
+        return componentOnPatches_(model_.state.ions.chargeFlux(), component);
+    }
+
+    // the same averaged to the E nodes, the ion current Ohm reads: valid in the patch and one node
+    // beyond
+    auto getChargeFluxE(std::string component)
+    {
+        return componentOnPatches_(model_.state.ions.chargeFluxE(), component);
+    }
 
 
 
@@ -319,6 +358,23 @@ public:
     }
 
 private:
+    template<typename VecField>
+    auto componentOnPatches_(VecField& vecField, std::string const& component)
+    {
+        std::vector<PatchData<std::vector<double>, dimension>> patchDatas;
+
+        auto const compo = core::Components::componentMap().at(component);
+        auto visit       = [&](GridLayout& grid, std::string patchID, std::size_t /*iLevel*/) {
+            setPatchDataFromField(patchDatas.emplace_back(), vecField.getComponent(compo), grid,
+                                        patchID);
+        };
+
+        PHARE::amr::visitLevel<GridLayout>(*hierarchy_.getPatchLevel(lvl_),
+                                           *model_.resourcesManager, visit, vecField);
+
+        return patchDatas;
+    }
+
     std::size_t lvl_;
     amr::Hierarchy& hierarchy_;
     HybridModel& model_;
