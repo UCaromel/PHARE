@@ -40,6 +40,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 
@@ -379,24 +380,46 @@ namespace solver
         // unallocated. Data registered after the file was written (e.g. the ion current on the E
         // nodes, #1577) would then be read unallocated: refuse the file instead.
         void checkRestartRestoredAllData_(SAMRAI::hier::PatchHierarchy const& hierarchy,
-                                          int const coarsestLevel, int const finestLevel) const
+                                          int const coarsestLevel, int const finestLevel)
         {
-            // a level only holds the resources of the model it uses: in a mixed MHD/hybrid
-            // hierarchy the other model's resources are legitimately absent from it
             std::vector<std::string> missing;
             for (auto ilvl = coarsestLevel; ilvl <= finestLevel; ++ilvl)
-            {
-                auto const& level = *hierarchy.getPatchLevel(ilvl);
-                for (auto const& [name, id] : getModel_(ilvl).restartPatchData())
-                    if (not allocatedOnWholeLevel_(level, id)
-                        and not core::containsValue(missing, name))
+                for (auto const& name : dataTheFileLacks_(*hierarchy.getPatchLevel(ilvl), ilvl))
+                    if (not core::containsValue(missing, name))
                         missing.push_back(name);
-            }
 
             // decided on every rank: a rank throwing alone would leave the others waiting in the
             // next collective call
             if (mpi::any(not missing.empty()))
                 throw restartLacksDataError_(missing);
+        }
+
+        // The data of its model that level ilvl needs and does not hold: what its model and its
+        // messenger allocate on it. In a mixed MHD/hybrid hierarchy, a level does not hold the
+        // resources of the other model, nor those its model has for another messenger.
+        std::vector<std::string> dataTheFileLacks_(SAMRAI::hier::PatchLevel const& level,
+                                                   int const ilvl)
+        {
+            auto& model = getModel_(ilvl);
+
+            std::vector<std::pair<std::string, int>> absent;
+            for (auto const& [name, id] : model.restartPatchData())
+                if (not allocatedOnWholeLevel_(level, id))
+                    absent.emplace_back(name, id);
+            if (absent.empty())
+                return {};
+
+            for (auto const& patch : level)
+            {
+                model.allocate(*patch, restartTime_);
+                getMessengerWithCoarser_(ilvl).allocate(*patch, restartTime_);
+            }
+
+            std::vector<std::string> needed;
+            for (auto const& [name, id] : absent)
+                if (allocatedOnWholeLevel_(level, id))
+                    needed.push_back(name);
+            return needed;
         }
 
         // a range-for: SAMRAI's PatchLevel::Iterator has no iterator traits, so std::all_of does
