@@ -29,6 +29,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <vector>
 
 namespace PHARE::core
@@ -133,6 +134,37 @@ public:
         prep_(lc, wgt, dl, vl, pendWs_[pendN_], pendDM_[pendN_]);
         if (++pendN_ == KB)
             applyPending_();
+    }
+
+    // predictor of a sorted array: cell rows pushed into a buffer and deposited by depositRow
+    // rather than block by block with rowBlock, which is as fast in 3D at order 1
+    static constexpr bool bufferedRows = !(dim == 3 and interpOrder == 1);
+
+    // blocks buffered at a time; a longer row is deposited in several parts
+    static constexpr std::size_t maxRowBlocks = 32;
+
+    /** one block of pushed lanes of a cell row, weight 0 in the lanes not to deposit */
+    struct RowBlock
+    {
+        alignas(64) double weight[B];
+        double delta[dim][B];
+        double v[3][B];
+    };
+
+    /** n blocks of lanes, all in the AMR cell `cell`, into the row accumulator (see rowBlock) */
+    void depositRow(std::array<int, dim> const& cell, RowBlock const* const blocks,
+                    std::size_t const n)
+    {
+        runCore_(
+            cell, n * B,
+            [&](std::size_t const i0, std::size_t, double (&wgt)[B], double (&dl)[dim][B],
+                double (&vl)[3][B]) __attribute__((always_inline)) {
+                auto const& in = blocks[i0 / B];
+                std::memcpy(wgt, in.weight, sizeof wgt);
+                std::memcpy(dl, in.delta, sizeof dl);
+                std::memcpy(vl, in.v, sizeof vl);
+            },
+            0);
     }
 
     /** lane l of `in` (members as in block()) deposited on the grid, as scalarLanes_ */
