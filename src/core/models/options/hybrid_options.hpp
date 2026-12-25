@@ -23,6 +23,10 @@ struct HybridFieldOptions
     auto static constexpr interp_order         = opts.interp_order;
     auto static constexpr field_ghost_width    = std::array{2, 4, 4}[interp_order - 1];
     auto static constexpr particle_ghost_width = std::array{1, 2, 2}[interp_order - 1];
+    // ghost nodes, from the border node, reached by the deposit of a particle in the last particle
+    // ghost cell: the far node of that cell, and one more from order 2
+    auto static constexpr moment_ghost_reach = particle_ghost_width + (interp_order > 1 ? 1 : 0);
+    static_assert(moment_ghost_reach <= field_ghost_width);
 };
 
 template<HybridFieldOptions opts>
@@ -36,6 +40,7 @@ struct HybridOptions
     auto static constexpr interp_order         = opts.interp_order;
     auto static constexpr field_ghost_width    = opts.field_ghost_width;
     auto static constexpr particle_ghost_width = opts.particle_ghost_width;
+    auto static constexpr moment_ghost_reach   = opts.moment_ghost_reach;
 };
 
 

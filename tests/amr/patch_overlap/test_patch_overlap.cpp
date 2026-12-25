@@ -18,6 +18,9 @@
 #include <SAMRAI/tbox/SAMRAIManager.h>
 #include <SAMRAI/tbox/SAMRAI_MPI.h>
 
+#include "core/numerics/interpolator/interpolator.hpp"
+#include "tests/core/data/vecfield/test_vecfield_fixtures.hpp"
+
 #include "gtest/gtest.h"
 
 #include <set>
@@ -200,10 +203,10 @@ TEST(PatchOverlapExchangeRegion, matchesClippedRegionWithoutOverlap3D)
 // ---------------------------------------------------------------------------------------------
 // border sum: a patch skips itself, not another patch with the same box
 
-template<std::size_t dim>
-auto makeLayout(SAMRAI::hier::Box const& box)
+template<typename GridLayout>
+auto makeLayoutOf(SAMRAI::hier::Box const& box)
 {
-    using GridLayout = GridLayout_t<dim, 1>;
+    auto constexpr dim = GridLayout::dimension;
     std::array<double, dim> dl;
     std::array<std::uint32_t, dim> nbrCells;
     core::Point<double, dim> origin;
@@ -214,6 +217,12 @@ auto makeLayout(SAMRAI::hier::Box const& box)
         origin[i]   = 0;
     }
     return GridLayout{dl, nbrCells, origin};
+}
+
+template<std::size_t dim>
+auto makeLayout(SAMRAI::hier::Box const& box)
+{
+    return makeLayoutOf<GridLayout_t<dim, 1>>(box);
 }
 
 template<std::size_t dim>
@@ -269,6 +278,101 @@ TEST(PatchOverlapBorderSum, skipsSelfButNotIdenticalBox2D)
 TEST(PatchOverlapBorderSum, skipsSelfButNotIdenticalBox3D)
 {
     checkBorderSumSkipsOnlySelf<3>();
+}
+
+
+// the moment sums leave out the outermost ghost nodes of the source: the particles a patch
+// deposits, in its domain and particle ghost cells, must not reach them, and must reach the next
+
+template<std::size_t interp>
+void checkDepositReach()
+{
+    using GridLayout = GridLayout_t<1, interp>;
+    using Hybrid     = core::PHARE_Types<SimOpts{1, interp}>::Hybrid;
+    using Particles  = Hybrid::ParticleArray_t;
+    using Quantity   = core::HybridQuantity;
+
+    int constexpr nbrCells = 20;
+    GridLayout const layout{{0.1}, {nbrCells}, {0.}};
+    typename Hybrid::Grid_t density{"density", layout, Quantity::Scalar::rho};
+    core::UsableVecField<1> flux{"flux", layout, Quantity::Vector::V};
+    density.zero();
+    flux.zero();
+
+    int constexpr ghostCells = GridLayout::options.particle_ghost_width;
+    auto const cells         = core::grow(layout.AMRBox(), ghostCells);
+    Particles particles{cells};
+    for (int cell = cells.lower[0]; cell <= cells.upper[0]; ++cell)
+        for (double const delta : {0., 0.25, 0.49, 0.5, 0.75, 0.999})
+        {
+            typename Particles::Particle_t particle;
+            particle.weight = 1.;
+            particle.iCell  = {cell};
+            particle.delta  = {delta};
+            particle.v      = {1., 1., 1.};
+            particles.push_back(particle);
+        }
+    core::Interpolator<1, interp> interpolate;
+    interpolate(particles, density, flux.super(), layout);
+
+    std::size_t constexpr nbrFree = amr::depositFreeGhosts<GridLayout>;
+    static_assert(nbrFree >= 1);
+    auto const check = [&](auto const& field) {
+        auto const last = field.size() - 1;
+        for (std::size_t i = 0; i < nbrFree; ++i)
+        {
+            EXPECT_EQ(0., field.data()[i]);
+            EXPECT_EQ(0., field.data()[last - i]);
+        }
+        EXPECT_NE(0., field.data()[nbrFree]);
+        EXPECT_NE(0., field.data()[last - nbrFree]);
+    };
+    check(density);
+    for (auto const& component : flux)
+        check(component);
+}
+
+TEST(PatchOverlapBorderSum, depositsDoNotReachTheNodesLeftOut)
+{
+    checkDepositReach<1>();
+    checkDepositReach<2>();
+    checkDepositReach<3>();
+}
+
+template<std::size_t interp>
+void checkMomentSumOverlap()
+{
+    using GridLayout = GridLayout_t<1, interp>;
+    using Scalar     = core::HybridQuantity::Scalar;
+    using Field_g    = amr::FieldGeometry<GridLayout, Scalar>;
+
+    SAMRAI::tbox::Dimension const sdim{1};
+    Box_t<1> const left{{0}, {19}}, right{{20}, {39}};
+    SAMRAI::hier::Box const dst{samraiBox(left), SAMRAI::hier::LocalId{0}, 0};
+    SAMRAI::hier::Box const src{samraiBox(right), SAMRAI::hier::LocalId{1}, 0};
+    auto const layout = makeLayoutOf<GridLayout>(samraiBox(left));
+    SAMRAI::hier::Transformation const noShift{SAMRAI::hier::IntVector::getZero(sdim)};
+
+    amr::MomentSumFillPattern<GridLayout> const pattern;
+    Field_g const dstField{dst, layout, Scalar::rho}, srcField{src, layout, Scalar::rho};
+    auto const overlap
+        = static_cast<SAMRAI::xfer::VariableFillPattern const&>(pattern).calculateOverlap(
+            dstField, srcField, dst, src, dst, true, noShift);
+    auto const& boxes
+        = dynamic_cast<amr::FieldOverlap const&>(*overlap).getDestinationBoxContainer();
+
+    // border node 20: from the last source ghost node reached to the last destination ghost node
+    int constexpr reach  = GridLayout::options.moment_ghost_reach;
+    int constexpr ghosts = GridLayout::options.field_ghost_width;
+    ASSERT_EQ(1, boxes.size());
+    EXPECT_EQ((Box_t<1>{{20 - reach}, {20 + ghosts}}), amr::phare_box_from<1>(boxes.front()));
+}
+
+TEST(PatchOverlapBorderSum, momentSumKeepsAllDestinationGhosts)
+{
+    checkMomentSumOverlap<1>();
+    checkMomentSumOverlap<2>();
+    checkMomentSumOverlap<3>();
 }
 
 

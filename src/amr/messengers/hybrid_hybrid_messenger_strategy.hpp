@@ -916,16 +916,13 @@ namespace amr
 
             for (auto const& vecfield : info->ghostFlux)
                 popFluxBorderSumRefiners_.emplace_back(resourcesManager_)
-                    .addStaticRefiner(
-                        vecfield, nullptr, vecfield,
-                        std::make_shared<
-                            TensorFieldGhostInterpOverlapFillPattern<GridLayoutT, /*rank_=*/1>>());
+                    .addStaticRefiner(vecfield, nullptr, vecfield,
+                                      std::make_shared<VecMomentSumFillPattern<GridLayoutT>>());
 
             for (auto const& field : info->sumBorderFields)
                 popDensityBorderSumRefiners_.emplace_back(resourcesManager_)
-                    .addStaticRefiner(
-                        field, nullptr, field,
-                        std::make_shared<FieldGhostInterpOverlapFillPattern<GridLayoutT>>());
+                    .addStaticRefiner(field, nullptr, field,
+                                      std::make_shared<MomentSumFillPattern<GridLayoutT>>());
         }
 
 

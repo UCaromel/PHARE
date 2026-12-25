@@ -283,10 +283,11 @@ NO_DISCARD bool isSamePatch(Geometry_t const& dst_geometry, Geometry_t const& sr
  *                          | particles |
  *
  *
- * As a first try and to keep it simple, this fill pattern simply creates the overlap
- * that is the intersection of the field ghost boxes of the source and destination patch datas.
- * That is, at interpolation 1 we have 2 ghost cells  thus it is 5 nodes that overlap
- * even though the outermost ghost should have 0 contribution.
+ * This fill pattern creates the overlap that is the intersection of the field ghost boxes of the
+ * source and destination patch datas, the source one without its `srcTrim` outermost nodes.
+ * At interpolation order 1 we have 2 ghost cells, thus 5 nodes overlap, but the outermost ghost
+ * node of the source has 0 contribution: MomentSumFillPattern leaves it out (srcTrim = 1). The
+ * destination keeps all its ghost nodes, they receive the domain deposits of the source.
  *
  *                        ghost cells <-|-> patch
  *               +          +           +           +          +
@@ -294,7 +295,8 @@ NO_DISCARD bool isSamePatch(Geometry_t const& dst_geometry, Geometry_t const& sr
  *               |          | particles |
  *               0
  * */
-template<typename Gridlayout_t> // ghost field boxes follow the field's centering, primal or dual
+// ghost field boxes follow the field's centering, primal or dual
+template<typename Gridlayout_t, int srcTrim = 0>
 class FieldGhostInterpOverlapFillPattern : public SAMRAI::xfer::VariableFillPattern
 {
     std::size_t constexpr static dim = Gridlayout_t::dimension;
@@ -331,7 +333,7 @@ public:
     {
         auto const src_ghost_box = [&]() {
             auto const ghost_field_box = phare_box_from<dim>(src_geometry.ghostFieldBox());
-            return amr::shift(ghost_field_box, transformation);
+            return amr::shift(grow(ghost_field_box, -srcTrim), transformation);
         }();
 
         auto const dst_ghost_box = [&]() {
@@ -368,7 +370,8 @@ private:
     }
 };
 
-template<typename Gridlayout_t, std::size_t rank_ = 1> // per component, each with its own centering
+// per component, each with its own centering
+template<typename Gridlayout_t, std::size_t rank_ = 1, int srcTrim = 0>
 class TensorFieldGhostInterpOverlapFillPattern : public SAMRAI::xfer::VariableFillPattern
 {
     std::size_t constexpr static dim = Gridlayout_t::dimension;
@@ -401,9 +404,10 @@ public:
         }
 
         auto overlaps = core::for_N_make_array<N>([&](auto i) {
-            auto overlap = FieldGhostInterpOverlapFillPattern<Gridlayout_t>::calculateOverlap(
-                dst_geometry[i], src_geometry[i], dst_patch_box, src_mask, fill_box,
-                overwrite_interior, transformation);
+            auto overlap
+                = FieldGhostInterpOverlapFillPattern<Gridlayout_t, srcTrim>::calculateOverlap(
+                    dst_geometry[i], src_geometry[i], dst_patch_box, src_mask, fill_box,
+                    overwrite_interior, transformation);
 
             return std::dynamic_pointer_cast<FieldOverlap>(overlap);
         });
@@ -431,6 +435,20 @@ private:
 };
 
 
+// outermost ghost nodes no particle of the patch deposits on
+template<typename GridLayout_t>
+int constexpr depositFreeGhosts = static_cast<int>(GridLayout_t::options.field_ghost_width)
+                                  - static_cast<int>(GridLayout_t::options.moment_ghost_reach);
+
+// border sums of the density and of the flux deposited by the particles
+template<typename GridLayout_t>
+using MomentSumFillPattern
+    = FieldGhostInterpOverlapFillPattern<GridLayout_t, depositFreeGhosts<GridLayout_t>>;
+
+template<typename GridLayout_t>
+using VecMomentSumFillPattern
+    = TensorFieldGhostInterpOverlapFillPattern<GridLayout_t, /*rank_=*/1,
+                                               depositFreeGhosts<GridLayout_t>>;
 
 } // namespace PHARE::amr
 
