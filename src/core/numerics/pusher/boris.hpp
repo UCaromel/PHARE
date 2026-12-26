@@ -19,6 +19,71 @@ namespace PHARE::core
 {
 
 
+/** the velocity of a particle over one time step in the fields particleEB = (E, B): half electric
+ * kick, magnetic rotation, half electric kick. coef1 = q dt / (2 m)
+ */
+template<typename Particle_t, typename ParticleEB>
+PHARE_ALWAYS_INLINE void borisAccelerate(Particle_t& part, ParticleEB const& particleEB,
+                                         double const coef1)
+{
+    auto& [pE, pB]        = particleEB;
+    auto& [pEx, pEy, pEz] = pE;
+    auto& [pBx, pBy, pBz] = pB;
+
+    // We now apply the 3 steps of the BORIS PUSHER
+
+    // 1st half push of the electric field
+    double velx1 = part.v[0] + coef1 * pEx;
+    double vely1 = part.v[1] + coef1 * pEy;
+    double velz1 = part.v[2] + coef1 * pEz;
+
+
+    // preparing variables for magnetic rotation
+    double const rx = coef1 * pBx;
+    double const ry = coef1 * pBy;
+    double const rz = coef1 * pBz;
+
+    double const rx2  = rx * rx;
+    double const ry2  = ry * ry;
+    double const rz2  = rz * rz;
+    double const rxry = rx * ry;
+    double const rxrz = rx * rz;
+    double const ryrz = ry * rz;
+
+    double const invDet = 1. / (1. + rx2 + ry2 + rz2);
+
+    // preparing rotation matrix due to the magnetic field
+    // m = invDet*(I + r*r - r x I) - I where x denotes the cross product
+    double const mxx = 1. + rx2 - ry2 - rz2;
+    double const mxy = 2. * (rxry + rz);
+    double const mxz = 2. * (rxrz - ry);
+
+    double const myx = 2. * (rxry - rz);
+    double const myy = 1. + ry2 - rx2 - rz2;
+    double const myz = 2. * (ryrz + rx);
+
+    double const mzx = 2. * (rxrz + ry);
+    double const mzy = 2. * (ryrz - rx);
+    double const mzz = 1. + rz2 - rx2 - ry2;
+
+    // magnetic rotation
+    double const velx2 = (mxx * velx1 + mxy * vely1 + mxz * velz1) * invDet;
+    double const vely2 = (myx * velx1 + myy * vely1 + myz * velz1) * invDet;
+    double const velz2 = (mzx * velx1 + mzy * vely1 + mzz * velz1) * invDet;
+
+
+    // 2nd half push of the electric field
+    velx1 = velx2 + coef1 * pEx;
+    vely1 = vely2 + coef1 * pEy;
+    velz1 = velz2 + coef1 * pEz;
+
+    // Update particle velocity
+    part.v[0] = velx1;
+    part.v[1] = vely1;
+    part.v[2] = velz1;
+}
+
+
 template<std::size_t dim, typename ParticleRange, typename Electromag, typename Interpolator,
          typename BoundaryCondition, typename GridLayout>
 class BorisPusher
@@ -240,63 +305,8 @@ private:
     template<typename Particle_t, typename ParticleEB>
     void accelerate_(Particle_t& part, ParticleEB const& particleEB, double const coef1)
     {
-        auto& [pE, pB]        = particleEB;
-        auto& [pEx, pEy, pEz] = pE;
-        auto& [pBx, pBy, pBz] = pB;
-
-        // We now apply the 3 steps of the BORIS PUSHER
-
-        // 1st half push of the electric field
-        double velx1 = part.v[0] + coef1 * pEx;
-        double vely1 = part.v[1] + coef1 * pEy;
-        double velz1 = part.v[2] + coef1 * pEz;
-
-
-        // preparing variables for magnetic rotation
-        double const rx = coef1 * pBx;
-        double const ry = coef1 * pBy;
-        double const rz = coef1 * pBz;
-
-        double const rx2  = rx * rx;
-        double const ry2  = ry * ry;
-        double const rz2  = rz * rz;
-        double const rxry = rx * ry;
-        double const rxrz = rx * rz;
-        double const ryrz = ry * rz;
-
-        double const invDet = 1. / (1. + rx2 + ry2 + rz2);
-
-        // preparing rotation matrix due to the magnetic field
-        // m = invDet*(I + r*r - r x I) - I where x denotes the cross product
-        double const mxx = 1. + rx2 - ry2 - rz2;
-        double const mxy = 2. * (rxry + rz);
-        double const mxz = 2. * (rxrz - ry);
-
-        double const myx = 2. * (rxry - rz);
-        double const myy = 1. + ry2 - rx2 - rz2;
-        double const myz = 2. * (ryrz + rx);
-
-        double const mzx = 2. * (rxrz + ry);
-        double const mzy = 2. * (ryrz - rx);
-        double const mzz = 1. + rz2 - rx2 - ry2;
-
-        // magnetic rotation
-        double const velx2 = (mxx * velx1 + mxy * vely1 + mxz * velz1) * invDet;
-        double const vely2 = (myx * velx1 + myy * vely1 + myz * velz1) * invDet;
-        double const velz2 = (mzx * velx1 + mzy * vely1 + mzz * velz1) * invDet;
-
-
-        // 2nd half push of the electric field
-        velx1 = velx2 + coef1 * pEx;
-        vely1 = vely2 + coef1 * pEy;
-        velz1 = velz2 + coef1 * pEz;
-
-        // Update particle velocity
-        part.v[0] = velx1;
-        part.v[1] = vely1;
-        part.v[2] = velz1;
+        borisAccelerate(part, particleEB, coef1);
     }
-
 
 
 
