@@ -64,6 +64,7 @@ private:
     double const gamma_; // adiabatic index
     double const eta_;   // resistivity
     bool const isHall_;
+    double const te_; // isothermal electron temperature
 
 public:
     SolverMHD(PHARE::initializer::PHAREDict const& dict)
@@ -100,6 +101,7 @@ public:
         , gamma_{dict["to_primitive"]["heat_capacity_ratio"].template to<double>()}
         , eta_{dict["constrained_transport"]["resistivity"].template to<double>()}
         , isHall_{cppdict::get_value(dict, "fv_method/hall", false)}
+        , te_{dict["to_primitive"]["electron_temperature"].template to<double>()}
     {
     }
 
@@ -458,7 +460,7 @@ double SolverMHD<MHDModel, AMR_Types, TimeIntegratorStrategy>::computeStableDt(
                                     B0(core::Component::Z), index);
 
                 auto const P
-                    = core::eosEtot1ToP(gamma_, r, vx, vy, vz, b1x, b1y, b1z, Etot1(index));
+                    = core::eosEtot1ToP(gamma_, te_, r, vx, vy, vz, b1x, b1y, b1z, Etot1(index));
                 auto const BdotB = bx * bx + by * by + bz * bz;
 
                 std::array<double, 3> const v{vx, vy, vz};
@@ -468,7 +470,8 @@ double SolverMHD<MHDModel, AMR_Types, TimeIntegratorStrategy>::computeStableDt(
                 double invDtWave = 0;
                 for (std::size_t d = 0; d < dimension; ++d)
                 {
-                    auto const cfast = core::compute_fast_magnetosonic_(gamma_, r, b[d], BdotB, P);
+                    auto const cfast
+                        = core::compute_fast_magnetosonic_(gamma_, te_, r, b[d], BdotB, P);
                     // Hall whistler
                     auto const cw = isHall_ ? core::compute_whistler_(1.0 / meshSize[d], r, BdotB)
                                                   - std::sqrt(BdotB / r)

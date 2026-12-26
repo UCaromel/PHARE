@@ -93,11 +93,29 @@ target_link_libraries(${name} PRIVATE phare_simulator pybind11::embed ${GTEST_LI
 add_no_mpi_phare_test(${name} ${CMAKE_CURRENT_BINARY_DIR})
 
 
+# the electrons of a uniform state in the pressure of the MHD level, or apart in its energy
+macro(configure_electron_jobs job)
+  set(MHD_TE 0.0)
+  set(PRESSURE 1.2)
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/${job}.py.in ${CMAKE_CURRENT_BINARY_DIR}/${job}.py
+                 @ONLY)
+  set(MHD_TE 0.2)
+  set(PRESSURE 1.0)
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/${job}.py.in
+                 ${CMAKE_CURRENT_BINARY_DIR}/${job}_electrons.py @ONLY)
+endmacro()
+
+
 # what the hybrid level hands back to the MHD level: one job per test, the Python job being
 # read once per process
-foreach(name fluxes reflux external_field)
+configure_electron_jobs(job_return_uniform)
+foreach(name fluxes fluxes_electrons reflux external_field)
+  set(source test_mhd_hybrid_${name}.cpp)
   if(name STREQUAL "fluxes")
     set(job job_return_uniform)
+  elseif(name STREQUAL "fluxes_electrons")
+    set(job job_return_uniform_electrons)
+    set(source test_mhd_hybrid_fluxes.cpp)
   elseif(name STREQUAL "reflux")
     set(job job_return_steps)
   else()
@@ -105,9 +123,12 @@ foreach(name fluxes reflux external_field)
   endif()
   string(REPLACE "_" "-" suffix ${name})
   set(target test-mhd-hybrid-${suffix})
-  add_executable(${target} test_mhd_hybrid_${name}.cpp)
+  add_executable(${target} ${source})
   add_dependencies(${target} cpp_etc)
   target_compile_definitions(${target} PRIVATE PHARE_TEST_JOB="${job}")
+  if(name STREQUAL "fluxes_electrons")
+    target_compile_definitions(${target} PRIVATE PHARE_TEST_MHD_TE=0.2)
+  endif()
   target_include_directories(${target} PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
@@ -115,7 +136,9 @@ foreach(name fluxes reflux external_field)
     )
   target_link_libraries(${target} PRIVATE phare_simulator pybind11::embed ${GTEST_LIBS})
   add_no_mpi_phare_test(${target} ${CMAKE_CURRENT_BINARY_DIR})
-  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/${job}.py ${CMAKE_CURRENT_BINARY_DIR}/${job}.py @ONLY)
+  if(NOT name MATCHES "^fluxes")
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/${job}.py ${CMAKE_CURRENT_BINARY_DIR}/${job}.py @ONLY)
+  endif()
 endforeach()
 
 
@@ -157,19 +180,25 @@ foreach(interp 1 2 3)
   endforeach()
 endforeach()
 
-set(name test-mhd-hybrid-crossings-fluxes)
-add_executable(${name} test_mhd_hybrid_crossings.cpp)
-add_dependencies(${name} cpp_etc)
-target_compile_definitions(${name} PRIVATE PHARE_TEST_FLUXES PHARE_TEST_JOB="job_crossings_drift")
-target_include_directories(${name} PRIVATE
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
-  ${GTEST_INCLUDE_DIRS}
-  )
-target_link_libraries(${name} PRIVATE phare_simulator pybind11::embed ${GTEST_LIBS})
-add_no_mpi_phare_test(${name} ${CMAKE_CURRENT_BINARY_DIR})
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/job_crossings_drift.py
-               ${CMAKE_CURRENT_BINARY_DIR}/job_crossings_drift.py @ONLY)
+configure_electron_jobs(job_crossings_drift)
+foreach(electrons "" "-electrons")
+  set(name test-mhd-hybrid-crossings-fluxes${electrons})
+  string(REPLACE "-" "_" suffix "${electrons}")
+  add_executable(${name} test_mhd_hybrid_crossings.cpp)
+  add_dependencies(${name} cpp_etc)
+  target_compile_definitions(${name} PRIVATE PHARE_TEST_FLUXES
+                                             PHARE_TEST_JOB="job_crossings_drift${suffix}")
+  if(electrons)
+    target_compile_definitions(${name} PRIVATE PHARE_TEST_MHD_TE=0.2)
+  endif()
+  target_include_directories(${name} PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
+    ${GTEST_INCLUDE_DIRS}
+    )
+  target_link_libraries(${name} PRIVATE phare_simulator pybind11::embed ${GTEST_LIBS})
+  add_no_mpi_phare_test(${name} ${CMAKE_CURRENT_BINARY_DIR})
+endforeach()
 
 
 # physical faces of the MHD level around the hybrid level: what enters the box through them

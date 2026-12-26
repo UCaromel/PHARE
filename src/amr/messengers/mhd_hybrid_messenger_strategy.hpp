@@ -167,6 +167,17 @@ namespace amr
                 refuseIf(cppdict::get_value(simulation, "algo/fv_method/" + option, 0.)
                              != cppdict::get_value(simulation, "electrons/" + option, 0.),
                          "the Hall terms of the two models must have the same " + option);
+            auto const te
+                = cppdict::get_value(simulation, "algo/fv_method/electron_temperature", 0.);
+            refuseIf(
+                te != 0.
+                    and te != cppdict::get_value(simulation, "electrons/pressure_closure/Te", 0.),
+                "the electrons of the two models must have the same temperature, or the MHD "
+                "levels none of their own (0)");
+            refuseIf(te != 0.
+                         and cppdict::get_value(simulation, "algo/fv_method/electron_pressure_in_E",
+                                                true),
+                     "the electron pressure term must be left out of the E of the MHD levels");
             refuseIf(anyIonSource_(simulation), "an ion source is not supported with both models");
         }
 
@@ -346,11 +357,14 @@ namespace amr
             , B1_{mhdModel.state.B1.name(), core::MHDQuantity::Vector::B1}
             , modelB_{hybridModel.state.electromag.B.name(), core::HybridQuantity::Vector::B}
             , modelE_{hybridModel.state.electromag.E.name(), core::HybridQuantity::Vector::E}
+            , modelPressureTerm_{hybridModel.state.electrons.pressureTerm().name(),
+                                 core::HybridQuantity::Vector::E}
             , modelChargeDensity_{hybridModel.state.ions.chargeDensity().name(),
                                   core::HybridQuantity::Scalar::rho}
             , modelChargeFlux_{hybridModel.state.ions.chargeFlux().name(),
                                core::HybridQuantity::Vector::V}
             , gamma_{mhdModel.gamma_}
+            , te_{mhdModel.te_}
             , mhdState_{mhdModel.state}
             , mhdExternalField_{mhdModel.externalFieldManager.state()}
         {
@@ -370,7 +384,8 @@ namespace amr
                 mhdRM_, hybRM_,
                 typename SpawnStrategy::ShadowNames{rho_.name(), rhoV_.name(), Etot1_.name(),
                                                     B1_.name()},
-                mhdModel.gamma_, [&electrons](double const ne) { return electrons.pressureAt(ne); },
+                mhdModel.gamma_, mhdModel.te_,
+                [&electrons](double const ne) { return electrons.pressureAt(ne); },
                 spawnPopulations_(hybridModel.state.ions));
             particleSource_ = std::make_shared<RecursionFrameSpawn>(*this);
 
@@ -1351,6 +1366,12 @@ namespace amr
             for (auto const& name : info.initElectric)
                 electricInitRefiners_.addTimeRefiner(name, info.modelElectric, info.modelElectric,
                                                      EfieldRefineOp_, hybVecFieldTimeOp_, name);
+            // with it the electron pressure term it holds, which the hybrid solver takes out of the
+            // E it hands back
+            if (te_ > 0)
+                electricInitRefiners_.addTimeRefiner(
+                    modelPressureTerm_.name(), modelPressureTerm_.name(), modelPressureTerm_.name(),
+                    EfieldRefineOp_, hybVecFieldTimeOp_, modelPressureTerm_.name());
 
             // the total ion moments Ohm reads beyond the patch, from those of the mirror, as
             // between two hybrid levels (HybridHybridMessengerStrategy::registerGhostComms_)
@@ -1613,6 +1634,8 @@ namespace amr
                      {&modelB_, &modelE_, &modelChargeFlux_, &substepStartB_, &substepStartE_,
                       &substepStartChargeFlux_, &mirrorJ_, &mirrorJi_, &mirrorPressureTerm_})
                     hybRM_->allocate(*vecfield, *patch, time);
+                if (te_ > 0)
+                    hybRM_->allocate(modelPressureTerm_, *patch, time);
                 for (auto* field : {&modelChargeDensity_, &substepStartChargeDensity_})
                     hybRM_->allocate(*field, *patch, time);
                 for (auto const& name : populationNames_)
@@ -1623,11 +1646,14 @@ namespace amr
             auto const pressureTerm = [this](auto const& layout, auto const& ne, auto& term) {
                 electrons_.pressureTermAt(layout, ne, term);
             };
+            // with te_ > 0, kept on the level as the E is, for a new hybrid level: its E is refined
+            // from this one, and the hybrid solver needs the pressure term that is in it
+            auto& mirrorPressureTerm = te_ > 0 ? modelPressureTerm_ : mirrorPressureTerm_;
             try
             {
                 for (auto& patch :
                      hybRM_->enumerate(mhdLevel, mirror.B, mirror.E, mirror.chargeDensity,
-                                       mirror.chargeFlux, mirrorJ_, mirrorJi_, mirrorPressureTerm_))
+                                       mirror.chargeFlux, mirrorJ_, mirrorJi_, mirrorPressureTerm))
                 {
                     auto const onPatch
                         = mhdRM_->setOnPatch(*patch, rho, rhoV, B1, mhdExternalField_);
@@ -1636,9 +1662,11 @@ namespace amr
                     MHDLevelOhm{hybLayout, mhdLayout, spawn_->chargePerMass(), hybridOhm_,
                                 electrons_.hallDensity()}(
                         rho, rhoV, B1, mhdExternalField_, mirror.B, mirrorJ_, mirror.chargeDensity,
-                        mirror.chargeFlux, mirrorJi_, mirrorPressureTerm_, pressureTerm, mirror.E);
+                        mirror.chargeFlux, mirrorJi_, mirrorPressureTerm, pressureTerm, mirror.E);
                     hybRM_->setTime(mirror.B, *patch, time);
                     hybRM_->setTime(mirror.E, *patch, time);
+                    if (te_ > 0)
+                        hybRM_->setTime(modelPressureTerm_, *patch, time);
                     hybRM_->setTime(mirror.chargeDensity, *patch, time);
                     hybRM_->setTime(mirror.chargeFlux, *patch, time);
                 }
@@ -2002,6 +2030,16 @@ namespace amr
             fluxSumE_.emplace(mhdInfo.fluxSumElectric, core::MHDQuantity::Vector::E);
             faradayE_.emplace(hybridInfo.refluxElectric, core::HybridQuantity::Vector::E);
             faradaySum_.emplace(hybridInfo.fluxSumElectric, core::HybridQuantity::Vector::E);
+            if (te_ > 0)
+            {
+                if (hybridInfo.refluxPressureTerm.empty() or hybridInfo.fluxSumPressureTerm.empty())
+                    throw std::runtime_error(
+                        "MHD-hybrid messenger: the hybrid solver gave no electron pressure term");
+                pressureTermE_.emplace(hybridInfo.refluxPressureTerm,
+                                       core::HybridQuantity::Vector::E);
+                pressureTermSum_.emplace(hybridInfo.fluxSumPressureTerm,
+                                         core::HybridQuantity::Vector::E);
+            }
 
             depositBorderSums_.clear();
             depositVecBorderSums_.clear();
@@ -2292,10 +2330,15 @@ namespace amr
                               [&](auto const& patch, auto const direction, auto const& amr,
                                   auto const& local, auto const& point) {
                                   constexpr std::size_t d = direction;
-                                  auto terms = core::fluidFluxFromMoments<d>(point, gamma_);
+                                  auto terms = core::fluidFluxFromMoments<d>(point, gamma_, te_);
                                   if (boundaryFlux_ != BoundaryFlux::moments
                                       and onLevelBorder_<d>(patch.getGlobalId(), amr))
+                                  {
                                       dropCrossingTerms_(terms);
+                                      if (te_ > 0)
+                                          electronEnthalpyOf_<d>(pointFlux_)(local)
+                                              = core::isothermalElectronEnthalpy(te_, point.rho);
+                                  }
                                   auto const momentum = terms.momentum();
                                   auto f              = fluxOf_<d>(pointFlux_);
                                   f.rho(local)        = terms.mass;
@@ -2327,10 +2370,24 @@ namespace amr
         }
 
 
+        // te (ln(rho) + 1), the electron energy a unit of mass carries, on the border faces (te_ >
+        // 0 only): kept in the fluxes of B, which the hybrid level does not hand back (B follows
+        // E), so that it is averaged in time as the fluxes are
+        template<std::size_t d>
+        static MHDField& electronEnthalpyOf_(MHDFluxes& fluxes)
+        {
+            auto& B = d == 0 ? fluxes.B_fx : d == 1 ? fluxes.B_fy : fluxes.B_fz;
+            return B(core::Component::X);
+        }
+
+
         // the terms of the fluxes the crossings give (addCrossingFluxes_) set to zero
         void dropCrossingTerms_(core::FluidFluxTerms& terms) const
         {
             terms.mass = 0;
+            // the electron energy follows the mass, or their difference would heat the ions
+            if (te_ > 0)
+                terms.energyElectronEnthalpy = 0;
             if (boundaryFlux_ != BoundaryFlux::crossings)
                 return;
             terms.momentumBulk        = {};
@@ -2349,6 +2406,8 @@ namespace amr
          * kinetic energy of the ions crossing is their bulk kinetic energy, enthalpy and heat
          * flux at once: (m/2) |v|^2 v_d = rho u^2/2 u_d + (P.u)_d + tr(P)/2 u_d + q_d with
          * v = u + c, and tr(P)/2 = Pi/(gamma - 1) at gamma = 5/3, the MHD ion internal energy.
+         * Where the MHD energy carries the electrons apart (te_ > 0), a crossing mass also carries
+         * their energy te (ln(rho) + 1) per unit mass, the time average of the face.
          */
         void addCrossingFluxes_(level_t& level)
         {
@@ -2370,6 +2429,8 @@ namespace amr
                         auto const local = layout.AMRToLocal(crossing.face);
                         double const m   = crossing.mass * dl[d] / dt;
                         f.rho(local) += m;
+                        if (te_ > 0)
+                            f.Etot(local) += m * electronEnthalpyOf_<d>(sum)(local);
                         if (boundaryFlux_ != BoundaryFlux::crossings)
                             return;
                         auto const& v = crossing.v;
@@ -2377,6 +2438,9 @@ namespace amr
                             f.rhoV(components_[c])(local) += m * v[c];
                         f.Etot(local) += 0.5 * m * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
                     });
+                if (te_ > 0)
+                    core::for_N<dimension>(
+                        [&](auto const direction) { electronEnthalpyOf_<direction>(sum).zero(); });
             }
         }
 
@@ -2423,8 +2487,9 @@ namespace amr
 
 
         // the energy flux sums += weight (E x (B1_start + B1_end) / 2), E the E the hybrid Faraday
-        // law of the substep applied. An external field is in E and nowhere else: this is the flux
-        // of Etot1
+        // law of the substep applied, without its electron pressure term when the MHD energy
+        // carries the electrons apart (fluidFluxFromMoments). An external field is in E and nowhere
+        // else: this is the flux of Etot1
         void addPoyntingFlux_(HybridModel& model, level_t& level, double const weight)
         {
             using HQ  = core::HybridQuantity::Scalar;
@@ -2436,12 +2501,20 @@ namespace amr
                 auto const onPatch   = mhdRM_->setOnPatch(*patch, sum);
                 auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
                 auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
+                auto const pressureOnPatch = setPressureTermOnPatch_(*patch, pressureTermE_);
                 core::for_N<dimension>([&](auto const direction) {
                     constexpr std::size_t d = direction;
                     auto& Etot              = fluxOf_<d>(sum).Etot;
                     mhdLayout.domain_amr_lcl_idx(Etot, [&](auto const& amr, auto const& local) {
                         auto const i  = hybLayout.AMRToLocal(amr).template as<std::size_t>();
-                        auto const e  = toFace3_<HQ::Ex, HQ::Ey, HQ::Ez, d>(E, i);
+                        auto e        = toFace3_<HQ::Ex, HQ::Ey, HQ::Ez, d>(E, i);
+                        if (pressureTermE_)
+                        {
+                            auto const ePe
+                                = toFace3_<HQ::Ex, HQ::Ey, HQ::Ez, d>(*pressureTermE_, i);
+                            for (std::size_t c = 0; c < 3; ++c)
+                                e[c] -= ePe[c];
+                        }
                         auto const start = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(substepStartB_, i);
                         auto const end   = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B, i);
                         std::array<double, 3> const b{0.5 * (start[0] + end[0]),
@@ -2454,8 +2527,23 @@ namespace amr
         }
 
 
+        using OptionalVecField = std::optional<VecFieldT>;
+        // the guard of `term` on the patch, if there is a term
+        auto setPressureTermOnPatch_(patch_t& patch, OptionalVecField& term) const
+        {
+            using Guard = decltype(hybRM_->setOnPatch(patch, *term));
+            std::unique_ptr<Guard> guard;
+            if (term)
+                guard.reset(new Guard(hybRM_->setOnPatch(patch, *term)));
+            return guard;
+        }
+
+
         // the E sum of the hybrid solver, copied into the MHD solver's E sum allocated on this
-        // level, which the reflux coarsens (same staggering)
+        // level, which the reflux coarsens (same staggering). When the MHD energy carries the
+        // electrons apart, without the electron pressure term, on the edges of the level: the E of
+        // the MHD level has none. It is a gradient, so the B under the level does not depend on it,
+        // but on the border the other edges of the MHD cell outside would lack it
         void copyFaradaySumToMHD_(level_t& level)
         {
             using HQ = core::HybridQuantity::Scalar;
@@ -2467,6 +2555,7 @@ namespace amr
             for (auto& patch : hybRM_->enumerate(level, *faradaySum_))
             {
                 auto const onPatch   = mhdRM_->setOnPatch(*patch, *fluxSumE_);
+                auto const pressureOnPatch = setPressureTermOnPatch_(*patch, pressureTermSum_);
                 auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
                 auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
                 for (auto const component : components_)
@@ -2476,6 +2565,13 @@ namespace amr
                     hybLayout.ghost_amr_lcl_idx(src, [&](auto const& amr, auto const& local) {
                         dst(mhdLayout.AMRToLocal(amr)) = src(local);
                     });
+                    if (pressureTermSum_)
+                    {
+                        auto const& term = (*pressureTermSum_)(component);
+                        hybLayout.domain_amr_lcl_idx(src, [&](auto const& amr, auto const& local) {
+                            dst(mhdLayout.AMRToLocal(amr)) -= term(local);
+                        });
+                    }
                 }
             }
         }
@@ -2499,7 +2595,8 @@ namespace amr
          * primitive quantities (core::eosPToEtot1, B1 the mean of the face values of the MHD
          * level, B1 under the hybrid level being the coarsened hybrid one after the reflux),
          * Etot1 = rhoV^2 / (2 rho) + (Pi + Pe(ne)) / (gamma - 1) + B1^2 / 2, with
-         * Pi = tr(M - rhoV rhoV / rho) / 3 the ion pressure.
+         * Pi = tr(M - rhoV rhoV / rho) / 3 the ion pressure; or, when the MHD energy carries the
+         * electrons apart, Pi / (gamma - 1) + te rho ln(rho) for the internal energy.
          */
         void coarsenStateOntoMHD_(HybridModel& model, level_t& level, level_t& mhdLevel,
                                   double const time)
@@ -2572,8 +2669,8 @@ namespace amr
                     rho_(lcl) = r;
                     for (std::size_t c = 0; c < 3; ++c)
                         rhoV_(components_[c])(lcl) = G[c];
-                    Etot1_(lcl) = core::eosPToEtot1(gamma_, r, G[0] / r, G[1] / r, G[2] / r, b1x,
-                                                    b1y, b1z, Pi + Pe);
+                    Etot1_(lcl) = core::eosPToEtot1(gamma_, te_, r, G[0] / r, G[1] / r, G[2] / r,
+                                                    b1x, b1y, b1z, te_ > 0 ? Pi : Pi + Pe);
                 });
             }
         }
@@ -2622,10 +2719,13 @@ namespace amr
         // hybrid fields the evaluation of E works with (OhmFromFluid)
         VecFieldT modelB_;
         VecFieldT modelE_;
+        VecFieldT modelPressureTerm_; //!< the electron pressure term of modelE_
         FieldT modelChargeDensity_;
         VecFieldT modelChargeFlux_;
 
         double const gamma_; //!< the MHD model's, which coupled runs require to be the particles'
+        //! temperature of the isothermal electrons the MHD energy carries apart, 0 if it does not
+        double const te_;
         MHDStateT mhdState_; //!< views of the MHD model's state, for the ghost fills of its level
         core::ExternalFieldState<MHDVecField> mhdExternalField_; //!< same, for the mirror
         VecFieldT mirrorJ_{stratName + "_mirrorJ", core::HybridQuantity::Vector::J};
@@ -2802,6 +2902,9 @@ namespace amr
         std::optional<MHDVecField> fluxSumE_;
         std::optional<VecFieldT> faradayE_;
         std::optional<VecFieldT> faradaySum_;
+        //! the electron pressure term in each of the two, with te_ > 0 only
+        std::optional<VecFieldT> pressureTermE_;
+        std::optional<VecFieldT> pressureTermSum_;
 
         // cell averages of the deposited moments, on the hybrid level and coarsened onto the
         // MHD level

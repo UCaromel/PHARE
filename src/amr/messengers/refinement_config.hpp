@@ -23,6 +23,9 @@ struct RefinementConfig
 {
     FieldRefinementOrder order = FieldRefinementOrder::Linear;
     RefinementLimiter limiter{};
+    //! temperature of the isothermal electrons of the MHD energy, which the limited refinement of
+    //! that energy between two MHD levels takes apart (TotalEnergyRefiner)
+    double te = 0.;
 
     //! Read the optional field-refinement selection from the dict. Absent "AMR"/"refinement"/
     //! "order" nodes at any level of the path ⇒ the RefinementConfig default order. Only order 2
@@ -43,6 +46,8 @@ struct RefinementConfig
         config.limiter
             = RefinementLimiter{name ? limiterFromName(*name) : FieldRefinementLimiter::None,
                                 cppdict::get_optional<double>(dict, root + "limiter_param")};
+
+        config.te = cppdict::get_value(dict, "simulation/algo/fv_method/electron_temperature", 0.);
 
         return config;
     }

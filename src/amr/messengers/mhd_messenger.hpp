@@ -593,8 +593,8 @@ namespace amr
 
             return std::make_shared<
                 TotalEnergyRefineOperator<GridLayoutT, GridT, VectorFieldDataT>>(
-                makeTotalEnergyRefineKernel<GridLayoutT, GridT>(refinementConfig_.order,
-                                                                refinementConfig_.limiter),
+                makeTotalEnergyRefineKernel<GridLayoutT, GridT>(
+                    refinementConfig_.order, refinementConfig_.limiter, refinementConfig_.te),
                 *rhoId, *rhoVId);
         }
 

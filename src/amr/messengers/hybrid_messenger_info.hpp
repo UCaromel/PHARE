@@ -71,6 +71,9 @@ namespace amr
         // below are the descriptions of the electric field that we use in the refluxing
         std::string refluxElectric;
         std::string fluxSumElectric;
+        // the electron pressure term in each of the two, empty when it is not kept apart
+        std::string refluxPressureTerm;
+        std::string fluxSumPressureTerm;
 
         virtual ~HybridMessengerInfo() = default;
     };

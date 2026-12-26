@@ -10,8 +10,9 @@ namespace PHARE::core
 class MHDEquations
 {
 public:
-    MHDEquations(double const gamma)
+    MHDEquations(double const gamma, double const te)
         : gamma_{gamma}
+        , te_{te}
     {
     }
 
@@ -27,9 +28,13 @@ public:
 
         auto const MagPressure = 0.5 * (B1.x * B1.x + B1.y * B1.y + B1.z * B1.z)
                                  + (B1.x * B0.x + B1.y * B0.y + B1.z * B0.z);
-        auto const GeneralisedPressure = P + MagPressure;
+        // P is the ion pressure when the isothermal electrons are apart (te > 0): they add te rho
+        // to the pressure and te rho ln(rho) to the internal energy
+        auto const ThermalPressure     = P + te_ * rho;
+        auto const GeneralisedPressure = ThermalPressure + MagPressure;
 
-        auto const HydroEnergy = P / (gamma_ - 1.0) + kineticEnergy(rho, V.x, V.y, V.z);
+        auto const HydroEnergy = P / (gamma_ - 1.0) + kineticEnergy(rho, V.x, V.y, V.z)
+                                 + isothermalElectronEnergy(te_, rho);
         auto const Ex          = V.z * B.y - V.y * B.z;
         auto const Ey          = V.x * B.z - V.z * B.x;
         auto const Ez          = V.y * B.x - V.x * B.y;
@@ -44,7 +49,7 @@ public:
             auto F_Bx    = 0.0;
             auto F_By    = B.y * V.x - V.y * B.x;
             auto F_Bz    = B.z * V.x - V.z * B.x;
-            auto F_Etot  = (HydroEnergy + P) * V.x + Ey * B1.z - Ez * B1.y;
+            auto F_Etot  = (HydroEnergy + ThermalPressure) * V.x + Ey * B1.z - Ez * B1.y;
 
             return PerIndex{F_rho, {F_rhoVx, F_rhoVy, F_rhoVz}, {F_Bx, F_By, F_Bz}, F_Etot};
         }
@@ -58,7 +63,7 @@ public:
             auto F_Bx    = B.x * V.y - V.x * B.y;
             auto F_By    = 0.0;
             auto F_Bz    = B.z * V.y - V.z * B.y;
-            auto F_Etot  = (HydroEnergy + P) * V.y + Ez * B1.x - Ex * B1.z;
+            auto F_Etot  = (HydroEnergy + ThermalPressure) * V.y + Ez * B1.x - Ex * B1.z;
 
             return PerIndex{F_rho, {F_rhoVx, F_rhoVy, F_rhoVz}, {F_Bx, F_By, F_Bz}, F_Etot};
         }
@@ -72,7 +77,7 @@ public:
             auto F_Bx    = B.x * V.z - V.x * B.z;
             auto F_By    = B.y * V.z - V.y * B.z;
             auto F_Bz    = 0.0;
-            auto F_Etot  = (HydroEnergy + P) * V.z + Ex * B1.y - Ey * B1.x;
+            auto F_Etot  = (HydroEnergy + ThermalPressure) * V.z + Ex * B1.y - Ey * B1.x;
 
             return PerIndex{F_rho, {F_rhoVx, F_rhoVy, F_rhoVz}, {F_Bx, F_By, F_Bz}, F_Etot};
         }
@@ -103,6 +108,7 @@ public:
 
 private:
     double const gamma_;
+    double const te_;
 };
 
 } // namespace PHARE::core

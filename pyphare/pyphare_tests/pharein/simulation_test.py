@@ -1311,6 +1311,23 @@ class TestCoupledSimulation(unittest.TestCase):
                 coupled_boundary_flux="crossings",
             )
 
+    def test_the_electrons_of_the_mhd_levels(self):
+        """Te of the Simulation: 0, or that of the ElectronModel"""
+        from pyphare.pharein.initialize import mhd
+
+        for asked, given in ((None, 0.0), (0.0, 0.0), (0.3, 0.3)):
+            sim = self.simulation(**({} if asked is None else {"Te": asked}))
+            ph.ElectronModel(closure="isothermal", Te=0.3)
+            dp = FakeDictPopulator()
+            mhd._populate_algo(dp, sim)
+            fv = "simulation/algo/fv_method/"
+            self.assertEqual(dp.calls[fv + "electron_temperature"], given)
+            self.assertFalse(dp.calls[fv + "electron_pressure_in_E"])
+
+        self.simulation(Te=0.2)
+        with self.assertRaisesRegex(ValueError, "must be the Te"):
+            ph.ElectronModel(closure="isothermal", Te=0.3)
+
     def test_the_refinement_limiter_is_on_by_default(self):
         """and in no other run; "none" is allowed when asked for"""
         sim = self.simulation()

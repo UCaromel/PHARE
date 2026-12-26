@@ -540,7 +540,7 @@ TEST(MHDHybridReflux, PoyntingFluxOfUniformFieldsIsExBThroughEveryFace)
 
     // the convention of the MHD energy flux for a given E (MHDEquations::non_ideal_contributions):
     // the flux along d gains (E x B)_d
-    PHARE::core::MHDEquations const equations{5. / 3.};
+    PHARE::core::MHDEquations const equations{5. / 3., 0.};
     PHARE::core::PerIndexVector<double> const Et{E[0], E[1], E[2]}, Bt{B[0], B[1], B[2]};
     std::array<double, 2> mhd{};
     {
@@ -663,7 +663,7 @@ TEST(MHDHybridReflux, PoyntingFluxIsThePoyntingPartOfTheMHDEnergyFlux)
     auto const VxB = cross(V, B);
     Vec3 const E{-VxB[0], -VxB[1], -VxB[2]};
 
-    PHARE::core::MHDEquations const equations{gamma};
+    PHARE::core::MHDEquations const equations{gamma, 0.};
     PHARE::core::PerIndex<double> const u{rho, {V[0], V[1], V[2]}, {B[0], B[1], B[2]}, P};
     double const fluid
         = 0.5 * rho * (V[0] * V[0] + V[1] * V[1] + V[2] * V[2]) + gamma / (gamma - 1.) * P;

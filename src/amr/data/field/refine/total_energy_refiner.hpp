@@ -6,6 +6,7 @@
 
 #include "core/data/grid/gridlayoutdefs.hpp"
 #include "core/numerics/refinement/slope_rules.hpp"
+#include "core/numerics/primite_conservative_converter/mhd_conversion.hpp"
 #include "core/utilities/box/box.hpp"
 #include "core/utilities/box/box_spans.hpp"
 #include "core/utilities/point/point.hpp"
@@ -70,6 +71,8 @@ struct ITotalEnergyRefineKernel
  *   E_k = E_I + (q_k - q_I) + KE_k - mean_siblings KE,   KE_k = |m_k|^2 / (2 rho_k),
  * the siblings being the 2^dim children of I. The children mean back to E_I since the fill
  * conserves q, and the internal energy of each child follows q's profile.
+ * The energy te rho ln(rho) of isothermal electrons (te > 0), a function of the density, is taken
+ * out of q and put back with the kinetic energy: q then holds the ion internal energy.
  *
  * rho and rhoV are recomputed here from coarse data, the same way their own operators compute
  * them, so a child set is always complete and self-consistent: the region is rounded out to whole
@@ -90,9 +93,10 @@ class TotalEnergyRefiner final : public ITotalEnergyRefineKernel<GridLayoutT, Fi
     using Box_t   = core::Box<int, dimension>;
 
 public:
-    //! param: the rule's parameter (RefinementLimiter::param)
-    explicit TotalEnergyRefiner(double const param)
+    //! param: the rule's parameter (RefinementLimiter::param); te: isothermal electron temperature
+    TotalEnergyRefiner(double const param, double const te)
         : param_{param}
+        , te_{te}
     {
     }
 
@@ -138,7 +142,7 @@ public:
             }
             q.values.data()[i]
                 = Etot.values.data()[i]
-                  - kinetic_(r, mx.values.data()[i], my.values.data()[i], mz.values.data()[i]);
+                  - outOfQ_(r, mx.values.data()[i], my.values.data()[i], mz.values.data()[i]);
             ++i;
         });
 
@@ -187,9 +191,9 @@ private:
      * @brief The total energies of the children of coarse cell I, in the order of
      * core::for_each_point over `children`: E_k = E0 + (q_k - q0) + KE_k - mean KE.
      */
-    static std::array<double, nChildren> childEnergies_(Point_t const& I, Box_t const& children,
-                                                        Refined const& refined, double const E0,
-                                                        double const q0)
+    std::array<double, nChildren> childEnergies_(Point_t const& I, Box_t const& children,
+                                                 Refined const& refined, double const E0,
+                                                 double const q0) const
     {
         std::array<double, nChildren> childRho{};
         std::size_t k = 0;
@@ -210,7 +214,7 @@ private:
         k             = 0;
         core::for_each_point(children, [&](auto const& child) {
             Point_t const f{child};
-            ke[k] = kinetic_(childRho[k], refined.mx(f), refined.my(f), refined.mz(f));
+            ke[k] = outOfQ_(childRho[k], refined.mx(f), refined.my(f), refined.mz(f));
             meanKE += ke[k++];
         });
         meanKE /= static_cast<double>(nChildren);
@@ -235,12 +239,15 @@ private:
 
     static bool positive_(double const rho) { return std::isfinite(rho) and rho > 0.; }
 
-    static double kinetic_(double const rho, double const mx, double const my, double const mz)
+    // the energies given by the density and momentum: kinetic, and of the electrons
+    double outOfQ_(double const rho, double const mx, double const my, double const mz) const
     {
-        return (mx * mx + my * my + mz * mz) / (2. * rho);
+        return (mx * mx + my * my + mz * mz) / (2. * rho)
+               + core::isothermalElectronEnergy(te_, rho);
     }
 
     double param_;
+    double te_;
 };
 
 
@@ -249,14 +256,14 @@ private:
 template<typename GridLayoutT, typename FieldT>
 std::unique_ptr<ITotalEnergyRefineKernel<GridLayoutT, FieldT>>
 makeTotalEnergyRefineKernel([[maybe_unused]] FieldRefinementOrder const order,
-                            RefinementLimiter const& limiter)
+                            RefinementLimiter const& limiter, double const te = 0.)
 {
     using Kernel_ptr             = std::unique_ptr<ITotalEnergyRefineKernel<GridLayoutT, FieldT>>;
     constexpr std::size_t linear = static_cast<std::size_t>(FieldRefinementOrder::Linear);
 
     return withRule(limiter.rule(), [&]<typename Rule>(std::type_identity<Rule>) -> Kernel_ptr {
         return std::make_unique<TotalEnergyRefiner<GridLayoutT, FieldT, linear, Rule>>(
-            limiter.param());
+            limiter.param(), te);
     });
 }
 

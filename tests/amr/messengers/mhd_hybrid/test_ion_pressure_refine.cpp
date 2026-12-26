@@ -57,6 +57,7 @@ Spawn conversion(double const Te)
             nullptr,
             {"rho", "rhoV", "Etot1", "B1"},
             gamma_,
+            /*te=*/0.,
             [Te](double const ne) { return ne * Te; },
             {{.name           = "protons",
               .mass           = 1,

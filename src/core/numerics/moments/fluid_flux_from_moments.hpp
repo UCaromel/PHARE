@@ -1,6 +1,8 @@
 #ifndef PHARE_CORE_NUMERICS_MOMENTS_FLUID_FLUX_FROM_MOMENTS_HPP
 #define PHARE_CORE_NUMERICS_MOMENTS_FLUID_FLUX_FROM_MOMENTS_HPP
 
+#include "core/numerics/primite_conservative_converter/mhd_conversion.hpp"
+
 #include <array>
 #include <cstddef>
 #include <optional>
@@ -63,7 +65,8 @@ struct FluidFluxTerms
     std::array<double, 3> momentumMagnetic{};
     double energyKinetic          = 0;                //!< rho u^2 / 2 u_d
     double energyIonEnthalpy      = 0;                //!< (P.u)_d + Pi / (gamma - 1) u_d
-    double energyElectronEnthalpy = 0;                //!< gamma / (gamma - 1) Pe ue_d
+    //! gamma / (gamma - 1) Pe ue_d, or Te (ln(rho) + 1) times the mass flux
+    double energyElectronEnthalpy = 0;
 
     std::array<double, 3> momentum() const
     {
@@ -103,9 +106,16 @@ struct FluidFluxTerms
  * E = -ue x B - grad(Pe) / ne (+ resistive terms) in the Poynting flux, the sum is the energy
  * flux of the hybrid model whose electrons are polytropic of index gamma (the work of the
  * electron pressure is in E x B, the transport of their enthalpy in the last term).
+ *
+ * With te > 0, the MHD energy carries the isothermal electrons apart, Etot1 = rho u^2 / 2
+ * + Pi / (gamma - 1) + te rho ln(rho) + B1^2 / 2. The electron energy flux is then
+ * te (ln(rho) + 1) massFlux_d, and the Poynting flux takes E without its pressure term: the form of
+ * the MHD flux. With ue and the whole E the flux differs by a curl, which would act on the cell of
+ * which only one face has it.
  */
 template<std::size_t d>
-FluidFluxTerms fluidFluxFromMoments(HybridFluidPoint const& p, double const gamma)
+FluidFluxTerms fluidFluxFromMoments(HybridFluidPoint const& p, double const gamma,
+                                    double const te = 0.)
 {
     static_assert(d < 3);
     FluidFluxTerms f;
@@ -149,7 +159,8 @@ FluidFluxTerms fluidFluxFromMoments(HybridFluidPoint const& p, double const gamm
     double const ued         = (p.chargeFlux[d] - p.ne / p.nHall * p.J[d]) / p.ne;
     f.energyKinetic          = 0.5 * p.rho * u2 * u[d];
     f.energyIonEnthalpy      = Pdotu + Pi / (gamma - 1.) * u[d];
-    f.energyElectronEnthalpy = gamma / (gamma - 1.) * p.Pe * ued;
+    f.energyElectronEnthalpy = te > 0 ? isothermalElectronEnthalpy(te, p.rho) * p.massFlux[d]
+                                      : gamma / (gamma - 1.) * p.Pe * ued;
     return f;
 }
 

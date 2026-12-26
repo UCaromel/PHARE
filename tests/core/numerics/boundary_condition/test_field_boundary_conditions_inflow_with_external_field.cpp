@@ -141,7 +141,7 @@ TEST_F(InflowWithExternalField, B1GhostsAreInflowMinusB0)
 TEST_F(InflowWithExternalField, Etot1GhostsUseInflowMinusB0)
 {
     auto updater = staticUpdater();
-    Etot1Condition bc{heatCapacityRatio, rho, v, Bin, P, updater};
+    Etot1Condition bc{heatCapacityRatio, 0., rho, v, Bin, P, updater};
     bc.apply(Etot1, BoundaryLocation::XLower, mhd2DXLowerGhostBox(), layout, 0.0);
 
     expectEtot1GhostsUseInflowMinusB0(referenceB0(*updater, 0.0), mhd2DXLowerGhostBox());
@@ -151,7 +151,7 @@ TEST_F(InflowWithExternalField, UpperSideInflow)
 {
     auto updater = staticUpdater();
     B1Condition b1bc{Bin, updater};
-    Etot1Condition etot1bc{heatCapacityRatio, rho, v, Bin, P, updater};
+    Etot1Condition etot1bc{heatCapacityRatio, 0., rho, v, Bin, P, updater};
     b1bc.apply(B1, BoundaryLocation::XUpper, mhd2DXUpperGhostBox(), layout, 0.0);
     etot1bc.apply(Etot1, BoundaryLocation::XUpper, mhd2DXUpperGhostBox(), layout, 0.0);
 
@@ -166,7 +166,7 @@ TEST_F(InflowWithExternalField, FollowsTimeDependentB0)
     double constexpr time = 0.5;
     auto updater          = timeDependentUpdater();
     B1Condition b1bc{Bin, updater};
-    Etot1Condition etot1bc{heatCapacityRatio, rho, v, Bin, P, updater};
+    Etot1Condition etot1bc{heatCapacityRatio, 0., rho, v, Bin, P, updater};
     b1bc.apply(B1, BoundaryLocation::XLower, mhd2DXLowerGhostBox(), layout, time);
     etot1bc.apply(Etot1, BoundaryLocation::XLower, mhd2DXLowerGhostBox(), layout, time);
 

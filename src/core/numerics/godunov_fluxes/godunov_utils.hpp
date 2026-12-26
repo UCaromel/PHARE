@@ -101,11 +101,11 @@ struct PerIndex
 
     auto totalB() const { return PerIndexVector<Value>{B1.x + B0.x, B1.y + B0.y, B1.z + B0.z}; }
 
-    void to_conservative(auto const& gamma)
+    void to_conservative(auto const& gamma, auto const& te)
     {
         auto const [rhoVx, rhoVy, rhoVz] = vToRhoV(rho, V.x, V.y, V.z);
         auto const Bt                    = totalB();
-        Float Etot = eosPToEtot(gamma, rho, V.x, V.y, V.z, Bt.x, Bt.y, Bt.z, P);
+        Float Etot = eosPToEtot(gamma, te, rho, V.x, V.y, V.z, Bt.x, Bt.y, Bt.z, P);
 
         V.x = rhoVx;
         V.y = rhoVy;

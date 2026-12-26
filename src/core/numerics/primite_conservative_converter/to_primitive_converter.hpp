@@ -2,6 +2,8 @@
 #define PHARE_CORE_NUMERICS_TO_PRIMITIVE_CONVERTER_HPP
 
 
+#include <cmath>
+
 #include "core/utilities/index/index.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/numerics/primite_conservative_converter/mhd_conversion.hpp"
@@ -33,12 +35,12 @@ public:
     }
 
     template<typename Field, typename VecField>
-    void operator()(double const gamma, Field& rho, VecField const& rhoV, VecField const& B1,
-                    Field& Etot1, VecField& V, Field& P) const
+    void operator()(double const gamma, double const te, Field& rho, VecField const& rhoV,
+                    VecField const& B1, Field& Etot1, VecField& V, Field& P) const
     {
         rhoVToVOnGhostBox(rho, rhoV, V);
 
-        eosEtot1ToPOnGhostBox(gamma, rho, rhoV, B1, Etot1, P);
+        eosEtot1ToPOnGhostBox(gamma, te, rho, rhoV, B1, Etot1, P);
     }
 
     // used for diagnostics
@@ -50,11 +52,12 @@ public:
     }
 
     template<typename Field, typename VecField>
-    void eosEtot1ToPOnGhostBox(double const gamma, Field const& rho, VecField const& rhoV,
-                               VecField const& B1, Field const& Etot1, Field& P) const
+    void eosEtot1ToPOnGhostBox(double const gamma, double const te, Field const& rho,
+                               VecField const& rhoV, VecField const& B1, Field const& Etot1,
+                               Field& P) const
     {
         layout_.evalOnGhostBox(rho, [&](auto&... args) mutable {
-            eosEtot1ToP_(gamma, rho, rhoV, B1, Etot1, P, {args...});
+            eosEtot1ToP_(gamma, te, rho, rhoV, B1, Etot1, P, {args...});
         });
     }
 
@@ -78,8 +81,8 @@ private:
     }
 
     template<typename Field, typename VecField>
-    static void eosEtot1ToP_(double const gamma, Field const& rho, VecField const& rhoV,
-                             VecField const& B1, Field const& Etot1, Field& P,
+    static void eosEtot1ToP_(double const gamma, double const te, Field const& rho,
+                             VecField const& rhoV, VecField const& B1, Field const& Etot1, Field& P,
                              MeshIndex<Field::dimension> index)
     {
         auto const& rhoVx = rhoV(Component::X);
@@ -96,7 +99,7 @@ private:
         auto const b1x = GridLayout::template project<Scalar::Bx, Scalar::rho>(B1x, index);
         auto const b1y = GridLayout::template project<Scalar::By, Scalar::rho>(B1y, index);
         auto const b1z = GridLayout::template project<Scalar::Bz, Scalar::rho>(B1z, index);
-        P(index)       = eosEtot1ToP(gamma, rho(index), vx, vy, vz, b1x, b1y, b1z, Etot1(index));
+        P(index) = eosEtot1ToP(gamma, te, rho(index), vx, vy, vz, b1x, b1y, b1z, Etot1(index));
     }
 
 

@@ -22,6 +22,7 @@ add_no_mpi_python3_test(multi_species_momentum test_multi_species_momentum.py ${
 add_no_mpi_python3_test(coupled_lifecycle test_coupled_lifecycle.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_spawn test_coupled_spawn.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_spawn_errors test_coupled_spawn_errors.py ${CMAKE_CURRENT_BINARY_DIR})
+add_no_mpi_python3_test(coupled_electron_pressure test_coupled_electron_pressure.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_refinement_limiter test_coupled_refinement_limiter.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_electric test_coupled_electric.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_three_levels test_coupled_three_levels.py ${CMAKE_CURRENT_BINARY_DIR})
@@ -82,6 +83,8 @@ if(HighFive)
   phare_python3_exec(9       fromsim         test_fromsim.py          ${CMAKE_CURRENT_BINARY_DIR}) # serial or n = 2
   phare_python3_exec(9       hall_null_mode test_hall_null_mode.py ${CMAKE_CURRENT_BINARY_DIR})
   phare_test_labels(hall_null_mode physics)
+  phare_python3_exec(9       mhd_electron_pressure test_mhd_electron_pressure.py ${CMAKE_CURRENT_BINARY_DIR})
+  phare_test_labels(mhd_electron_pressure physics)
   # phare_python3_exec(9       tagging     test_tagging.py      ${CMAKE_CURRENT_BINARY_DIR}) # serial or n = 2
   add_no_mpi_python3_test(tagging_quantities test_tagging_quantities.py ${CMAKE_CURRENT_BINARY_DIR})
   add_no_mpi_python3_test(regrid_cadence test_regrid_cadence.py ${CMAKE_CURRENT_BINARY_DIR})

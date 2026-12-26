@@ -31,9 +31,10 @@ class ToConservativeConverter
     using Scalar                    = GridLayout::Scalar;
 
 public:
-    ToConservativeConverter(GridLayout const& layout, double const gamma)
+    ToConservativeConverter(GridLayout const& layout, double const gamma, double const te)
         : layout_{layout}
         , gamma_{gamma}
+        , te_{te}
     {
     }
 
@@ -45,7 +46,7 @@ public:
                                [&](auto&... args) mutable { vToRhoV_(rho, V, rhoV, {args...}); });
 
         layout_.evalOnGhostBox(rho, [&](auto&... args) mutable {
-            eosPToEtot1_(gamma_, rho, V, B1, P, Etot1, {args...});
+            eosPToEtot1_(gamma_, te_, rho, V, B1, P, Etot1, {args...});
         });
     }
 
@@ -69,8 +70,8 @@ private:
     }
 
     template<typename Field, typename VecField>
-    static void eosPToEtot1_(double const gamma, Field const& rho, VecField const& V,
-                             VecField const& B1, Field const& P, Field& Etot1,
+    static void eosPToEtot1_(double const gamma, double const te, Field const& rho,
+                             VecField const& V, VecField const& B1, Field const& P, Field& Etot1,
                              MeshIndex<Field::dimension> index)
     {
         auto const& Vx = V(Component::X);
@@ -85,7 +86,7 @@ private:
         auto const b1y = GridLayout::template project<Scalar::By, Scalar::rho>(B1y, index);
         auto const b1z = GridLayout::template project<Scalar::Bz, Scalar::rho>(B1z, index);
 
-        Etot1(index) = eosPToEtot1(gamma, rho(index), Vx(index), Vy(index), Vz(index), b1x, b1y,
+        Etot1(index) = eosPToEtot1(gamma, te, rho(index), Vx(index), Vy(index), Vz(index), b1x, b1y,
                                    b1z, P(index));
     }
 
@@ -93,6 +94,7 @@ private:
     GridLayout layout_;
 
     double const gamma_;
+    double const te_;
 };
 
 } // namespace PHARE::core

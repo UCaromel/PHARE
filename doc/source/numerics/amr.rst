@@ -153,7 +153,8 @@ With a limiter, the directions are refined one after the other and the result
 is averaged over the possible orders of the directions. In MHD the total energy
 is then refined through :math:`q = E - |\rho v|^2/(2\rho)` (internal plus magnetic
 energy), to which the kinetic energy of the refined density and momentum is
-added: the non-kinetic energy of the fine cells follows a limited profile
+added (with ``Te > 0``, the energy :math:`T_e\rho\ln\rho` of the electrons is taken apart in the
+same way): the non-kinetic energy of the fine cells follows a limited profile
 instead of being a difference of independently refined quantities. In hybrid runs the limiter applies
 to the magnetic field only. Fine values still average to the coarse one, and
 the magnetic field stays divergence-free.

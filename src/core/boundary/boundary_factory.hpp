@@ -75,6 +75,8 @@ public:
      * @param externalFieldUpdater Updater of the external field B0, null when there is none. When
      *                             set, the inflow conditions on B1 and Etot1 are built from
      *                             @f$B_{in} - B_0@f$.
+     * @param te Isothermal electron temperature, used to compute the inflow total energy: with
+     *           te > 0 the inflow pressure is that of the ions.
      *
      * @return A unique pointer to the created @c Boundary object.
      */
@@ -82,7 +84,8 @@ public:
     create(BoundaryLocation location, initializer::PHAREDict const& dict,
            scalar_quantity_list_type const& scalars, vector_quantity_list_type const& vectors,
            double const gamma = 0.0, std::vector<ParticleBoundaryInfo> const& populations = {},
-           std::shared_ptr<external_field_updater_type> const& externalFieldUpdater = nullptr)
+           std::shared_ptr<external_field_updater_type> const& externalFieldUpdater = nullptr,
+           double const te                                                          = 0.0)
     {
         BoundaryType const type = cppdict::get_value(dict, "type", BoundaryType::None);
         _model_menu_type const quantities{scalars, vectors, populations};
@@ -98,7 +101,7 @@ public:
                 register_reflective_conditions_(boundary, quantities);
                 break;
             case BoundaryType::SuperMagnetofastInflow:
-                register_inflow_conditions_(boundary, dict, quantities, gamma,
+                register_inflow_conditions_(boundary, dict, quantities, gamma, te,
                                             externalFieldUpdater);
                 break;
             case BoundaryType::Open: register_open_conditions_(boundary, quantities); break;
@@ -251,7 +254,7 @@ private:
      */
     static void register_inflow_conditions_(
         boundary_ptr_type& boundary, initializer::PHAREDict const& data,
-        _model_menu_type const& quantities, double const gamma,
+        _model_menu_type const& quantities, double const gamma, double const te,
         std::shared_ptr<external_field_updater_type> const& externalFieldUpdater)
     {
         if constexpr (!IsMHDQuantity<physical_quantity_type>)
@@ -273,7 +276,7 @@ private:
             auto const P    = data["pressure"].template to<double>();
             auto const v    = initializer::parseDimXYZType<double, 3>(data, "velocity");
             auto const B    = initializer::parseDimXYZType<double, 3>(data, "B");
-            auto const Etot = eosPToEtot(gamma, rho, v[0], v[1], v[2], B[0], B[1], B[2], P);
+            auto const Etot = eosPToEtot(gamma, te, rho, v[0], v[1], v[2], B[0], B[1], B[2], P);
 
             for (auto const quantity : quantities.scalars)
             {
@@ -288,7 +291,7 @@ private:
                         if (externalFieldUpdater)
                             boundary->template registerFieldCondition<
                                 FieldBoundaryConditionType::Etot1FromInflowState>(
-                                quantity, gamma, rho, v, B, P, externalFieldUpdater);
+                                quantity, gamma, te, rho, v, B, P, externalFieldUpdater);
                         else
                             boundary->template registerFieldCondition<
                                 FieldBoundaryConditionType::Dirichlet>(

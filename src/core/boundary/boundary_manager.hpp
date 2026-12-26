@@ -104,6 +104,8 @@ public:
     {
         /** Heat capacity ratio, required to compute the inflow total energy (MHD). */
         double gamma = 0.0;
+        /** Isothermal electron temperature, required to compute the inflow total energy (MHD). */
+        double te = 0.0;
         /** The ion populations requiring a particle boundary condition (hybrid). */
         std::vector<ParticleBoundaryInfo> populations{};
         /** Updater of the external field B0, null when there is none (MHD). */
@@ -140,6 +142,7 @@ public:
                     Options const& options)
 
         : gamma_{options.gamma}
+        , te_{options.te}
         , priority_policy_{options.priorityPolicy}
     {
         if (!dict.isNode())
@@ -150,7 +153,7 @@ public:
             auto const location   = getBoundaryLocationFromString(key);
             boundaries_[location] = boundary_factory_type::create(
                 location, *subdict, scalarQuantities, vectorQuantities, gamma_, options.populations,
-                options.externalFieldUpdater);
+                options.externalFieldUpdater, te_);
         }
     }
 
@@ -202,6 +205,7 @@ private:
 
     boundary_map_type boundaries_;   //!< List of boundaries mapped by their location.
     double gamma_;                   //!< heat capacity ratio
+    double te_;                      //!< isothermal electron temperature
     PriorityPolicy priority_policy_; //!< How the master boundary is chosen at corners and edges.
 
     /**

@@ -33,6 +33,8 @@ class ComputeFluxesAndSources
     using NonIdealElectricField_t = Dispatchers_t::NonIdealElectricField_t;
     using NonIdealInfo_t          = NonIdealElectricField_t::info_type;
 
+    using IsothermalMHDPressureTerm_t = Dispatchers_t::IsothermalMHDPressureTerm_t;
+
     using ToPrimitiveConverter_t    = Dispatchers_t::ToPrimitiveConverter_t;
     using ToConservativeConverter_t = Dispatchers_t::ToConservativeConverter_t;
     using ExternalFieldSource_t     = Dispatchers_t::ExternalFieldSource_t;
@@ -46,8 +48,13 @@ public:
         : fVMethodInfo_{FVMethodInfo_t::FROM(dict["fv_method"])}
         , nonIdealInfo_{NonIdealInfo_t::FROM(dict["fv_method"])}
         , constrainedTransportInfo_{ConstrainedTransportInfo_t::FROM(dict["constrained_transport"])}
+        , te_in_E_{cppdict::get_value(dict, "fv_method/electron_pressure_in_E", true)
+                       ? fVMethodInfo_.te
+                       : 0.}
         , to_primitive_gamma_{dict["to_primitive"]["heat_capacity_ratio"]}
+        , to_primitive_te_{dict["to_primitive"]["electron_temperature"]}
         , to_conservative_gamma_{dict["to_conservative"]["heat_capacity_ratio"]}
+        , to_conservative_te_{dict["to_conservative"]["electron_temperature"]}
     {
         // eta/nu are duplicated into both info structs
         assert(nonIdealInfo_.eta == constrainedTransportInfo_.eta
@@ -57,7 +64,7 @@ public:
     void operator()(MHDModel& model, auto& state, auto& fluxes, auto& sources, auto& bc,
                     level_t& level, double const newTime)
     {
-        ToPrimitiveConverter_t{level, model}(state, to_primitive_gamma_);
+        ToPrimitiveConverter_t{level, model}(state, to_primitive_gamma_, to_primitive_te_);
         TimeSetter{level, model, newTime}(state.rho, state.rhoV, state.Etot1, state.V, state.P);
 
         if (nonIdealInfo_.isNonIdeal)
@@ -65,13 +72,15 @@ public:
             Ampere_t{level, model}(state.B1, state.J);
             TimeSetter{level, model, newTime}(state.B1, state.J);
             NonIdealElectricField_t{level, model, nonIdealInfo_}(non_ideal_electric_state_, state);
+            IsothermalMHDPressureTerm_t{level, model, fVMethodInfo_.te}(non_ideal_electric_state_,
+                                                                        state);
         }
 
         FVMethod_t{level, model, fVMethodInfo_}(ct_, non_ideal_electric_state_, state, fluxes);
         TimeSetter{level, model, newTime}(state.rho, state.V, state.P, state.J);
 
         // unecessary if we decide to store both primitive and conservative variables
-        ToConservativeConverter_t{level, model}(state, to_conservative_gamma_);
+        ToConservativeConverter_t{level, model}(state, to_conservative_gamma_, to_conservative_te_);
         TimeSetter{level, model, newTime}(state.rho, state.V, state.P, state.rhoV, state.Etot1);
 
         ConstrainedTransport_t{level, model,
@@ -99,9 +108,16 @@ private:
     ConstrainedTransportInfo_t constrainedTransportInfo_;
 
     core::UpwindConstrainedTransportState<VecField> ct_{};
-    core::NonIdealElectricFieldState<VecField> non_ideal_electric_state_{nonIdealInfo_.isNonIdeal};
+    // the pressure term of the isothermal electrons in E, for te > 0. Not in a run with both
+    // models: it changes no B on one level, but at the border of two levels (#1654)
+    double const te_in_E_;
+    // the state also holds the isothermal electron pressure field (E_pressure) when te_in_E_ > 0
+    core::NonIdealElectricFieldState<VecField> non_ideal_electric_state_{nonIdealInfo_.isNonIdeal,
+                                                                         te_in_E_};
     double to_primitive_gamma_;
+    double const to_primitive_te_;
     double to_conservative_gamma_;
+    double const to_conservative_te_;
 };
 } // namespace PHARE::solver
 

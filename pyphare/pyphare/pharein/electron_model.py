@@ -36,6 +36,17 @@ def check_hall_limiter(hall_limiter):
     return hall_limiter
 
 
+def check_coupled_electron_temperature(sim, Te):
+    """`Te` of the Simulation of a run with both models: 0, or the one of the ElectronModel"""
+    from .simulation import is_coupled
+
+    if is_coupled(sim.model_options) and sim.Te not in (0, Te):
+        raise ValueError(
+            f"Error: in a run with both models, Te({sim.Te}) of the Simulation must be the Te({Te})"
+            " of the ElectronModel, or 0"
+        )
+
+
 class ElectronModel:
     """
     ElectronModel sets the closure used to compute the fluid electron
@@ -71,7 +82,12 @@ class ElectronModel:
           force J x B on the ions is reduced by the ratio of the two densities.
 
     In a run with both models, the Hall term of the MHD levels takes the `density_floor` and the
-    `hall_limiter` given here.
+    `hall_limiter` given here. Their energy carries the electrons in one of two ways:
+
+        * `Simulation(Te=...)` not given (0): the pressure of the MHD levels, `p` of the MHDModel,
+          is that of the ions and electrons together, with one adiabatic index;
+        * `Simulation(Te=...)` equal to the `Te` given here: isothermal electrons on the MHD levels
+          too. `p` of the MHDModel, and the pressure of an inflow face, are those of the ions.
     """
 
     def __init__(self, **kwargs):
@@ -87,6 +103,7 @@ class ElectronModel:
         )
         self.hall_limiter = check_hall_limiter(kwargs.get("hall_limiter", False))
         sim = global_vars.sim
+        check_coupled_electron_temperature(sim, self.closure.Te)
         self.hall_limiter_coefficient = (
             hall_limiter_coefficient(sim.time_stepper, sim.dl)
             if self.hall_limiter

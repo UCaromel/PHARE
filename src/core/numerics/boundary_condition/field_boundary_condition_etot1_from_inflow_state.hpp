@@ -38,11 +38,12 @@ public:
 
     static constexpr std::size_t dimension = Super::dimension;
 
-    FieldBoundaryConditionEtot1FromInflowState(double const gamma, double const rho,
-                                               std::array<double, 3> const& v,
+    FieldBoundaryConditionEtot1FromInflowState(double const gamma, double const te,
+                                               double const rho, std::array<double, 3> const& v,
                                                std::array<double, 3> const& Btotal, double const P,
                                                std::shared_ptr<updater_type> updater)
         : gamma_{gamma}
+        , te_{te}
         , rho_{rho}
         , v_{v}
         , Btotal_{Btotal}
@@ -76,12 +77,14 @@ public:
                 auto const b1z
                     = Btotal_[2]
                       - GridLayoutT::template project<Scalar::Bz, Scalar::rho>(B0[2], idx);
-                Etot1(index) = eosPToEtot1(gamma_, rho_, v_[0], v_[1], v_[2], b1x, b1y, b1z, P_);
+                Etot1(index)
+                    = eosPToEtot1(gamma_, te_, rho_, v_[0], v_[1], v_[2], b1x, b1y, b1z, P_);
             });
     }
 
 private:
     double gamma_;
+    double te_;
     double rho_;
     std::array<double, 3> v_;
     std::array<double, 3> Btotal_;

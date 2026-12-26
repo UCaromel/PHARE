@@ -78,8 +78,9 @@ struct SpawnPopulation
 /**
  * @brief The fluid state of one fine cell turned into ion populations: number density
  * n = rho / sum_s(f_s m_s), population s carrying f_s n, all with the bulk velocity rhoV / rho and
- * the temperature T = Pi / n, where Pi = P - Pe is the ion pressure, P the pressure of the MHD
- * energy Etot1 and Pe the hybrid electron closure at the electron density sum_s(q_s f_s n).
+ * the temperature T = Pi / n, where Pi = P - Pe is the ion pressure, P the total pressure and Pe
+ * the hybrid electron closure at the electron density sum_s(q_s f_s n). The MHD energy Etot1 gives
+ * P, or directly Pi when it carries the isothermal electrons apart (te > 0).
  */
 struct SpawnCellState
 {
@@ -142,7 +143,7 @@ public:
 
     MHDHybridSpawnPatchStrategy(std::shared_ptr<MHDResMan> mhdResourcesManager,
                                 std::shared_ptr<HybResMan> hybridResourcesManager,
-                                ShadowNames const& shadow, double const gamma,
+                                ShadowNames const& shadow, double const gamma, double const te,
                                 ElectronClosed electronPressure,
                                 std::vector<SpawnPopulation> populations)
         : mhdRM_{std::move(mhdResourcesManager)}
@@ -152,6 +153,7 @@ public:
         , Etot1_{shadow.Etot1, core::MHDQuantity::Scalar::Etot1}
         , B1_{shadow.B1, core::MHDQuantity::Vector::B1}
         , gamma_{gamma}
+        , te_{te}
         , electronPressure_{std::move(electronPressure)}
         , populations_{std::move(populations)}
     {
@@ -236,10 +238,12 @@ public:
     {
         SpawnCellState s;
         s.n  = rho / meanMass_;
-        s.V  = {rhoV[0] / rho, rhoV[1] / rho, rhoV[2] / rho};
-        s.P  = core::eosEtot1ToP(gamma_, rho, s.V[0], s.V[1], s.V[2], B1[0], B1[1], B1[2], Etot1);
+        s.V          = {rhoV[0] / rho, rhoV[1] / rho, rhoV[2] / rho};
         s.Pe = electronPressure_(chargePerNumber_ * s.n);
-        s.Pi = s.P - s.Pe;
+        auto const P = core::eosEtot1ToP(gamma_, te_, rho, s.V[0], s.V[1], s.V[2], B1[0], B1[1],
+                                         B1[2], Etot1);
+        s.Pi         = te_ > 0 ? P : P - s.Pe;
+        s.P          = te_ > 0 ? P + s.Pe : P;
         s.T  = s.Pi / s.n;
         return s;
     }
@@ -249,8 +253,8 @@ public:
                      std::array<double, 3> const& B1, double const Pi) const
     {
         auto const Pe = electronPressure_(chargePerNumber_ * (rho / meanMass_));
-        return core::eosPToEtot1(gamma_, rho, rhoV[0] / rho, rhoV[1] / rho, rhoV[2] / rho, B1[0],
-                                 B1[1], B1[2], Pi + Pe);
+        return core::eosPToEtot1(gamma_, te_, rho, rhoV[0] / rho, rhoV[1] / rho, rhoV[2] / rho,
+                                 B1[0], B1[1], B1[2], te_ > 0 ? Pi : Pi + Pe);
     }
 
     //! `explain(coarse, cell)`, added to the message when the run stops on the fine `cell` refined
@@ -530,6 +534,7 @@ private:
     MHDVecField B1_;
 
     double gamma_;
+    double te_; //!< of the electrons Etot1 carries apart, 0 if it does not
     ElectronClosed electronPressure_;
     std::vector<SpawnPopulation> populations_;
     std::vector<std::uint64_t> populationKeys_;
