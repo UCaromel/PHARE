@@ -29,6 +29,7 @@ ph.Simulation(
     mhd_timestepper="TVDRK3",
     hall=True,
     coupled_boundary_flux="moments",
+    refinement_limiter="none",
 )
 
 ph.MHDModel(

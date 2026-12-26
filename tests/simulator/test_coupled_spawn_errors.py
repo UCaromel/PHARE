@@ -38,22 +38,23 @@ class CoupledSpawnErrorsTest(unittest.TestCase):
     def test_negative_density(self):
         # rho < 0 in a band of the refined region
         self.assertSpawnError(
-            "rho=lambda x, y: np.where(np.abs(x - 8) < 0.6, -0.5, 1.0)",
+            "rho=lambda x, y: np.where(np.abs(x - 8) < 0.6, -0.5, 1.0), "
+            "refinement_limiter='none'",
             "mass density rho =",
         )
 
     def test_pressure_below_electron_pressure(self):
         # P = 0.05 < Pe = n Te = 0.1
         self.assertSpawnError(
-            "rho=lambda x, y: 1.0 + 0 * x, p=lambda x, y: 0.05 + 0 * x",
+            "rho=lambda x, y: 1.0 + 0 * x, p=lambda x, y: 0.05 + 0 * x, "
+            "refinement_limiter='none'",
             "ion pressure Pi = P - Pe =",
         )
 
     def test_coarse_cell_below_electron_pressure_with_a_limiter(self):
         # the ion pressure is refined from the coarse cells: the run stops on the coarse one
         self.assertSpawnError(
-            "rho=lambda x, y: 1.0 + 0 * x, p=lambda x, y: 0.05 + 0 * x, "
-            "refinement_limiter='mc_gate'",
+            "rho=lambda x, y: 1.0 + 0 * x, p=lambda x, y: 0.05 + 0 * x",
             "ion pressure Pi = P - Pe =",
             "MHD-hybrid refinement, coarse cell: level 0, cell",
         )

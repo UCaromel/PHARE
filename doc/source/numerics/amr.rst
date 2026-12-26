@@ -159,10 +159,10 @@ to the magnetic field only. Fine values still average to the coarse one, and
 the magnetic field stays divergence-free.
 
 Between the last MHD level and the first hybrid level of a run with both models,
-the MHD state that the ions are made from is refined with the same limited rule
-for the density, momentum and magnetic field. The total energy is not refined:
-the ion pressure :math:`P_i = P - P_e(\rho)` is, and the energy is rebuilt from it with the
-refined density, momentum and magnetic field. The ion pressure then stays
+``"mc_gate"`` is the default. The MHD state that the ions are made from is then
+refined with the same limited rule for the density, momentum and magnetic field.
+The total energy is not refined: the ion pressure :math:`P_i = P - P_e(\rho)` is,
+and the energy is rebuilt from it with the refined density, momentum and magnetic field. The ion pressure then stays
 positive in the fine cells when it is in the coarse ones, but the fine energies
 no longer average to the coarse one.
 

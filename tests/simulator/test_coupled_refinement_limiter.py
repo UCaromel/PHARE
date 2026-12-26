@@ -99,7 +99,8 @@ class CoupledRefinementLimiterTest(unittest.TestCase):
         mhd = cu.mhd_state(self.initialized(coupled=False, **limited), 1)
         self.assertEqual(len(mhd), 1)
 
-        for options in (limited, {}):
+        unlimited = {"refinement_limiter": "none"}
+        for options in (limited, unlimited):
             dw = self.initialized(**options)
             coarse = cu.mhd_state(dw, 0)
             shadow = cu.mhd_state(dw, 1)
@@ -120,7 +121,7 @@ class CoupledRefinementLimiterTest(unittest.TestCase):
                     where = (
                         f"{q}, {'level ghosts' if ghosts else 'interior'}, {options}"
                     )
-                    if options:
+                    if options is limited:
                         self.assertLess(diff, 1e-13, where)
                     else:
                         self.assertGreater(diff, 1e-3, where)
@@ -128,7 +129,7 @@ class CoupledRefinementLimiterTest(unittest.TestCase):
                 # one patch of level 0, or the coarse stencil is not in it
                 self.assertEqual(len(coarse), 1)
                 over = max_overshoot(shadow, coarse[0], Pi, 4, ghosts)
-                if options:
+                if options is limited:
                     self.assertLess(over, 1e-13)
                 else:
                     self.assertGreater(over, 1e-2)
@@ -178,9 +179,7 @@ class CoupledRefinementLimiterTest(unittest.TestCase):
     def test_B_is_single_valued_and_divergence_free(self):
         """two patches, when the levels are made and after two coarse steps"""
         boxes = {"B0": Box((8, 8), (15, 23)), "B1": Box((16, 8), (23, 23))}
-        dw = self.initialized(
-            boxes=boxes, refinement_limiter="mc_gate", time_step_nbr=2
-        )
+        dw = self.initialized(boxes=boxes, time_step_nbr=2)
         self.assertOneDivergenceFreeB(dw, coarse_faces=True)
         for _ in range(2):
             self.simulator.advance()
@@ -218,13 +217,13 @@ def run(deck):
 
 
 class CoupledSteepFrontTest(unittest.TestCase):
-    def test_starts_with_the_limiter(self):
-        result = run(front.replace("{kwargs}", "refinement_limiter='mc_gate'"))
+    def test_starts_with_the_limiter_the_default(self):
+        result = run(front.replace("{kwargs}", ""))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("advanced", result.stdout)
 
     def test_stops_without_the_limiter(self):
-        result = run(front.replace("{kwargs}", ""))
+        result = run(front.replace("{kwargs}", "refinement_limiter='none'"))
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("initialized", result.stdout)
         self.assertIn("MHD-hybrid particle spawn: level 1, cell", result.stderr)

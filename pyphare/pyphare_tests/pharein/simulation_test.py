@@ -1311,6 +1311,20 @@ class TestCoupledSimulation(unittest.TestCase):
                 coupled_boundary_flux="crossings",
             )
 
+    def test_the_refinement_limiter_is_on_by_default(self):
+        """and in no other run; "none" is allowed when asked for"""
+        sim = self.simulation()
+        self.assertEqual(sim.refinement_limiter, "mc_gate")
+        self.assertIsNone(sim.refinement_limiter_param)
+        sim = self.simulation(refinement_limiter_param=0.1)
+        self.assertEqual(sim.refinement_limiter_param, 0.1)
+        sim = self.simulation(refinement_limiter="none")
+        self.assertEqual(sim.refinement_limiter, "none")
+        sim = self.simulation(model_options=["MHDModel"], max_mhd_level=2)
+        self.assertEqual(sim.refinement_limiter, "none")
+        sim = self.simulation(model_options=["HybridModel"], max_mhd_level=0)
+        self.assertEqual(sim.refinement_limiter, "none")
+
     def test_mhd_only_rejects_populations(self):
         self.simulation(model_options=["MHDModel"], max_mhd_level=2)
         with self.assertRaisesRegex(ValueError, "population"):
