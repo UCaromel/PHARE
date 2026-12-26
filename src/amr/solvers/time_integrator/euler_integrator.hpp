@@ -25,13 +25,12 @@ public:
 
     void operator()(MHDModel& model, Super::MHDStateT& state, Super::FluxT& fluxes,
                     Super::SourcesT& sources, Super::Messenger& bc, Super::level_t& level,
-                    double const currentTime, double const newTime) override
+                    double const currentTime, double const newTime, bool const keepFluxes) override
     {
-        this->resetButcherFluxes_(model, level);
-
         euler_(model, state, state, fluxes, sources, bc, level, currentTime, newTime);
 
-        this->accumulateButcherFluxes_(model, state.E, fluxes, sources, level);
+        if (keepFluxes)
+            this->setButcherFluxes_(model, state.E, fluxes, sources, level);
     }
 
     void registerResources(MHDModel& model) override

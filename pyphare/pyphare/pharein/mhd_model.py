@@ -2,9 +2,16 @@ import numbers
 
 import numpy as np
 
+from pyphare import cpp
+
 from ..core import phare_utilities
 from . import global_vars
 from .boundary import check_inflow_normal_b
+from .vector_potential import (
+    magnetic_component,
+    magnetic_model_dict,
+    magnetic_non_periodic,
+)
 
 
 class MHDModel:
@@ -39,6 +46,7 @@ class MHDModel:
           (:class:`~pyphare.pharein.DipoleExternalField` or
           :class:`~pyphare.pharein.UserDefinedExternalField`), per direction. Exclusive with **bx**, **by**, **bz**.
         * **p** (*function or number*), default=1, thermal pressure profile.
+        * **ax**, **ay**, **az** (*function or number*), default=None, vector potential profile, per direction.
 
     Each parameter is a function of the spatial coordinates (one argument per
     dimension: `f(x)`, `f(x, y)` or `f(x, y, z)`), or a plain number for a
@@ -58,7 +66,14 @@ class MHDModel:
           population (then 1), required for every population otherwise.
         * **init** (``dict``), optional ``{"seed": <int>}``, as in
           :class:`~pyphare.pharein.MaxwellianFluidModel`.
+
+    Giving any of ``ax, ay, az`` sets B to the discrete curl of A on the Yee grid,
+    so that the initial div B is at round-off. Missing ``a*`` are 0. In this mode,
+    ``bx, by`` (and ``bz`` in 3D) cannot be given; in 2D, ``bz`` may be given
+    together with ``az``, not with ``ax`` or ``ay``. A is not supported in 1D. A
+    need not be periodic, only its curl does (e.g. a Harris sheet Az).
     """
+
     def defaulter(self, input, value):
         if input is not None:
             if isinstance(input, numbers.Real):
@@ -93,6 +108,9 @@ class MHDModel:
         by=None,
         bz=None,
         p=None,
+        ax=None,
+        ay=None,
+        az=None,
         b1x=None,
         b1y=None,
         b1z=None,
@@ -118,14 +136,16 @@ class MHDModel:
                 "MHDModel: provide either (bx, by, bz) or (b1x, b1y, b1z), not both"
             )
 
+        if b1_given and any(a is not None for a in (ax, ay, az)):
+            raise ValueError(
+                "MHDModel: (b1x, b1y, b1z) cannot be given with a vector potential "
+                "(ax, ay, az), which gives the total magnetic field"
+            )
+
         if b1_given:
             bx = self.defaulter(b1x, 0.0)
             by = self.defaulter(b1y, 0.0)
             bz = self.defaulter(b1z, 0.0)
-        else:
-            bx = self.defaulter(bx, 1.0)
-            by = self.defaulter(by, 0.0)
-            bz = self.defaulter(bz, 0.0)
 
         self.model_dict = {}
 
@@ -135,13 +155,18 @@ class MHDModel:
                 "vx": vx,
                 "vy": vy,
                 "vz": vz,
-                "bx": bx,
-                "by": by,
-                "bz": bz,
                 "p": p,
                 "b_is_total": not b1_given,
             }
         )
+        self.model_dict.update(
+            magnetic_model_dict(self.dim, self.defaulter, bx, by, bz, ax, ay, az)
+        )
+
+        should_validate = not any(
+            [global_vars.sim.dry_run, global_vars.sim.is_from_restart()]
+        )
+        self.validated = should_validate and self.validate(global_vars.sim)
 
         self.populations = list(populations.keys())
         self._add_populations(global_vars.sim, populations)
@@ -217,9 +242,28 @@ class MHDModel:
             "init": {"seed": init.get("seed", None)},
         }
 
+    def validate(self, sim, atol=1e-15):
+        """A mode only: periodicity of the curl of A and of the B components given
+        directly (2D ``bz``)"""
+        if "vector_potential" not in self.model_dict:
+            return False
+
+        not_periodic = magnetic_non_periodic(sim, self.model_dict, atol)
+        if not_periodic:
+            cpp.print_rank0(
+                "Warning: Simulation is periodic but some functions are not : ",
+                not_periodic,
+            )
+            if sim.strict:
+                raise RuntimeError("Simulation is not periodic")
+        return True
+
     def validate_inflow_normal_b(self, sim, rtol=1e-6):
         if not self.model_dict["b_is_total"] and sim.external_field is not None:
             return
 
-        b_functions = [self.model_dict[name] for name in ("bx", "by", "bz")]
+        b_functions = [
+            magnetic_component(sim.ndim, sim.dl, self.model_dict, axis)
+            for axis in range(3)
+        ]
         check_inflow_normal_b(sim, b_functions, rtol)

@@ -1,6 +1,7 @@
 #ifndef CORE_NUMERICS_MHD_EQUATIONS_HPP
 #define CORE_NUMERICS_MHD_EQUATIONS_HPP
 
+#include "core/def.hpp"
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
 #include "core/numerics/primite_conservative_converter/to_conservative_converter.hpp"
 
@@ -16,7 +17,7 @@ public:
     }
 
     template<auto direction>
-    auto compute(auto const& u) const
+    PHARE_ALWAYS_INLINE auto compute(auto const& u) const
     {
         auto const rho = u.rho;
         auto const V   = u.V;
@@ -75,29 +76,6 @@ public:
             auto F_Etot  = (HydroEnergy + P) * V.z + Ex * B1.y - Ey * B1.x;
 
             return PerIndex{F_rho, {F_rhoVx, F_rhoVy, F_rhoVz}, {F_Bx, F_By, F_Bz}, F_Etot};
-        }
-    }
-
-    template<auto direction>
-    void non_ideal_contributions(auto const& Et, auto const& Bt, auto& F_B, auto& F_Etot) const
-    {
-        if constexpr (direction == Direction::X)
-        {
-            F_B.y += -Et.z;
-            F_B.z += Et.y;
-            F_Etot += Et.y * Bt.z - Et.z * Bt.y;
-        }
-        if constexpr (direction == Direction::Y)
-        {
-            F_B.x += Et.z;
-            F_B.z += -Et.x;
-            F_Etot += Et.z * Bt.x - Et.x * Bt.z;
-        }
-        if constexpr (direction == Direction::Z)
-        {
-            F_B.x += -Et.y;
-            F_B.y += Et.x;
-            F_Etot += Et.x * Bt.y - Et.y * Bt.x;
         }
     }
 

@@ -7,6 +7,7 @@
 #include "core/utilities/index/index.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -72,6 +73,39 @@ private:
     std::decay_t<decltype(PhysicalQuantity::componentsQuantities(std::declval<tensor_t>()))>
         componentQuantities_;
 };
+
+
+struct ZeroLine
+{
+    NO_DISCARD constexpr double operator[](std::uint32_t) const { return 0.; }
+    NO_DISCARD constexpr double operator()(std::uint32_t) const { return 0.; }
+};
+
+template<typename Field>
+NO_DISCARD auto field_line(Field const& field, MeshIndex<Field::dimension> const& first)
+{
+    return &field(first);
+}
+
+template<typename FieldT>
+NO_DISCARD constexpr ZeroLine field_line(ZeroField<FieldT> const&,
+                                         MeshIndex<FieldT::dimension> const&)
+{
+    return {};
+}
+
+template<typename GridLayout, auto src, auto dst, typename Field>
+NO_DISCARD auto project_line(Field const& field, MeshIndex<Field::dimension> const& first)
+{
+    return GridLayout::template projectLine<src, dst>(field, first);
+}
+
+template<typename GridLayout, auto src, auto dst, typename FieldT>
+NO_DISCARD constexpr ZeroLine project_line(ZeroField<FieldT> const&,
+                                           MeshIndex<FieldT::dimension> const&)
+{
+    return {};
+}
 
 
 template<typename GridLayout, typename VecFieldT>

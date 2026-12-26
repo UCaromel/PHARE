@@ -5,11 +5,16 @@
 #include "core/numerics/ohm/ohm.hpp"
 #include "core/numerics/differential_operators.hpp"
 #include "core/data/grid/gridlayoutdefs.hpp"
+#include "core/data/field/zero_field.hpp"
 #include "core/utilities/index/index.hpp"
+#include "core/utilities/meta/for_N.hpp"
 #include "core/models/quantities/mhd_quantities.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
 
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <algorithm>
 #include <stdexcept>
@@ -75,11 +80,21 @@ public:
                     onBox_<Pass::add>(Ec, term);
                 first = false;
             };
+            auto const writeLines = [&](auto const& lineTerm) {
+                if (first)
+                    onLines_<Pass::assign>(Ec, lineTerm);
+                else
+                    onLines_<Pass::add>(Ec, lineTerm);
+                first = false;
+            };
 
             if (isResistive)
-                write([&](auto const& idx) { return eta * Jc(idx); });
+                writeLines([&](MeshIndex<dimension> const& start) {
+                    return [jc = &Jc(start), eta = eta](std::uint32_t const k)
+                               PHARE_LAMBDA_ALWAYS_INLINE { return eta * jc[k]; };
+                });
             if (isHyperResistive)
-                writeHyperResistive_<component>(write, Jc, B1, B0, rho);
+                writeHyperResistive_<component>(writeLines, Jc, B1, B0, rho);
             if (isHall)
                 writeHall_<component>(write, J, B1, B0, rho);
             if (first)
@@ -115,15 +130,32 @@ private:
             write([&](auto const& idx) { return hall_<component, false>(J, B1, B0, rho, idx); });
     }
 
+    template<Pass pass>
+    void onLines_(auto& Ec, auto const& lineTerm) const
+    {
+        layout_.evalOnSpans(Ec, [&](MeshIndex<dimension> const& start, std::uint32_t const n) {
+            double* ec      = &Ec(start);
+            auto const term = lineTerm(start);
+            PHARE_VECTORIZE_IVDEP
+            for (std::uint32_t k = 0; k < n; ++k)
+            {
+                if constexpr (pass == Pass::assign)
+                    ec[k] = term(k);
+                else
+                    ec[k] += term(k);
+            }
+        });
+    }
+
     // constant or spatial nu is chosen here, once, so the edge loop is compiled for one mode
     template<auto component>
-    void writeHyperResistive_(auto const& write, auto const& Jc, auto const& B1, auto const& B0,
-                              auto const& rho) const
+    void writeHyperResistive_(auto const& writeLines, auto const& Jc, auto const& B1,
+                              auto const& B0, auto const& rho) const
     {
         if (hyper_mode == HyperMode::constant)
-            write(hyperResistiveTerm_<component, HyperMode::constant>(Jc, B1, B0, rho));
+            writeLines(hyperResistiveTerm_<component, HyperMode::constant>(Jc, B1, B0, rho));
         else if (hyper_mode == HyperMode::spatial)
-            write(hyperResistiveTerm_<component, HyperMode::spatial>(Jc, B1, B0, rho));
+            writeLines(hyperResistiveTerm_<component, HyperMode::spatial>(Jc, B1, B0, rho));
         else
             throw std::runtime_error("Error - NonIdealElectricField - unknown hyper_mode");
     }
@@ -132,8 +164,28 @@ private:
     template<auto component, HyperMode hyper>
     auto hyperResistiveTerm_(auto const& Jc, auto const& B1, auto const& B0, auto const& rho) const
     {
-        return [&, this](auto const& idx) {
-            return -hyper_coef_<component, hyper>(B1, B0, rho, idx) * laplacian(layout_, Jc, idx);
+        return [&, this](MeshIndex<dimension> const& start) {
+            // laplacian(layout_, Jc, .) on the line: Jc one point before and after along each
+            // direction
+            std::array<double const*, dimension> jm, jp;
+            std::array<double, dimension> inv2;
+            for_N<dimension>([&](auto d) {
+                auto before = start, after = start;
+                before[d] -= 1;
+                after[d] += 1;
+                jm[d]          = &Jc(before);
+                jp[d]          = &Jc(after);
+                auto const inv = layout_.inverseMeshSize(static_cast<Direction>(d()));
+                inv2[d]        = inv * inv;
+            });
+            return [jc   = &Jc(start), jm, jp, inv2,
+                    coef = hyper_coef_<component, hyper>(B1, B0, rho, start)](std::uint32_t const k)
+                       PHARE_LAMBDA_ALWAYS_INLINE {
+                           double lap = 0.;
+                           for (std::size_t d = 0; d < dimension; ++d)
+                               lap += inv2[d] * (jp[d][k] - 2.0 * jc[k] + jm[d][k]);
+                           return -coef(k) * lap;
+                       };
         };
     }
 
@@ -191,32 +243,37 @@ private:
                - jbOverRho_<c, b, a, limited>(J, B1, B0, rho, idx);
     }
 
+    // the hyper-resistive coefficient on the line from start, as coef(k)
     template<auto component, HyperMode hyper>
-    double hyper_coef_(auto const& B1, auto const& B0, auto const& rho,
-                       MeshIndex<dimension> idx) const
+    auto hyper_coef_(auto const& B1, auto const& B0, auto const& rho,
+                     MeshIndex<dimension> const& start) const
     {
         if constexpr (hyper == HyperMode::constant)
-            return nu;
+            return [nu = nu](std::uint32_t) PHARE_LAMBDA_ALWAYS_INLINE { return nu; };
         else
         {
             auto const& meshSize = layout_.meshSize();
             auto const dx        = *std::min_element(meshSize.begin(), meshSize.end());
-
-            using Scalar = MHDQuantity::Scalar;
+            auto const nu_dx2    = nu * dx * dx;
 
             auto coef = [&]<auto dst>() {
-                auto const bx
-                    = GridLayout::template project<Scalar::Bx, dst>(B1(Component::X), idx)
-                      + GridLayout::template project<Scalar::Bx, dst>(B0(Component::X), idx);
-                auto const by
-                    = GridLayout::template project<Scalar::By, dst>(B1(Component::Y), idx)
-                      + GridLayout::template project<Scalar::By, dst>(B0(Component::Y), idx);
-                auto const bz
-                    = GridLayout::template project<Scalar::Bz, dst>(B1(Component::Z), idx)
-                      + GridLayout::template project<Scalar::Bz, dst>(B0(Component::Z), idx);
-                auto const n = GridLayout::template project<Scalar::rho, dst>(rho, idx);
-                auto const b = std::sqrt(bx * bx + by * by + bz * bz);
-                return nu * dx * dx * (b / n + 1);
+                using Scalar = MHDQuantity::Scalar;
+                return
+                    [bx
+                     = GridLayout::template projectLine<Scalar::Bx, dst>(B1[Component::X], start),
+                     by
+                     = GridLayout::template projectLine<Scalar::By, dst>(B1[Component::Y], start),
+                     bz
+                     = GridLayout::template projectLine<Scalar::Bz, dst>(B1[Component::Z], start),
+                     b0x = project_line<GridLayout, Scalar::Bx, dst>(B0(Component::X), start),
+                     b0y = project_line<GridLayout, Scalar::By, dst>(B0(Component::Y), start),
+                     b0z = project_line<GridLayout, Scalar::Bz, dst>(B0(Component::Z), start),
+                     n   = GridLayout::template projectLine<Scalar::rho, dst>(rho, start),
+                     nu_dx2](std::uint32_t const k) PHARE_LAMBDA_ALWAYS_INLINE {
+                        auto const bxk = bx(k) + b0x(k), byk = by(k) + b0y(k), bzk = bz(k) + b0z(k);
+                        auto const b = std::sqrt(bxk * bxk + byk * byk + bzk * bzk);
+                        return nu_dx2 * (b / n(k) + 1);
+                    };
             };
 
             if constexpr (component == Component::X)

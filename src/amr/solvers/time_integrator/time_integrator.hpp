@@ -57,9 +57,10 @@ public:
     }
 
     void operator()(MHDModel& model, auto& state, auto& fluxes, auto& sources, auto& bc,
-                    MHDModel::level_t& level, double const currentTime, double const newTime)
+                    MHDModel::level_t& level, double const currentTime, double const newTime,
+                    bool const keepFluxes)
     {
-        (*impl_)(model, state, fluxes, sources, bc, level, currentTime, newTime);
+        (*impl_)(model, state, fluxes, sources, bc, level, currentTime, newTime, keepFluxes);
     }
 
     void registerResources(MHDModel& model) { impl_->registerResources(model); }

@@ -29,6 +29,7 @@ public:
     TVDRK3Integrator(PHARE::initializer::PHAREDict const& dict)
         : Super{dict, /*n_extra_states=*/2}
         , euler_{dict}
+        , compute_fluxes_and_sources_{dict}
     {
     }
 
@@ -37,17 +38,15 @@ public:
     // delegated to the solver.
     void operator()(MHDModel& model, Super::MHDStateT& state, Super::FluxT& fluxes,
                     Super::SourcesT& sources, Super::Messenger& bc, Super::level_t& level,
-                    double const currentTime, double const newTime) override
+                    double const currentTime, double const newTime, bool const keepFluxes) override
     {
         auto& state1 = this->extra_states_[0];
         auto& state2 = this->extra_states_[1];
 
-        this->resetButcherFluxes_(model, level);
-
         // U1 = Euler(Un)
         euler_(model, state, state1, fluxes, sources, bc, level, currentTime, newTime);
 
-        this->accumulateButcherFluxes_(model, state.E, fluxes, sources, level, w01_ * w11_);
+        this->setButcherFluxes_(model, state.E, fluxes, sources, level, w01_ * w11_);
 
         // U1 = Euler(U1)
         euler_(model, state1, state1, fluxes, sources, bc, level, currentTime, newTime);
@@ -66,15 +65,12 @@ public:
         model.updateExternalField(level, stageTime);
         bc.fillStateGhosts(state2, level, stageTime);
 
-        // U2 = Euler(U2)
-        euler_(model, state2, state2, fluxes, sources, bc, level, currentTime, newTime);
-
-        this->accumulateButcherFluxes_(model, state2.E, fluxes, sources, level, w11_);
+        // only F(U2) is needed: the update below starts again from Un
+        compute_fluxes_and_sources_(model, state2, fluxes, sources, bc, level, newTime);
 
         // Un+1 = 1/3*Un + 2/3*Euler(U2)
-        euler_using_butcher_fluxes_(model, state, state, this->butcherE_, this->butcherFluxes_,
-                                    this->butcherSources_, bc, level, newTime,
-                                    newTime - currentTime);
+        this->finalUpdate_(model, state, state2.E, fluxes, sources, w11_, bc, level, newTime,
+                           newTime - currentTime, keepFluxes);
     }
 
     void registerResources(MHDModel& model) override
@@ -99,7 +95,8 @@ private:
     static constexpr auto w11_{2. / 3.};
 
     Euler<FVMethodStrategy, MHDModel> euler_;
-    EulerUsingComputedFlux<MHDModel> euler_using_butcher_fluxes_;
+    // shares its resources with euler_
+    ComputeFluxesAndSources<FVMethodStrategy, MHDModel> compute_fluxes_and_sources_;
 };
 
 } // namespace PHARE::solver

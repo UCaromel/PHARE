@@ -14,6 +14,7 @@
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
 #include "core/numerics/riemann_solvers/mhd_speeds.hpp"
 #include "core/utilities/index/index.hpp"
+#include "core/utilities/scratch.hpp"
 
 #include "initializer/data_provider.hpp"
 
@@ -70,32 +71,26 @@ public:
         : ISolver<AMR_Types>{"MHDSolver"}
         , fluxes_{{"rho_fx", MHDQuantity::Scalar::ScalarFlux_x},
                   {"rhoV_fx", MHDQuantity::Vector::VecFlux_x},
-                  {"B_fx", MHDQuantity::Vector::VecFlux_x},
                   {"Etot_fx", MHDQuantity::Scalar::ScalarFlux_x},
 
                   {"rho_fy", MHDQuantity::Scalar::ScalarFlux_y},
                   {"rhoV_fy", MHDQuantity::Vector::VecFlux_y},
-                  {"B_fy", MHDQuantity::Vector::VecFlux_y},
                   {"Etot_fy", MHDQuantity::Scalar::ScalarFlux_y},
 
                   {"rho_fz", MHDQuantity::Scalar::ScalarFlux_z},
                   {"rhoV_fz", MHDQuantity::Vector::VecFlux_z},
-                  {"B_fz", MHDQuantity::Vector::VecFlux_z},
                   {"Etot_fz", MHDQuantity::Scalar::ScalarFlux_z}}
         , evolve_{dict}
         , fluxSum_{{"sumRho_fx", MHDQuantity::Scalar::ScalarFlux_x},
                    {"sumRhoV_fx", MHDQuantity::Vector::VecFlux_x},
-                   {"sumB_fx", MHDQuantity::Vector::VecFlux_x},
                    {"sumEtot_fx", MHDQuantity::Scalar::ScalarFlux_x},
 
                    {"sumRho_fy", MHDQuantity::Scalar::ScalarFlux_y},
                    {"sumRhoV_fy", MHDQuantity::Vector::VecFlux_y},
-                   {"sumB_fy", MHDQuantity::Vector::VecFlux_y},
                    {"sumEtot_fy", MHDQuantity::Scalar::ScalarFlux_y},
 
                    {"sumRho_fz", MHDQuantity::Scalar::ScalarFlux_z},
                    {"sumRhoV_fz", MHDQuantity::Vector::VecFlux_z},
-                   {"sumB_fz", MHDQuantity::Vector::VecFlux_z},
                    {"sumEtot_fz", MHDQuantity::Scalar::ScalarFlux_z}}
         , gamma_{dict["to_primitive"]["heat_capacity_ratio"].template to<double>()}
         , eta_{dict["constrained_transport"]["resistivity"].template to<double>()}
@@ -146,6 +141,44 @@ public:
 
 private:
     void mhdNaNCheck_(MHDModel& state, level_t const& level, double time);
+
+    // where the first non-finite wave speed of computeStableDt sits, and its cell's state
+    void logNonFiniteWaveSpeed_(GridLayout const& layout, level_t const& level, auto const& state,
+                                auto const& B0, core::MeshIndex<dimension> const& index) const
+    {
+        auto const r   = state.rho(index);
+        auto const vx  = state.rhoV(core::Component::X)(index) / r;
+        auto const vy  = state.rhoV(core::Component::Y)(index) / r;
+        auto const vz  = state.rhoV(core::Component::Z)(index) / r;
+        auto const b1x = GridLayout::template project<Scalar::Bx, Scalar::rho>(
+            state.B1(core::Component::X), index);
+        auto const b1y = GridLayout::template project<Scalar::By, Scalar::rho>(
+            state.B1(core::Component::Y), index);
+        auto const b1z = GridLayout::template project<Scalar::Bz, Scalar::rho>(
+            state.B1(core::Component::Z), index);
+        auto const bx = b1x
+                        + GridLayout::template project<Scalar::Bx, Scalar::rho>(
+                            B0(core::Component::X), index);
+        auto const by = b1y
+                        + GridLayout::template project<Scalar::By, Scalar::rho>(
+                            B0(core::Component::Y), index);
+        auto const bz = b1z
+                        + GridLayout::template project<Scalar::Bz, Scalar::rho>(
+                            B0(core::Component::Z), index);
+        auto const P = core::eosEtot1ToP(gamma_, r, vx, vy, vz, b1x, b1y, b1z, state.Etot1(index));
+
+        core::Point<std::uint32_t, dimension> local;
+        for (std::size_t d = 0; d < dimension; ++d)
+            local[d] = static_cast<std::uint32_t>(index[d]);
+        auto const position = layout.fieldNodeCoordinates(state.rho, layout.localToAMR(local));
+        std::stringstream ss;
+        ss << "non-finite wave speed on level " << level.getLevelNumber() << ": cell at (";
+        for (std::size_t d = 0; d < dimension; ++d)
+            ss << (d ? ", " : "") << position[d];
+        ss << "): rho = " << r << ", P = " << P
+           << ", |B| = " << std::sqrt(bx * bx + by * by + bz * bz);
+        PHARE_LOG_ERROR(ss.str());
+    }
 };
 
 // -----------------------------------------------------------------------------
@@ -158,42 +191,36 @@ void SolverMHD<MHDModel, AMR_Types, TimeIntegratorStrategy>::registerResources(
 
     mhdmodel.resourcesManager->registerResources(fluxes_.rho_fx);
     mhdmodel.resourcesManager->registerResources(fluxes_.rhoV_fx);
-    mhdmodel.resourcesManager->registerResources(fluxes_.B_fx);
     mhdmodel.resourcesManager->registerResources(fluxes_.Etot_fx);
 
     if constexpr (dimension >= 2)
     {
         mhdmodel.resourcesManager->registerResources(fluxes_.rho_fy);
         mhdmodel.resourcesManager->registerResources(fluxes_.rhoV_fy);
-        mhdmodel.resourcesManager->registerResources(fluxes_.B_fy);
         mhdmodel.resourcesManager->registerResources(fluxes_.Etot_fy);
 
         if constexpr (dimension == 3)
         {
             mhdmodel.resourcesManager->registerResources(fluxes_.rho_fz);
             mhdmodel.resourcesManager->registerResources(fluxes_.rhoV_fz);
-            mhdmodel.resourcesManager->registerResources(fluxes_.B_fz);
             mhdmodel.resourcesManager->registerResources(fluxes_.Etot_fz);
         }
     }
 
     mhdmodel.resourcesManager->registerResources(fluxSum_.rho_fx);
     mhdmodel.resourcesManager->registerResources(fluxSum_.rhoV_fx);
-    mhdmodel.resourcesManager->registerResources(fluxSum_.B_fx);
     mhdmodel.resourcesManager->registerResources(fluxSum_.Etot_fx);
 
     if constexpr (dimension >= 2)
     {
         mhdmodel.resourcesManager->registerResources(fluxSum_.rho_fy);
         mhdmodel.resourcesManager->registerResources(fluxSum_.rhoV_fy);
-        mhdmodel.resourcesManager->registerResources(fluxSum_.B_fy);
         mhdmodel.resourcesManager->registerResources(fluxSum_.Etot_fy);
 
         if constexpr (dimension == 3)
         {
             mhdmodel.resourcesManager->registerResources(fluxSum_.rho_fz);
             mhdmodel.resourcesManager->registerResources(fluxSum_.rhoV_fz);
-            mhdmodel.resourcesManager->registerResources(fluxSum_.B_fz);
             mhdmodel.resourcesManager->registerResources(fluxSum_.Etot_fz);
         }
     }
@@ -215,42 +242,36 @@ void SolverMHD<MHDModel, AMR_Types, TimeIntegratorStrategy>::allocate(
 
     mhdmodel.resourcesManager->allocate(fluxes_.rho_fx, patch, allocateTime);
     mhdmodel.resourcesManager->allocate(fluxes_.rhoV_fx, patch, allocateTime);
-    mhdmodel.resourcesManager->allocate(fluxes_.B_fx, patch, allocateTime);
     mhdmodel.resourcesManager->allocate(fluxes_.Etot_fx, patch, allocateTime);
 
     if constexpr (dimension >= 2)
     {
         mhdmodel.resourcesManager->allocate(fluxes_.rho_fy, patch, allocateTime);
         mhdmodel.resourcesManager->allocate(fluxes_.rhoV_fy, patch, allocateTime);
-        mhdmodel.resourcesManager->allocate(fluxes_.B_fy, patch, allocateTime);
         mhdmodel.resourcesManager->allocate(fluxes_.Etot_fy, patch, allocateTime);
 
         if constexpr (dimension == 3)
         {
             mhdmodel.resourcesManager->allocate(fluxes_.rho_fz, patch, allocateTime);
             mhdmodel.resourcesManager->allocate(fluxes_.rhoV_fz, patch, allocateTime);
-            mhdmodel.resourcesManager->allocate(fluxes_.B_fz, patch, allocateTime);
             mhdmodel.resourcesManager->allocate(fluxes_.Etot_fz, patch, allocateTime);
         }
     }
 
     mhdmodel.resourcesManager->allocate(fluxSum_.rho_fx, patch, allocateTime);
     mhdmodel.resourcesManager->allocate(fluxSum_.rhoV_fx, patch, allocateTime);
-    mhdmodel.resourcesManager->allocate(fluxSum_.B_fx, patch, allocateTime);
     mhdmodel.resourcesManager->allocate(fluxSum_.Etot_fx, patch, allocateTime);
 
     if constexpr (dimension >= 2)
     {
         mhdmodel.resourcesManager->allocate(fluxSum_.rho_fy, patch, allocateTime);
         mhdmodel.resourcesManager->allocate(fluxSum_.rhoV_fy, patch, allocateTime);
-        mhdmodel.resourcesManager->allocate(fluxSum_.B_fy, patch, allocateTime);
         mhdmodel.resourcesManager->allocate(fluxSum_.Etot_fy, patch, allocateTime);
 
         if constexpr (dimension == 3)
         {
             mhdmodel.resourcesManager->allocate(fluxSum_.rho_fz, patch, allocateTime);
             mhdmodel.resourcesManager->allocate(fluxSum_.rhoV_fz, patch, allocateTime);
-            mhdmodel.resourcesManager->allocate(fluxSum_.B_fz, patch, allocateTime);
             mhdmodel.resourcesManager->allocate(fluxSum_.Etot_fz, patch, allocateTime);
         }
     }
@@ -378,8 +399,11 @@ void SolverMHD<MHDModel, AMR_Types, TimeIntegratorStrategy>::advanceLevel(
 
     try
     {
+        // the step's fluxes feed the flux sum of a level with a coarser one and the reflux of a
+        // level with a finer one
+        bool const keepFluxes = levelNumber != 0 || hierarchy.finerLevelExists(levelNumber);
         evolve_(mhdModel, mhdModel.state, fluxes_, sources_, fromCoarser, *level, currentTime,
-                newTime);
+                newTime, keepFluxes);
 
         PHARE_DEBUG_DO({ mhdNaNCheck_(mhdModel, *level, currentTime); })
     }
@@ -433,67 +457,84 @@ double SolverMHD<MHDModel, AMR_Types, TimeIntegratorStrategy>::computeStableDt(
         auto const& B1y   = B1(core::Component::Y);
         auto const& B1z   = B1(core::Component::Z);
 
-        // wave cfl constraint
-        mhdModel.externalFieldManager.state().visitB0([&](auto const& B0) {
-            layout.evalOnBox(rho, [&](auto&... args) mutable {
-                core::MeshIndex<dimension> const index{args...};
+        // wave cfl constraint: invDtWave and wave / invDtWave for the cells of a line, then
+        // the minimum over its finite ones
+        external.visitB0([&](auto const& B0) {
+            auto const lineSize = layout.domainBoxFor(rho).shape()[dimension - 1];
+            core::Scratch<double> lineDt{2 * lineSize};
+            double* const dtl = lineDt.data();
+            double* const inv = dtl + lineSize;
+            layout.evalOnSpans(rho, [&](core::MeshIndex<dimension> const& first,
+                                        std::uint32_t const n) {
+                auto const at = [&](auto const& F) -> double const* { return &F(first); };
+                auto const b1xc
+                    = GridLayout::template projectLine<Scalar::Bx, Scalar::rho>(B1x, first);
+                auto const b1yc
+                    = GridLayout::template projectLine<Scalar::By, Scalar::rho>(B1y, first);
+                auto const b1zc
+                    = GridLayout::template projectLine<Scalar::Bz, Scalar::rho>(B1z, first);
+                auto const b0xc = core::project_line<GridLayout, Scalar::Bx, Scalar::rho>(
+                    B0(core::Component::X), first);
+                auto const b0yc = core::project_line<GridLayout, Scalar::By, Scalar::rho>(
+                    B0(core::Component::Y), first);
+                auto const b0zc = core::project_line<GridLayout, Scalar::Bz, Scalar::rho>(
+                    B0(core::Component::Z), first);
+                double const *pr = at(rho), *pvx = at(rhoVx), *pvy = at(rhoVy), *pvz = at(rhoVz),
+                             *pE = at(Etot1);
 
-                auto const r  = rho(index);
-                auto const vx = rhoVx(index) / r;
-                auto const vy = rhoVy(index) / r;
-                auto const vz = rhoVz(index) / r;
-
-                auto const b1x = GridLayout::template project<Scalar::Bx, Scalar::rho>(B1x, index);
-                auto const b1y = GridLayout::template project<Scalar::By, Scalar::rho>(B1y, index);
-                auto const b1z = GridLayout::template project<Scalar::Bz, Scalar::rho>(B1z, index);
-
-                auto const bx = b1x
-                                + GridLayout::template project<Scalar::Bx, Scalar::rho>(
-                                    B0(core::Component::X), index);
-                auto const by = b1y
-                                + GridLayout::template project<Scalar::By, Scalar::rho>(
-                                    B0(core::Component::Y), index);
-                auto const bz = b1z
-                                + GridLayout::template project<Scalar::Bz, Scalar::rho>(
-                                    B0(core::Component::Z), index);
-
-                auto const P
-                    = core::eosEtot1ToP(gamma_, r, vx, vy, vz, b1x, b1y, b1z, Etot1(index));
-                auto const BdotB = bx * bx + by * by + bz * bz;
-
-                std::array<double, 3> const v{vx, vy, vz};
-                std::array<double, 3> const b{bx, by, bz};
-
-                // sum_d (|v_d| + c_fast_d + v_w_d - v_A) / dx_d over simulated directions
-                double invDtWave = 0;
-                for (std::size_t d = 0; d < dimension; ++d)
+                PHARE_VECTORIZE_IVDEP
+                for (std::uint32_t k = 0; k < n; ++k)
                 {
-                    auto const cfast = core::compute_fast_magnetosonic_(gamma_, r, b[d], BdotB, P);
-                    // Hall whistler
-                    auto const cw = isHall_ ? core::compute_whistler_(1.0 / meshSize[d], r, BdotB)
+                    auto const r  = pr[k];
+                    auto const vx = pvx[k] / r;
+                    auto const vy = pvy[k] / r;
+                    auto const vz = pvz[k] / r;
+
+                    auto const b1x = b1xc(k);
+                    auto const b1y = b1yc(k);
+                    auto const b1z = b1zc(k);
+
+                    auto const bx = b1x + b0xc(k);
+                    auto const by = b1y + b0yc(k);
+                    auto const bz = b1z + b0zc(k);
+
+                    auto const P = core::eosEtot1ToP(gamma_, r, vx, vy, vz, b1x, b1y, b1z, pE[k]);
+                    auto const BdotB = bx * bx + by * by + bz * bz;
+
+                    std::array<double, 3> const v{vx, vy, vz};
+                    std::array<double, 3> const b{bx, by, bz};
+
+                    // sum_d (|v_d| + c_fast_d + v_w_d - v_A) / dx_d over simulated directions
+                    auto const waveRate = [&](std::size_t d) PHARE_LAMBDA_ALWAYS_INLINE {
+                        auto const cfast
+                            = core::compute_fast_magnetosonic_(gamma_, r, b[d], BdotB, P);
+                        // Hall whistler
+                        auto const cw = isHall_
+                                            ? core::compute_whistler_(1.0 / meshSize[d], r, BdotB)
                                                   - std::sqrt(BdotB / r)
                                             : 0.0;
-                    invDtWave += (std::abs(v[d]) + cfast + cw) / meshSize[d];
+                        return (std::abs(v[d]) + cfast + cw) / meshSize[d];
+                    };
+                    double invDtWave = 0;
+                    [&]<std::size_t... d>(std::index_sequence<d...>) PHARE_LAMBDA_ALWAYS_INLINE {
+                        ((invDtWave += waveRate(d)), ...);
+                    }(std::make_index_sequence<dimension>{});
+                    inv[k] = ((P >= 0) & (r > 0)) ? invDtWave
+                                                  : std::numeric_limits<double>::quiet_NaN();
+                    dtl[k] = wave / invDtWave;
                 }
-                if (!std::isfinite(invDtWave))
+                for (std::uint32_t k = 0; k < n; ++k)
                 {
-                    if (!nonFiniteCellLogged)
+                    if (std::isfinite(inv[k]))
+                        dt = std::min(dt, dtl[k]);
+                    else if (!nonFiniteCellLogged)
                     {
-                        auto const amrIndex
-                            = layout.localToAMR(core::Point<std::uint32_t, dimension>{args...});
-                        auto const position = layout.fieldNodeCoordinates(rho, amrIndex);
-                        std::stringstream ss;
-                        ss << "non-finite wave speed on level " << level.getLevelNumber()
-                           << ": cell at (";
-                        for (std::size_t d = 0; d < dimension; ++d)
-                            ss << (d ? ", " : "") << position[d];
-                        ss << "): rho = " << r << ", P = " << P << ", |B| = " << std::sqrt(BdotB);
-                        PHARE_LOG_ERROR(ss.str());
+                        auto index = first;
+                        index[dimension - 1] += k;
+                        logNonFiniteWaveSpeed_(layout, level, mhdModel.state, B0, index);
                         nonFiniteCellLogged = true; // print only the first one
                     }
-                    return;
                 }
-                dt = std::min(dt, wave / invDtWave);
             });
         });
     }

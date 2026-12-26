@@ -56,7 +56,7 @@ public:
             Scratch<value_type> scratch{alloc_size<vecfield_type>(tensor_type::E, layout)};
             auto potential = potential_(scratch, layout);
             computePotentialTimeDerivative(potential, time, layout);
-            curlOnGhostBox_(state.dB0dt(), potential, layout);
+            curlOnGhostBox(layout, potential, state.dB0dt());
         }
     }
 
@@ -72,7 +72,7 @@ public:
         Scratch<value_type> scratch{alloc_size<vecfield_type>(tensor_type::E, layout)};
         auto potential = potential_(scratch, layout);
         computePotential(potential, time, layout);
-        curlOnGhostBox_(B0, potential, layout);
+        curlOnGhostBox(layout, potential, B0);
     }
 
     virtual void computePotential(vecfield_type& a0, double time, GridLayoutT const& layout) = 0;
@@ -88,19 +88,6 @@ private:
     {
         return view_on<vecfield_type>("external_field_potential", scratch.span(), tensor_type::E,
                                       layout);
-    }
-
-    void curlOnGhostBox_(vecfield_type& out, vecfield_type const& in, GridLayoutT const& layout)
-    {
-        auto& outX = out(component_type::X);
-        auto& outY = out(component_type::Y);
-        auto& outZ = out(component_type::Z);
-
-        auto const curlIn = curl(layout, in);
-
-        layout.evalOnGhostBox(outX, [&](auto const&... ijk) { outX(ijk...) = curlIn.x({ijk...}); });
-        layout.evalOnGhostBox(outY, [&](auto const&... ijk) { outY(ijk...) = curlIn.y({ijk...}); });
-        layout.evalOnGhostBox(outZ, [&](auto const&... ijk) { outZ(ijk...) = curlIn.z({ijk...}); });
     }
 };
 

@@ -63,13 +63,13 @@ private:
     static void rhoVToV_(Field& rho, VecField const& rhoV, VecField& V,
                          MeshIndex<Field::dimension> index)
     {
-        auto const& rhoVx = rhoV(Component::X);
-        auto const& rhoVy = rhoV(Component::Y);
-        auto const& rhoVz = rhoV(Component::Z);
+        auto const& rhoVx = rhoV[Component::X];
+        auto const& rhoVy = rhoV[Component::Y];
+        auto const& rhoVz = rhoV[Component::Z];
 
-        auto& Vx = V(Component::X);
-        auto& Vy = V(Component::Y);
-        auto& Vz = V(Component::Z);
+        auto& Vx = V[Component::X];
+        auto& Vy = V[Component::Y];
+        auto& Vz = V[Component::Z];
 
         auto&& [x, y, z] = rhoVToV(rho(index), rhoVx(index), rhoVy(index), rhoVz(index));
         Vx(index)        = x;
@@ -82,13 +82,13 @@ private:
                              VecField const& B1, Field const& Etot1, Field& P,
                              MeshIndex<Field::dimension> index)
     {
-        auto const& rhoVx = rhoV(Component::X);
-        auto const& rhoVy = rhoV(Component::Y);
-        auto const& rhoVz = rhoV(Component::Z);
+        auto const& rhoVx = rhoV[Component::X];
+        auto const& rhoVy = rhoV[Component::Y];
+        auto const& rhoVz = rhoV[Component::Z];
 
-        auto const& B1x = B1(Component::X);
-        auto const& B1y = B1(Component::Y);
-        auto const& B1z = B1(Component::Z);
+        auto const& B1x = B1[Component::X];
+        auto const& B1y = B1[Component::Y];
+        auto const& B1z = B1[Component::Z];
 
         auto const vx = rhoVx(index) / rho(index);
         auto const vy = rhoVy(index) / rho(index);

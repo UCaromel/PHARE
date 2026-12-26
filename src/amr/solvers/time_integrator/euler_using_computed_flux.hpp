@@ -26,6 +26,22 @@ public:
                     auto& sources, auto& bc, level_t& level, double const newTime, double const dt)
     {
         FiniteVolumeEuler_t{level, model}(state, statenew, fluxes, dt);
+        finish_(model, state, statenew, E, sources, bc, level, newTime, dt);
+    }
+
+    // with the fluxes A + w B, formed face by face instead of stored
+    void operator()(MHDModel& model, auto& state, auto& statenew, auto& E, auto& A, double const w,
+                    auto& B, auto& sources, auto& bc, level_t& level, double const newTime,
+                    double const dt)
+    {
+        FiniteVolumeEuler_t{level, model}(state, statenew, A, w, B, dt);
+        finish_(model, state, statenew, E, sources, bc, level, newTime, dt);
+    }
+
+private:
+    void finish_(MHDModel& model, auto& state, auto& statenew, auto& E, auto& sources, auto& bc,
+                 level_t& level, double const newTime, double const dt)
+    {
         TimeSetter{level, model, newTime}(state.rho, state.rhoV, state.Etot1);
 
         Faraday_t{level, model}(state.B1, E, statenew.B1, dt);
@@ -39,7 +55,6 @@ public:
         bc.fillStateGhosts(statenew, level, newTime);
     }
 
-private:
     void applySources_(MHDModel& model, auto& statenew, auto& sources, level_t& level,
                        double const dt)
     {

@@ -54,13 +54,13 @@ private:
     static void vToRhoV_(Field const& rho, VecField const& V, VecField& rhoV,
                          MeshIndex<Field::dimension> index)
     {
-        auto const& Vx = V(Component::X);
-        auto const& Vy = V(Component::Y);
-        auto const& Vz = V(Component::Z);
+        auto const& Vx = V[Component::X];
+        auto const& Vy = V[Component::Y];
+        auto const& Vz = V[Component::Z];
 
-        auto& rhoVx = rhoV(Component::X);
-        auto& rhoVy = rhoV(Component::Y);
-        auto& rhoVz = rhoV(Component::Z);
+        auto& rhoVx = rhoV[Component::X];
+        auto& rhoVy = rhoV[Component::Y];
+        auto& rhoVz = rhoV[Component::Z];
 
         auto&& [x, y, z] = vToRhoV(rho(index), Vx(index), Vy(index), Vz(index));
         rhoVx(index)     = x;
@@ -73,13 +73,13 @@ private:
                              VecField const& B1, Field const& P, Field& Etot1,
                              MeshIndex<Field::dimension> index)
     {
-        auto const& Vx = V(Component::X);
-        auto const& Vy = V(Component::Y);
-        auto const& Vz = V(Component::Z);
+        auto const& Vx = V[Component::X];
+        auto const& Vy = V[Component::Y];
+        auto const& Vz = V[Component::Z];
 
-        auto const& B1x = B1(Component::X);
-        auto const& B1y = B1(Component::Y);
-        auto const& B1z = B1(Component::Z);
+        auto const& B1x = B1[Component::X];
+        auto const& B1y = B1[Component::Y];
+        auto const& B1z = B1[Component::Z];
 
         auto const b1x = GridLayout::template project<Scalar::Bx, Scalar::rho>(B1x, index);
         auto const b1y = GridLayout::template project<Scalar::By, Scalar::rho>(B1y, index);
