@@ -419,6 +419,14 @@ namespace amr
             stateGhostsRefiners_.fillByKey(state.B1.name(), levelNumber, fillTime);
         }
 
+        // The ghosts of a state changed at a regrid. Those of a level made in this regrid pass are
+        // filled by onHierarchyChanged, once its schedules are built.
+        void refillStateGhostsAtRegrid(MHDStateT& state, level_t const& level, double const time)
+        {
+            if (!pendingGhostRefills_.contains(level.getLevelNumber()))
+                fillStateGhosts(state, level, time);
+        }
+
         void fillElectricGhosts(VecFieldT& E, level_t const& level, double const fillTime)
         {
             setNaNsOnVecfieldGhosts(E, level);

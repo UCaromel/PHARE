@@ -540,6 +540,180 @@ TEST(MHDHybridMessenger, RegridKeepsTheParticlesOfTheCellsTheLevelHad)
 }
 
 
+// mass, momentum and ion energy per cell of level 0, from the particles of level 1 or from the MHD
+// state; the cells level 1 covers. The same on every rank.
+struct Cells
+{
+    static int constexpr n = 32;
+    using Values           = std::array<double, 5>;
+
+    std::vector<Values> ofParticles = std::vector<Values>(n * n);
+    std::vector<Values> ofMHD       = std::vector<Values>(n * n);
+    std::vector<double> covered     = std::vector<double>(n * n);
+    std::vector<double> state = std::vector<double>(n * n * 8); // the MHD state itself, B1 last
+    int nbrPatches            = 0;
+};
+
+Cells cellsOf(CoupledSimulator& sim)
+{
+    double constexpr gamma = 5. / 3., Te = 0.1; // of the job; one charge per unit mass
+    auto& mhd = *sim.getMHDModel();
+    auto& hyb = *sim.getHybridModel();
+    Cells cells;
+    auto const index = [](int const i, int const j) { return i * Cells::n + j; };
+
+    for (auto& patch :
+         hyb.resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(1), hyb.state.ions))
+    {
+        auto const layout = PHARE::amr::layoutFromPatch<HybridLayout>(*patch);
+        layout.amr_lcl_idx(layout.AMRBox(), [&](auto const& cell, auto const&) {
+            cells.covered[index(cell[0] / 2, cell[1] / 2)] = 1;
+        });
+        for (auto const& pop : hyb.state.ions)
+            for (auto const& particle : pop.domainParticles())
+            {
+                auto& cell = cells.ofParticles[index(particle.iCell[0] / 2, particle.iCell[1] / 2)];
+                auto const& v     = particle.v;
+                double const mass = pop.mass() * particle.weight * layout.cellVolume();
+                cell[0] += mass;
+                for (std::size_t c = 0; c < 3; ++c)
+                    cell[1 + c] += mass * v[c];
+                cell[4] += 0.5 * mass * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            }
+    }
+
+    auto& s = mhd.state;
+    for (auto& patch : mhd.resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(0), s.rho,
+                                                       s.rhoV, s.Etot1, s.B1))
+    {
+        using MQ          = PHARE::core::MHDQuantity::Scalar;
+        auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
+        layout.domain_amr_lcl_idx(s.rho, [&](auto const& amr, auto const& lcl) {
+            auto const i = lcl.template as<std::size_t>();
+            std::array<double, 3> const B{
+                MHDLayout::project<MQ::Bx, MQ::rho>(s.B1(components[0]), i),
+                MHDLayout::project<MQ::By, MQ::rho>(s.B1(components[1]), i),
+                MHDLayout::project<MQ::Bz, MQ::rho>(s.B1(components[2]), i)};
+            double const others
+                = 0.5 * (B[0] * B[0] + B[1] * B[1] + B[2] * B[2]) + Te * s.rho(lcl) / (gamma - 1.);
+            auto const at = index(amr[0], amr[1]);
+            std::array<double, 8> const state{s.rho(lcl),
+                                              s.rhoV(components[0])(lcl),
+                                              s.rhoV(components[1])(lcl),
+                                              s.rhoV(components[2])(lcl),
+                                              s.Etot1(lcl),
+                                              B[0],
+                                              B[1],
+                                              B[2]};
+            std::copy(state.begin(), state.end(), cells.state.begin() + 8 * at);
+            for (std::size_t q = 0; q < 5; ++q)
+                cells.ofMHD[at][q] = (state[q] - (q == 4 ? others : 0.)) * layout.cellVolume();
+        });
+    }
+
+    auto const sum = [](double* data, std::size_t const size) {
+        MPI_Allreduce(MPI_IN_PLACE, data, static_cast<int>(size), MPI_DOUBLE, MPI_SUM,
+                      MPI_COMM_WORLD);
+    };
+    sum(cells.ofParticles.front().data(), 5 * cells.ofParticles.size());
+    sum(cells.ofMHD.front().data(), 5 * cells.ofMHD.size());
+    sum(cells.covered.data(), cells.covered.size());
+    sum(cells.state.data(), cells.state.size());
+    cells.nbrPatches = sim.hierarchy->getPatchLevel(1)->getGlobalNumberOfPatches();
+    return cells;
+}
+
+// Bz of level 0 with one bump, centred on (x0, y0), then a regrid: level 1 moves there
+void moveLevel1To(CoupledSimulator& sim, double const x0, double const y0)
+{
+    auto& model = *sim.getMHDModel();
+    auto& B     = model.state.B1;
+    for (auto& patch : model.resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(0), B))
+    {
+        auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
+        double const dx = layout.meshSize()[0], dy = layout.meshSize()[1];
+        layout.ghost_amr_lcl_idx(B(components[2]), [&](auto const& amr, auto const& lcl) {
+            double const x        = std::remainder((amr[0] + .5) * dx - x0, 16.);
+            double const y        = std::remainder((amr[1] + .5) * dy - y0, 16.);
+            double const r        = 1 - (x * x + y * y) / (1.5 * 1.5);
+            B(components[2])(lcl) = r > 0 ? 0.6 * r * r * r : 0.;
+        });
+    }
+    std::vector<int> const tagBuffer(sim.hierarchy->getMaxNumberOfLevels(), 1);
+    sim.integrator_->griddingAlgorithm()->regridAllFinerLevels(0, tagBuffer, 0, sim.currentTime());
+}
+
+
+// The cells that stop being hybrid take the mass, momentum and energy of the particles they lose:
+// all of level 1 leaves; a part of it does, a block with a concave corner; it crosses the periodic
+// border. In one patch and in several. B1 and the other cells do not change.
+TEST(MHDHybridMessenger, CellsThatStopBeingHybridKeepTheMassMomentumAndEnergyOfTheirParticles)
+{
+    external_field_deck::JobDict const job{"job"};
+
+    for (int const largest : {32, 8})
+        for (auto const& [x0, y0] : {std::pair{12., 12.}, {5.2, 5.2}, {15.6, 4.4}})
+        {
+            PHARE::initializer::PHAREDictHandler::INSTANCE()
+                .dict()["simulation"]["AMR"]["largest_patch_size"]
+                = std::vector<int>{largest, largest};
+            CoupledSimulator sim;
+            moveLevel1To(sim, x0, y0);
+            sim.advance();
+
+            // Bz changes first: only the regrid is between `before` and `after`
+            auto const target = std::pair{x0 > 8 ? 4. : x0 + 1.6, y0 > 8 ? 4. : y0 + 1.1};
+            Cells before;
+            {
+                auto& model = *sim.getMHDModel();
+                auto& B     = model.state.B1;
+                for (auto& patch :
+                     model.resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(0), B))
+                    std::fill(B(components[2]).data(),
+                              B(components[2]).data() + B(components[2]).size(), 0.);
+                before = cellsOf(sim);
+            }
+            moveLevel1To(sim, target.first, target.second);
+            auto const after = cellsOf(sim);
+
+            Cells::Values error{}, scale{}, smoothed{};
+            int leaving = 0, staying = 0;
+            for (std::size_t i = 0; i < before.covered.size(); ++i)
+            {
+                bool const was = before.covered[i] > 0, is = after.covered[i] > 0;
+                staying += was and is;
+                if (was and !is)
+                {
+                    ++leaving;
+                    for (std::size_t q = 0; q < 5; ++q)
+                    {
+                        // the bump of Bz is in the total energy of neither state read here
+                        error[q] += after.ofMHD[i][q] - before.ofParticles[i][q];
+                        smoothed[q] += before.ofMHD[i][q] - before.ofParticles[i][q];
+                        scale[q] += std::abs(before.ofParticles[i][q]);
+                    }
+                }
+                else
+                    for (std::size_t q = 0; q < 5; ++q)
+                        EXPECT_EQ(after.state[8 * i + q], before.state[8 * i + q]);
+                for (std::size_t q = 5; q < 7; ++q)
+                    EXPECT_EQ(after.state[8 * i + q], before.state[8 * i + q]);
+            }
+            auto const label = "patches of at most " + std::to_string(largest) + ", "
+                               + std::to_string(before.nbrPatches) + " of them, "
+                               + std::to_string(leaving) + " cells leave, "
+                               + std::to_string(staying) + " stay";
+            std::cout << label << ": mass " << error[0] / scale[0] << " (smoothed "
+                      << smoothed[0] / scale[0] << "), energy " << error[4] / scale[4] << "\n";
+            EXPECT_GT(leaving, 0) << label;
+            for (std::size_t q = 0; q < 5; ++q)
+                EXPECT_LT(std::abs(error[q]), 1e-13 * std::max(scale[q], scale[0])) << label << q;
+            // the values of the synchronization would not do
+            EXPECT_GT(std::abs(smoothed[0]), 1e-8 * scale[0]) << label;
+        }
+}
+
+
 // each model computes the external field on its own levels: on the cells new to level 1, which were
 // on the MHD level only, the hybrid one is there too, and is that of the mesh of level 1
 TEST(MHDHybridMessenger, RegridGivesTheNewCellsTheExternalFieldOfTheirLevel)

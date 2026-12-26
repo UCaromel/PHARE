@@ -312,6 +312,9 @@ For how the patches are shared between processes, see :doc:`load_balancing`.
 To see what was tagged, write the ``"tags"`` quantity with the diagnostics
 (:doc:`diagnostics`: ``ph.MetaDiagnostics(quantity="tags", write_timestamps=...)``).
 
+In a run with both models, a hybrid level that moves keeps the mass, not exactly the momentum and
+energy: see :ref:`cells-that-stop-being-hybrid`.
+
 For the theory, see :doc:`/numerics/amr`.
 
 
