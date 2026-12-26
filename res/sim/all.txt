@@ -31,6 +31,9 @@
 3,3,6
 3,3,12
 3,3,27
+# --- fully kinetic builds (dim,interp,nbRefinedPart,FK), order 1 only ---
+1,1,2,FK
+2,1,4,FK
 # --- MHD-only builds (dim,reconstruction,limiter,riemann) ---
 # hall is a runtime option: each line serves Hall and non-Hall runs
 # --- one line per single-run functional test ---

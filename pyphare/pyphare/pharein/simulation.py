@@ -6,7 +6,7 @@ import numpy as np
 from ..core import box as boxm
 from ..core import phare_utilities
 from ..core.box import Box
-from . import boundary, global_vars, timestepper
+from . import boundary, fully_kinetic, global_vars, timestepper
 from .tagging import resolve_tagging
 
 # ------------------------------------------------------------------------------
@@ -169,7 +169,8 @@ def check_interp_order(**kwargs):
     interp_order = kwargs.get("interp_order")
 
     if interp_order is None:
-        return 1 if "HybridModel" in model_options else no_hybrid_interp_order
+        particle_models = {"HybridModel", "FullyKineticModel"}
+        return 1 if particle_models & set(model_options) else no_hybrid_interp_order
 
     if interp_order not in valid_interp_orders:
         raise ValueError(
@@ -636,7 +637,7 @@ def check_max_mhd_level(**kwargs):
 def check_model_options(**kwargs):
     model_options = phare_utilities.listify(kwargs.get("model_options", "HybridModel"))
 
-    valid_options = {"MHDModel", "HybridModel"}
+    valid_options = {"MHDModel", "HybridModel", "FullyKineticModel"}
 
     if not set(model_options).issubset(valid_options):
         raise ValueError(
@@ -649,7 +650,51 @@ def check_model_options(**kwargs):
     if "MHDModel" in model_options and not kwargs["mhd_timestepper"]:
         raise ValueError("Error: MHDModel requires a non-empty mhd_timestepper")
 
+    if "FullyKineticModel" in model_options:
+        if len(model_options) != 1:
+            raise ValueError(
+                "Error: FullyKineticModel cannot be combined with another model"
+            )
+        if not hybrid_is_active(kwargs["interp_order"]):
+            raise ValueError("Error: FullyKineticModel requires an interp_order")
+
     return model_options
+
+
+def check_c_over_va(**kwargs):
+    """speed of light over the Alfven speed, the only new parameter of FullyKineticModel"""
+    model_options = phare_utilities.listify(kwargs.get("model_options", "HybridModel"))
+    c_over_va = kwargs.get("c_over_va")
+
+    if "FullyKineticModel" not in model_options:
+        if c_over_va is not None:
+            raise ValueError("Error: c_over_va is only used by FullyKineticModel")
+        return None
+
+    if c_over_va is None or c_over_va <= 0:
+        raise ValueError("Error: FullyKineticModel requires c_over_va > 0")
+    return float(c_over_va)
+
+
+def check_current_filter_passes(**kwargs):
+    """binomial filter passes on the fully kinetic current, 0 (no filter) by default"""
+    model_options = phare_utilities.listify(kwargs.get("model_options", "HybridModel"))
+    passes = kwargs.get("current_filter_passes")
+
+    if "FullyKineticModel" not in model_options:
+        if passes is not None:
+            raise ValueError(
+                "Error: current_filter_passes is only used by FullyKineticModel"
+            )
+        return None
+
+    if passes is None:
+        return 0
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 0:
+        raise ValueError(
+            f"Error: current_filter_passes must be an integer >= 0, got {passes!r}"
+        )
+    return passes
 
 
 def check_mhd_constants(**kwargs):
@@ -738,6 +783,8 @@ def checker(func):
             "riemann",
             "mhd_timestepper",
             "refinement_order",
+            "c_over_va",
+            "current_filter_passes",
         ]
 
         kwargs = deepcopy(kwargs_in)  # local copy - dictionaries are weird
@@ -841,6 +888,10 @@ def checker(func):
         kwargs["mhd_timestepper"] = mhd_timestepper
 
         kwargs["model_options"] = check_model_options(**kwargs)
+        kwargs["c_over_va"] = check_c_over_va(**kwargs)
+        kwargs["current_filter_passes"] = check_current_filter_passes(**kwargs)
+        if "FullyKineticModel" in kwargs["model_options"]:
+            fully_kinetic.check_fully_kinetic_simulation(**kwargs)
 
         kwargs["refinement_order"] = check_refinement_operator(**kwargs)
 
@@ -1148,6 +1199,20 @@ class Simulation:
           `Simulation` construction time (mirrored on the Python side in `valid_refined_particle_nbr`,
           `pyphare/pharein/simulation.py`). If omitted, the first valid value for the given
           `ndim`/`interp_order` is used as the default.
+
+    **Fully kinetic parameters:**
+
+        These parameters only apply to ``model_options=["FullyKineticModel"]``: every species,
+        electrons included, is a population of particles, and E follows Ampere-Maxwell.
+
+        * **c_over_va** (``float``), mandatory, the speed of light over the Alfven speed
+        * **current_filter_passes** (``int``), default=0 (no filter), passes of the binomial
+          filter (1/4, 1/2, 1/4) applied in every direction to the deposited current, each
+          pass multiplying a mode by prod_d cos^2(k_d dx_d / 2). The filtered current is the
+          one that advances E at every step, including the initial half step back of E at
+          t=0, and the one the diagnostics see. The setup stability check is not changed: the
+          filter only lowers the plasma response at short wavelengths, the check without it
+          stays conservative.
 
     **MHD parameters:**
 

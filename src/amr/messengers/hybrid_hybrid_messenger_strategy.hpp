@@ -103,7 +103,8 @@ namespace amr
         using ElectricFieldCoarsenOp   = VecFieldCoarsenOp<ElectricFieldCoarsener<dimension>>;
 
     public:
-        static inline std::string const stratName    = "HybridModel-HybridModel";
+        static inline std::string const stratName = std::string{HybridModel::model_type_name} + "-"
+                                                    + std::string{HybridModel::model_type_name};
         static constexpr std::size_t rootLevelNumber = 0;
 
 
