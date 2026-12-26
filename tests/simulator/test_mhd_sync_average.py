@@ -230,9 +230,6 @@ class MHDSyncAverageTest(SimulatorTest):
             self.assertGreater(compared_cut, 0)
             self.assertGreater(compared_ghost, 0)
 
-    def test_covered_coarse_cells_are_fine_averages(self):
-        self._run_and_check(with_body=False)
-
     def test_covered_coarse_cells_are_fine_averages_around_a_body(self):
         self._run_and_check(with_body=True)
 

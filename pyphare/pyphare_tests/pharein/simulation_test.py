@@ -1192,6 +1192,26 @@ class TestCoupledSimulation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "of level 1 makes a hybrid level 2 cells"):
             simulation(2)
 
+    def test_the_hybrid_boxes_stay_away_from_the_body(self):
+        """both sides of the check: 3 cells around the box out of the body, or not"""
+        body = dict(name="planet", shape="sphere", radius=2.0, density=1.0, pressure=1.0)
+        kwargs = dict(
+            refinement_boxes={"L0": {"B0": [(4, 14), (15, 25)]}},
+            domain_boundaries=self.faces("xy"),
+            dl=(0.5, 0.5),
+        )
+
+        def simulation(center):
+            return self.simulation(**kwargs, inner_boundary=body | {"center": center})
+
+        # the box and 3 cells around it end at x = 9.5, y = 14.5
+        self.assertEqual(simulation((11.6, 10.0)).inner_boundary.radius, 2.0)
+        simulation((9.5 + 1.5, 14.5 + 1.5))  # the corner is at 2.12
+        for center in ((11.4, 10.0), (9.5 + 1.4, 14.5 + 1.4), (6.0, 10.0)):
+            with self.subTest(center=center):
+                with self.assertRaisesRegex(ValueError, "too close to the inner boundary 'planet'"):
+                    simulation(center)
+
     def test_with_tagging_the_faces_are_checked_when_a_level_is_made(self):
         kwargs = self.kwargs(domain_boundaries=self.faces("xy"))
         del kwargs["refinement_boxes"]
@@ -1759,6 +1779,13 @@ class TestPositivityFloors(unittest.TestCase):
         sim = self.simulation(pressure_floor=1e-6, mass_density_floor=1e-2)
         self.assertEqual(sim.pressure_floor, 1e-6)
         self.assertEqual(sim.mass_density_floor, 1e-2)
+
+    def test_an_inner_boundary_needs_mhd(self):
+        body = dict(
+            name="b", shape="sphere", center=(1.0, 1.0), radius=0.3, density=1.0, pressure=1.0
+        )
+        with self.assertRaisesRegex(ValueError, "inner_boundary needs the MHDModel"):
+            self.simulation(inner_boundary=body)
 
     def test_negative_floor_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "pressure_floor must be"):

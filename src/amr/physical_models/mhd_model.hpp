@@ -56,7 +56,7 @@ public:
     std::shared_ptr<resources_manager_type> resourcesManager;
     std::shared_ptr<boundary_manager_type> boundaryManager;
     double gamma_; //!< heat capacity ratio
-    std::unique_ptr<inner_boundary_manager_type> innerBoundaryManager;
+    std::shared_ptr<inner_boundary_manager_type> innerBoundaryManager; //!< null without a body
     core::PositivityFloors positivityFloors;
 
     // diagnostics buffers

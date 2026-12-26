@@ -35,7 +35,7 @@ def parse_args(argv):
     )
     parser.add_argument("--rotating-field", action="store_true")
     parser.add_argument(
-        "--refinement-limiter", choices=("none", "minmod", "mc_gate"), default="none"
+        "--refinement-limiter", choices=("none", "mc_gate"), default="none"
     )
     args, _ = parser.parse_known_args(argv)
     args.external_field = args.external_field or args.levels > 1 or args.field_aligned

@@ -51,11 +51,11 @@ public:
             delta[d]                   = normalizedPos - iCell[d];
         }
 
-        this->template indexAndWeights_<QtyCentering, QtyCentering::dual>(layout, iCell, delta);
-        this->template indexAndWeights_<QtyCentering, QtyCentering::primal>(layout, iCell, delta);
+        indexAndWeights_<QtyCentering::dual>(layout, iCell, delta);
+        indexAndWeights_<QtyCentering::primal>(layout, iCell, delta);
 
         auto const indexWeights
-            = std::forward_as_tuple(this->dual_startIndex_, this->dual_weights_,
+            = std::forward_as_tuple(dual_startIndex_, dual_weights_,
                                     this->primal_startIndex_, this->primal_weights_);
 
         return this->meshToParticle_.template operator()<GridLayout, quantity>(field, indexWeights);
@@ -78,16 +78,16 @@ public:
             delta[d]                   = normalizedPos - iCell[d];
         }
 
-        this->template indexAndWeights_<QtyCentering, QtyCentering::dual>(layout, iCell, delta);
-        this->template indexAndWeights_<QtyCentering, QtyCentering::primal>(layout, iCell, delta);
+        indexAndWeights_<QtyCentering::dual>(layout, iCell, delta);
+        indexAndWeights_<QtyCentering::primal>(layout, iCell, delta);
 
         auto startFor = [&](std::size_t d) -> std::uint32_t {
             return centering[d] == QtyCentering::primal ? this->primal_startIndex_[d]
-                                                        : this->dual_startIndex_[d];
+                                                        : dual_startIndex_[d];
         };
         auto weightsFor = [&](std::size_t d) -> auto const& {
             return centering[d] == QtyCentering::primal ? this->primal_weights_[d]
-                                                        : this->dual_weights_[d];
+                                                        : dual_weights_[d];
         };
 
         if constexpr (dim == 1)
@@ -127,6 +127,33 @@ public:
             return fieldAtPoint;
         }
     }
+
+private:
+    // The Interpolator gathers a dual quantity from averaged primal weights, to exchange the right
+    // energy with the particles. A field read at a point takes the weights of its own centering.
+    template<auto centering>
+    void indexAndWeights_(auto const& layout, Point<int, dim> const& iCell,
+                          std::array<double, dim> const& delta)
+    {
+        if constexpr (centering == QtyCentering::primal)
+            this->primalIndexAndWeights_(layout, iCell, delta);
+        else
+        {
+            auto const local = layout.AMRToLocal(iCell);
+            for (std::size_t d = 0; d < dim; ++d)
+            {
+                auto const shift
+                    = Base::template computeStartLeftShift<QtyCentering, centering>(delta[d]);
+                dual_startIndex_[d] = local[d] - shift;
+                this->weightComputer_.computeWeight(
+                    detail::interpolator_relative_position<centering>(delta[d], shift),
+                    dual_weights_[d]);
+            }
+        }
+    }
+
+    typename Base::Starts dual_startIndex_;
+    typename Base::Weights dual_weights_;
 };
 
 } // namespace PHARE::core

@@ -4,6 +4,7 @@
 #include "core/inner_boundary/inner_boundary_defs.hpp"
 #include "core/utilities/point/point.hpp"
 
+#include <cmath>
 #include <limits>
 
 namespace PHARE::core
@@ -27,6 +28,19 @@ public:
     InnerBoundaryShape shape() const { return shape_; }
 
     virtual double signedDistance(point_type const& point) const = 0;
+
+    virtual double signedDistanceToBox(point_type const& lower, point_type const& upper) const
+    {
+        point_type centre{};
+        double halfDiagonalSquared = 0.;
+        for (std::size_t i = 0; i < dim; ++i)
+        {
+            centre[i]         = 0.5 * (lower[i] + upper[i]);
+            double const half = 0.5 * (upper[i] - lower[i]);
+            halfDiagonalSquared += half * half;
+        }
+        return signedDistance(centre) - std::sqrt(halfDiagonalSquared);
+    }
 
     virtual point_type normal(point_type const& point) const = 0;
 

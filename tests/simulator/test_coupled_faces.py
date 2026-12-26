@@ -7,12 +7,14 @@
 #   at interpolation order 2): the messenger stops the run, on boxes that pharein did not see
 #   and when a tagged level moves towards a face;
 # - in the field of a dipole, with faces in every direction, a plasma at rest between open faces
-#   stays at rest, and a run with a wind entering at the lower x face stays finite.
+#   stays at rest, and a run with a wind entering at the lower x face stays finite;
+# - the MHD level may hold a body, 3 cells of level 0 or more away from level 1.
 # A refused run has its own process, a failed initialization leaves the hierarchy unusable.
 
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
@@ -89,6 +91,29 @@ def run_boxes(l0_box, l1_box=None, **kwargs):
         boxes["L1"] = [Box(*l1_box)]
     sim = config(open_faces, ppc=10, refinement_boxes=far, **kwargs)
     sim.refinement_boxes = boxes
+    Simulator(sim).run()
+
+
+def body_at(x):
+    return {
+        "name": "planet",
+        "shape": "sphere",
+        "center": (x, 6.0),
+        "radius": 2.0,
+        "density": 1.0,
+        "pressure": 1.0,
+    }
+
+
+def run_next_to_a_body(x):
+    """level 1 and the 3 cells around it end at x = 9.5; pharein sees another body"""
+    sim = config(
+        open_faces,
+        ppc=10,
+        inner_boundary=body_at(12.0),
+        refinement_boxes={"L0": {"B0": Box((4, 8), (15, 15))}},
+    )
+    sim.inner_boundary = replace(sim.inner_boundary, center=(x, 6.0))
     Simulator(sim).run()
 
 
@@ -197,6 +222,26 @@ class CoupledFacesTest(unittest.TestCase):
 
     def test_a_level_that_moves_to_a_face_is_refused(self):
         self.assertRefused("run_moving_level()", "from the xupper face.*at least 3 cells")
+
+    def test_a_level_made_too_close_to_a_body_is_refused(self):
+        self.assertRuns("run_next_to_a_body(11.6)")
+        self.assertRefused("run_next_to_a_body(11.4)", "too close to the inner boundary planet")
+
+    def test_a_wind_on_a_body_downstream_of_the_hybrid_level(self):
+        """the body stops the wind in the MHD level only: the hybrid level sees the uniform wind,
+        faster than any wave, and the body keeps the plasma out of it"""
+        sim = config(
+            {**open_faces, **wind_faces},
+            time_step_nbr=60,
+            ppc=100,
+            inner_boundary=body_at(12.0),
+            refinement_boxes={"L0": {"B0": Box((4, 8), (15, 15))}},
+        )
+        dw = self.advance(sim, 60)
+        self.assertEqual(dw.getNumberOfLevels(), 2)
+        for quantity in ("rho", "rhoVx", "rhoVy", "Bx", "By", "Bz"):
+            self.assertTrue(np.all(np.isfinite(self.domain_values(dw, quantity))), quantity)
+        self.assertGreater(np.max(self.domain_values(dw, "rho")), 1.2)  # piles up at the body
 
     def test_a_dipole_in_a_box_with_faces_in_every_direction(self):
         """a plasma at rest between open faces; a wind entering at the lower x face, which the

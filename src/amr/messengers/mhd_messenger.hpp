@@ -420,15 +420,49 @@ namespace amr
             patchGhostRefluxedSchedules_.at(levelNumber)->fillData(time);
         }
 
+        /**
+         * @brief The redone step filled every ghost of the level: without a body nothing is left
+         * to do. Next to a body, the covered cells keep a state of their own, evolved with
+         * other fluxes than the finer level's: they take the average of the finer cells that
+         * are not inside the body, and the body's own cells follow.
+         *
+         * A finer level of the hybrid model has no MHD state to average. Its messenger has
+         * already written the covered cells and refilled the ghosts (synchronize): only the
+         * body's cells are left to do.
+         */
         void postSynchronize(IPhysicalModel& model, level_t& coarseLevel,
                              double const time) override
         {
-            auto& mhdModel              = dynamic_cast<MHDModel&>(model);
+            auto& mhdModel = dynamic_cast<MHDModel&>(model);
+            if (!mhdModel.hasInnerBoundary())
+                return;
+
+            // only the MHD levels are registered here
+            if (sameLevelBuiltOn_.contains(coarseLevel.getLevelNumber() + 1))
+            {
+                averageFinerState_(mhdModel, coarseLevel);
+                fillStateGhosts(mhdModel.state, coarseLevel, time);
+            }
+
+            auto& state     = mhdModel.state;
+            auto& ibm       = *mhdModel.innerBoundaryManager;
+            auto const& ext = mhdModel.externalFieldManager.state();
+            for (auto& patch : resourcesManager_->enumerate(coarseLevel, state, ibm,
+                                                            mhdModel.externalFieldManager.state()))
+                ibm.applyToMoments(layoutFromPatch<GridLayoutT>(*patch),
+                                   core::InnerBCContext<MHDStateT>{
+                                       state, state, time, 0.,
+                                       ext.isEnabled() ? &ext.B0() : nullptr});
+            exchangeInnerBoundaryMoments(mhdModel, state, coarseLevel, time);
+        }
+
+        void averageFinerState_(MHDModel& mhdModel, level_t& coarseLevel)
+        {
+            auto& ibm                   = *mhdModel.innerBoundaryManager;
             auto& state                 = mhdModel.state;
             auto& rm                    = *resourcesManager_;
             auto const fineNumber       = coarseLevel.getLevelNumber() + 1;
             auto& fineLevel             = *hierarchy_->getPatchLevel(fineNumber);
-            bool const hasBody          = mhdModel.hasInnerBoundary();
             double constexpr notCovered = -1.;
 
             for (auto& patch :
@@ -442,25 +476,20 @@ namespace amr
                                       [&](auto&... args) { syncActive_(args...) = 1.; });
             }
 
-            if (hasBody)
+            for (auto& patch :
+                 rm.enumerate(fineLevel, syncRho_, syncRhoV_, syncEtot1_, syncActive_, ibm))
             {
-                auto& ibm = *mhdModel.innerBoundaryManager;
-                for (auto& patch :
-                     rm.enumerate(fineLevel, syncRho_, syncRhoV_, syncEtot1_, syncActive_, ibm))
-                {
-                    auto const layout      = layoutFromPatch<GridLayoutT>(*patch);
-                    auto const& cellStatus = ibm.getMeshData().cellStatusField();
-                    layout.evalOnGhostBox(syncActive_, [&](auto&... args) {
-                        if (cellStatus(args...) != core::toDouble(core::ElemStatus::Inactive))
-                            return;
-                        syncActive_(args...) = 0.;
-                        syncRho_(args...)    = 0.;
-                        syncEtot1_(args...)  = 0.;
-                        for (auto const c :
-                             {core::Component::X, core::Component::Y, core::Component::Z})
-                            syncRhoV_(c)(args...) = 0.;
-                    });
-                }
+                auto const layout      = layoutFromPatch<GridLayoutT>(*patch);
+                auto const& cellStatus = ibm.getMeshData().cellStatusField();
+                layout.evalOnGhostBox(syncActive_, [&](auto&... args) {
+                    if (cellStatus(args...) != core::toDouble(core::ElemStatus::Inactive))
+                        return;
+                    syncActive_(args...) = 0.;
+                    syncRho_(args...)    = 0.;
+                    syncEtot1_(args...)  = 0.;
+                    for (auto const c : {core::Component::X, core::Component::Y, core::Component::Z})
+                        syncRhoV_(c)(args...) = 0.;
+                });
             }
 
             for (auto& patch : rm.enumerate(coarseLevel, syncActive_))
@@ -487,43 +516,19 @@ namespace amr
                 });
             };
 
-            if (hasBody)
+            for (auto& patch : rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_,
+                                            syncActive_, ibm))
             {
-                auto& ibm = *mhdModel.innerBoundaryManager;
-                for (auto& patch : rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_,
-                                                syncActive_, ibm))
-                {
-                    auto const& cellStatus = ibm.getMeshData().cellStatusField();
-                    copyCovered(layoutFromPatch<GridLayoutT>(*patch),
-                                [&](auto const& idx) { return isEvolved_(cellStatus(idx)); });
-                }
+                auto const& cellStatus = ibm.getMeshData().cellStatusField();
+                copyCovered(layoutFromPatch<GridLayoutT>(*patch),
+                            [&](auto const& idx) { return isEvolved_(cellStatus(idx)); });
             }
-            else
-                for (auto& patch :
-                     rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_, syncActive_))
-                    copyCovered(layoutFromPatch<GridLayoutT>(*patch),
-                                [](auto const&) { return true; });
 
             if (mhdModel.positivityFloors.any())
                 for (auto& patch : rm.enumerate(coarseLevel, state))
                     core::ToPrimitiveConverter<GridLayoutT>{layoutFromPatch<GridLayoutT>(*patch)}(
                         mhdModel.gamma_, state.rho, state.rhoV, state.B1, state.Etot1, state.V,
                         state.P, mhdModel.positivityFloors);
-
-            fillStateGhosts(state, coarseLevel, time);
-
-            if (hasBody)
-            {
-                auto& ibm       = *mhdModel.innerBoundaryManager;
-                auto const& ext = mhdModel.externalFieldManager.state();
-                for (auto& patch :
-                     rm.enumerate(coarseLevel, state, ibm, mhdModel.externalFieldManager.state()))
-                    ibm.applyToMoments(
-                        layoutFromPatch<GridLayoutT>(*patch),
-                        core::InnerBCContext<MHDStateT>{state, state, time, 0.,
-                                                        ext.isEnabled() ? &ext.B0() : nullptr});
-                exchangeInnerBoundaryMoments(mhdModel, state, coarseLevel, time);
-            }
         }
 
         void postInnerBoundarySetup(IPhysicalModel& model, level_t& level,

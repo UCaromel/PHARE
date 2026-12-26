@@ -3,6 +3,7 @@
 
 #include "core/inner_boundary/inner_boundary_geometry.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -28,6 +29,18 @@ public:
     double signedDistance(point_type const& point) const override
     {
         return distance_(point, center_) - radius_;
+    }
+
+    double signedDistanceToBox(point_type const& lower, point_type const& upper) const override
+    {
+        double squared = 0.;
+        for (std::size_t i = 0; i < dim; ++i)
+        {
+            double const clamped = std::min(std::max(center_[i], lower[i]), upper[i]);
+            double const d       = clamped - center_[i];
+            squared += d * d;
+        }
+        return std::sqrt(squared) - radius_;
     }
 
     point_type normal(point_type const& point) const override

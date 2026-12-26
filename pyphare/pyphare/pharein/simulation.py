@@ -831,6 +831,8 @@ def check_coupled_run(**kwargs):
 
     if kwargs["refinement"] == "boxes":
         check_hybrid_boxes_away_from_faces(ghosts, **kwargs)
+        if kwargs["inner_boundary"] is not None:
+            check_hybrid_boxes_away_from_body(ghosts, **kwargs)
 
 
 def check_coupled_face_types(domain_boundaries):
@@ -877,6 +879,30 @@ def check_hybrid_boxes_away_from_faces(ghosts, **kwargs):
                     f"{distances[side]} cells away from the {'xyz'[d]}{side} face, which only "
                     f"the MHD levels can touch: it must stay at least {asked} cells away"
                 )
+
+
+def check_hybrid_boxes_away_from_body(ghosts, **kwargs):
+    """The body is a boundary condition of the MHD levels only: the cells of the last MHD level
+    that a hybrid level reads must be out of it. As MHDHybridMessengerStrategy::throwIfNearBody_
+    in C++, which checks every level made."""
+    body = kwargs["inner_boundary"]
+    level = kwargs["max_mhd_level"] - 1
+    several_hybrid_levels = kwargs["max_nbr_levels"] > level + 2
+    asked = hybrid_cells_from_faces(
+        ghosts, kwargs["interp_order"], several_hybrid_levels
+    )
+    dl = np.asarray(kwargs["dl"]) / kwargs["refinement_ratio"] ** level
+    center = np.asarray(body.center)
+    for box in as_list_per_level(kwargs["refinement_boxes"])[f"L{level}"]:
+        lower = (np.asarray(box.lower) - asked) * dl
+        upper = (np.asarray(box.upper) + 1 + asked) * dl
+        nearest = np.clip(center, lower, upper)
+        if np.linalg.norm(nearest - center) <= body.radius:
+            raise ValueError(
+                f"Error: Box({box}) of level {level} makes a hybrid level too close to the "
+                f"inner boundary {body.name!r}, which only the MHD levels can touch: the "
+                f"{asked} cells around it must be out of the body"
+            )
 
 
 coupled_boundary_fluxes = ["moments", "crossings_mass", "crossings"]
@@ -1098,6 +1124,10 @@ def checker(func):
         boundary.check_function_winds_enter(kwargs["domain_boundaries"], cells, dl)
 
         kwargs["inner_boundary"] = resolve_inner_boundary(ndim, **kwargs)
+        if kwargs["inner_boundary"] is not None and "MHDModel" not in (
+            phare_utilities.listify(kwargs.get("model_options", "HybridModel"))
+        ):
+            raise ValueError("Error: inner_boundary needs the MHDModel")
         for floor in ("pressure_floor", "mass_density_floor"):
             kwargs[floor] = check_positivity_floor(floor, **kwargs)
 

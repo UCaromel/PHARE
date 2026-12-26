@@ -42,6 +42,7 @@
 
 #include "mpi/mpi_utils.hpp"
 
+#include <SAMRAI/geom/CartesianGridGeometry.h>
 #include <SAMRAI/tbox/Database.h>
 #include <SAMRAI/tbox/Serializable.h>
 #include <SAMRAI/xfer/CoarsenAlgorithm.h>
@@ -334,6 +335,7 @@ namespace amr
             , mhdRM_{mhdModel.resourcesManager}
             , hybRM_{hybridModel.resourcesManager}
             , mhdBoundaryManager_{mhdModel.boundaryManager}
+            , mhdInnerBoundary_{mhdModel.innerBoundaryManager}
             , hybBoundaryManager_{hybridModel.boundaryManager}
             , firstLevel_{firstLevel}
             , hybridOhm_{config.hybridOhm()}
@@ -452,6 +454,7 @@ namespace amr
         {
             assertFirstLevel_(levelNumber);
             throwIfNearPhysicalFace_(*hierarchy, levelNumber);
+            throwIfNearBody_(*hierarchy, levelNumber);
             hierarchy_ = hierarchy;
             interLevelBuiltOn_.reset();
             removeInterLevelSchedules_(levelNumber);
@@ -1106,6 +1109,49 @@ namespace amr
                         + " face, which only the MHD levels can touch: it must stay at least "
                         + std::to_string(cellsAsked) + " cells away");
                 }
+            }
+        }
+
+        /**
+         * @brief The body is a boundary condition of the MHD levels only: throws if a cell the
+         * first hybrid level reads, itself or for its ghosts, is not entirely out of it. Same
+         * distance as for a physical face, and same on every rank.
+         */
+        void throwIfNearBody_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                              int const levelNumber) const
+        {
+            if (!mhdInnerBoundary_)
+                return;
+
+            using point_type  = core::Point<double, dimension>;
+            auto const& body  = mhdInnerBoundary_->getGeometry();
+            auto const& level = *hierarchy.getPatchLevel(levelNumber);
+            auto const& grid  = dynamic_cast<SAMRAI::geom::CartesianGridGeometry const&>(
+                *hierarchy.getGridGeometry());
+            auto const ratio  = level.getRatioToLevelZero();
+            auto const margin = cellsFromPhysicalFaces_(hierarchy)
+                                * static_cast<int>(refinementRatio);
+
+            for (auto const& box : level.getBoxLevel()->getGlobalizedVersion().getGlobalBoxes())
+            {
+                if (box.isPeriodicImage())
+                    continue;
+                point_type lower, upper;
+                for (int d = 0; d < static_cast<int>(dimension); ++d)
+                {
+                    double const dl = grid.getDx()[d] / ratio(d);
+                    lower[d]        = grid.getXLower()[d] + dl * (box.lower(d) - margin);
+                    upper[d]        = grid.getXLower()[d] + dl * (box.upper(d) + 1 + margin);
+                }
+                double const distance = body.signedDistanceToBox(lower, upper);
+                if (distance <= 0.)
+                    throw std::runtime_error(
+                        "MHD-hybrid coupling: level " + std::to_string(levelNumber)
+                        + ", the first hybrid level, comes too close to the inner boundary "
+                        + body.name() + ", which only the MHD levels can touch: the "
+                        + std::to_string(margin / static_cast<int>(refinementRatio))
+                        + " cells of level " + std::to_string(levelNumber - 1)
+                        + " around it must be out of the body");
             }
         }
 
@@ -2034,12 +2080,11 @@ namespace amr
         {
             using S = core::MHDQuantity::Scalar;
             using V = core::MHDQuantity::Vector;
-            return MHDFluxes{{n.rho_fx, S::ScalarFlux_x}, {n.rhoV_fx, V::VecFlux_x},
-                             {n.B_fx, V::VecFlux_x},      {n.Etot_fx, S::ScalarFlux_x},
-                             {n.rho_fy, S::ScalarFlux_y}, {n.rhoV_fy, V::VecFlux_y},
-                             {n.B_fy, V::VecFlux_y},      {n.Etot_fy, S::ScalarFlux_y},
-                             {n.rho_fz, S::ScalarFlux_z}, {n.rhoV_fz, V::VecFlux_z},
-                             {n.B_fz, V::VecFlux_z},      {n.Etot_fz, S::ScalarFlux_z}};
+            return MHDFluxes{{n.rho_fx, S::ScalarFlux_x},  {n.rhoV_fx, V::VecFlux_x},
+                             {n.Etot_fx, S::ScalarFlux_x}, {n.rho_fy, S::ScalarFlux_y},
+                             {n.rhoV_fy, V::VecFlux_y},    {n.Etot_fy, S::ScalarFlux_y},
+                             {n.rho_fz, S::ScalarFlux_z},  {n.rhoV_fz, V::VecFlux_z},
+                             {n.Etot_fz, S::ScalarFlux_z}};
         }
 
         static MHDFluxes fluxViews_(std::string const& prefix)
@@ -2047,15 +2092,12 @@ namespace amr
             core::AllFluxesNames n;
             for (auto [name, flux] : {std::pair{&n.rho_fx, "rho_fx"},
                                       {&n.rhoV_fx, "rhoV_fx"},
-                                      {&n.B_fx, "B_fx"},
                                       {&n.Etot_fx, "Etot_fx"},
                                       {&n.rho_fy, "rho_fy"},
                                       {&n.rhoV_fy, "rhoV_fy"},
-                                      {&n.B_fy, "B_fy"},
                                       {&n.Etot_fy, "Etot_fy"},
                                       {&n.rho_fz, "rho_fz"},
                                       {&n.rhoV_fz, "rhoV_fz"},
-                                      {&n.B_fz, "B_fz"},
                                       {&n.Etot_fz, "Etot_fz"}})
                 *name = prefix + "_" + flux;
             return fluxViews_(n);
@@ -2583,6 +2625,7 @@ namespace amr
         std::shared_ptr<MHDResMan> mhdRM_;
         std::shared_ptr<HybResMan> hybRM_;
         std::shared_ptr<MHDBoundaryMan> mhdBoundaryManager_;
+        std::shared_ptr<typename MHDModel::inner_boundary_manager_type const> mhdInnerBoundary_;
         std::shared_ptr<HybBoundaryMan> hybBoundaryManager_;
         int const firstLevel_;
         core::OhmInfo const hybridOhm_;
