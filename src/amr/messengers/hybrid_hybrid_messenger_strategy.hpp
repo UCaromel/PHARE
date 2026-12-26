@@ -25,6 +25,7 @@
 #include "amr/data/field/refine/composite_field_refiner.hpp"
 #include "amr/data/field/refine/magnetic_composite_refiner.hpp"
 #include "amr/messengers/refinement_config.hpp"
+#include "amr/physical_models/fully_kinetic_model.hpp"
 #include "amr/data/field/coarsening/field_coarsen_operator.hpp"
 #include "amr/data/field/coarsening/default_field_coarsener.hpp"
 #include "amr/data/particles/particles_variable_fill_pattern.hpp"
@@ -79,6 +80,9 @@ namespace amr
 
         static constexpr std::size_t dimension   = GridLayoutT::dimension;
         static constexpr std::size_t interpOrder = GridLayoutT::options.interp_order;
+
+        // the fully kinetic model deposits its current
+        static constexpr bool sumsParticleCurrent = solver::is_fully_kinetic_model_v<HybridModel>;
 
         using InteriorParticleRefineOp = RefinementParams::InteriorParticleRefineOp;
         using CoarseToFineRefineOpOld  = RefinementParams::CoarseToFineRefineOpOld;
@@ -420,6 +424,26 @@ namespace amr
         }
 
 
+        // the same in place sum, on the Yee centered current
+        void fillCurrentBorders(VecFieldT& J, level_t& level, double const fillTime) override
+        {
+            if constexpr (sumsParticleCurrent)
+                for (auto& refiner : currentBorderSumRefiners_)
+                    refiner.fill(level.getLevelNumber(), fillTime);
+            else
+                HybridMessengerStrategy<HybridModel>::fillCurrentBorders(J, level, fillTime);
+        }
+
+        // copies the ghost nodes of J from the patches that own them, after the border sum
+        void fillCurrentGhosts(VecFieldT& J, level_t& level, double const fillTime) override
+        {
+            if constexpr (sumsParticleCurrent)
+                currentGhostsRefiners_.fill(J, level.getLevelNumber(), fillTime);
+            else
+                HybridMessengerStrategy<HybridModel>::fillCurrentGhosts(J, level, fillTime);
+        }
+
+
         /**
          * @brief fillIonPopMomentGhosts works on moment ghost nodes
          *
@@ -698,6 +722,8 @@ namespace amr
                 elecGhostsRefiners_.registerLevel(hierarchy, level);
                 magGhostsRefiners_.registerLevel(hierarchy, level);
                 magMaxRootRefiners_.registerLevel(hierarchy, level);
+                if constexpr (sumsParticleCurrent)
+                    currentGhostsRefiners_.registerLevel(hierarchy, level);
             }
             domainGhostPartRefiners_.registerLevel(hierarchy, level);
 
@@ -707,6 +733,9 @@ namespace amr
                 refiner.registerLevel(hierarchy, level);
 
             for (auto& refiner : popDensityBorderSumRefiners_)
+                refiner.registerLevel(hierarchy, level);
+
+            for (auto& refiner : currentBorderSumRefiners_)
                 refiner.registerLevel(hierarchy, level);
         }
 
@@ -718,6 +747,8 @@ namespace amr
 
             elecGhostsRefiners_.registerLevel(hierarchy, level);
             magGhostsRefiners_.registerLevel(hierarchy, level);
+            if constexpr (sumsParticleCurrent)
+                currentGhostsRefiners_.registerLevel(hierarchy, level);
 
             // refluxing
             auto const& coarseLevel      = hierarchy->getPatchLevel(levelNumber - 1);
@@ -759,6 +790,8 @@ namespace amr
         {
             elecGhostsRefiners_.removeLevel(levelNumber);
             magGhostsRefiners_.removeLevel(levelNumber);
+            if constexpr (sumsParticleCurrent)
+                currentGhostsRefiners_.removeLevel(levelNumber);
             lvlGhostPartNewRefiners_.removeLevel(levelNumber);
             electroSynchronizers_.removeLevel(levelNumber);
             chargeDensitySynchronizers_.removeLevel(levelNumber);
@@ -820,6 +853,15 @@ namespace amr
             elecGhostsRefiners_.addTimeRefiners(info->ghostElectric, info->modelElectric,
                                                 Eold_.name(), EfieldRefineOp_, vecFieldTimeOp_,
                                                 nonOverwriteInteriorTFfillPattern);
+
+            // fully kinetic J (summed on patch borders first): built like the E ghosts, same pool
+            // kind, levels and fill pattern, J being Yee centered like E. Static for now (one
+            // level: ghosts copied from the neighbor patches at the same time); with refinement
+            // it becomes a time refiner between an old and a new J, as E above.
+            if constexpr (sumsParticleCurrent)
+                currentGhostsRefiners_.addStaticRefiners(info->ghostCurrent, EfieldRefineOp_,
+                                                         info->ghostCurrent,
+                                                         nonOverwriteInteriorTFfillPattern);
 
 
             // we need a separate patch strategy for each refiner so that each one can register
@@ -927,6 +969,13 @@ namespace amr
                     .addStaticRefiner(
                         field, nullptr, field,
                         std::make_shared<FieldGhostInterpOverlapFillPattern<GridLayoutT>>());
+
+            if constexpr (sumsParticleCurrent)
+                currentBorderSumRefiners_.emplace_back(resourcesManager_)
+                    .addStaticRefiner(
+                        info->modelCurrent, nullptr, info->modelCurrent,
+                        std::make_shared<
+                            TensorFieldGhostInterpOverlapFillPattern<GridLayoutT, /*rank_=*/1>>());
         }
 
 
@@ -1069,6 +1118,9 @@ namespace amr
         //! += density on ghost box overlap incomplete population moment nodes
         std::vector<FieldGhostSumRefinerPool> popDensityBorderSumRefiners_;
 
+        //! += particle current (fully kinetic only)
+        std::vector<VecFieldGhostSumRefinerPool> currentBorderSumRefiners_;
+
         InitRefinerPool electricInitRefiners_{resourcesManager_};
 
         //! the ion moments of level 0, moved by a rebalance
@@ -1101,6 +1153,9 @@ namespace amr
         GhostRefinerPool magGhostsRefiners_{resourcesManager_};
         // root level only, for the one-time B equalization in fillRootGhosts
         VecFieldGhostMaxRefinerPool magMaxRootRefiners_{resourcesManager_};
+
+        //! fully kinetic only: J ghosts, after the border sum (current filter)
+        GhostRefinerPool currentGhostsRefiners_{resourcesManager_};
 
         // moment ghosts
         // There is no level ghost refiner for the moments: on level ghost nodes they come

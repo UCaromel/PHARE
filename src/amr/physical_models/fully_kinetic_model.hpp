@@ -99,7 +99,8 @@ public:
 
     /**
      * @brief initialize loads the particles of all species and the magnetic field, at t=0.
-     * The electric field starts at zero.
+     * The electric field starts at zero. The level initializer then moves E half a step back and
+     * the particles half a step ahead (solver_fk.hpp).
      */
     void initialize(level_t& level) override
     {
@@ -140,11 +141,15 @@ public:
 
 
     /**
-     * @brief fillMessengerInfo declares the same quantities as the hybrid model.
+     * @brief fillMessengerInfo declares the same quantities as the hybrid model, plus the
+     * particle current, summed on patch borders, and its ghosts (filter).
      */
     void fillMessengerInfo(std::unique_ptr<amr::IMessengerInfo> const& info) const override
     {
-        amr::fillParticleModelMessengerInfo(state, dynamic_cast<amr::HybridMessengerInfo&>(*info));
+        auto& fkInfo = dynamic_cast<amr::HybridMessengerInfo&>(*info);
+        amr::fillParticleModelMessengerInfo(state, fkInfo);
+        fkInfo.modelCurrent = state.J.name();
+        fkInfo.ghostCurrent.emplace_back(state.J.name());
     }
 
 

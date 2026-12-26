@@ -9,7 +9,9 @@
 #include <SAMRAI/hier/PatchHierarchy.h>
 
 
+#include <string>
 #include <utility>
+#include <stdexcept>
 
 
 namespace PHARE
@@ -119,6 +121,21 @@ namespace amr
 
         virtual void fillFluxBorders(IonsT& ions, level_t& level, double const fillTime)    = 0;
         virtual void fillDensityBorders(IonsT& ions, level_t& level, double const fillTime) = 0;
+
+        // fully kinetic only: sum the particle current on patch borders, after each patch
+        // deposited its own particles
+        virtual void fillCurrentBorders(VecFieldT& /*J*/, level_t& /*level*/,
+                                        double const /*fillTime*/)
+        {
+            throw std::runtime_error(stratname_ + " does not sum current borders");
+        }
+
+        virtual void fillCurrentGhosts(VecFieldT& /*J*/, level_t& /*level*/,
+                                       double const /*fillTime*/)
+        {
+            throw std::runtime_error(stratname_ + " does not fill current ghosts");
+        }
+
 
 
         std::string name() const { return stratname_; }
