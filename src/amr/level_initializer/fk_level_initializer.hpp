@@ -1,7 +1,15 @@
 #ifndef PHARE_FK_LEVEL_INITIALIZER_HPP
 #define PHARE_FK_LEVEL_INITIALIZER_HPP
 
+#include "core/numerics/ampere/ampere_maxwell.hpp"
+#include "core/numerics/pusher/half_step_leapfrog.hpp"
+
 #include "amr/messengers/messenger.hpp"
+#include "amr/messengers/hybrid_messenger.hpp"
+#include "amr/resources_manager/amr_utils.hpp"
+#include "amr/solvers/solver_fk.hpp"
+#include "amr/solvers/fk_particles.hpp"
+#include "amr/solvers/solver_field_evolvers.hpp"
 #include "amr/physical_models/physical_model.hpp"
 #include "amr/level_initializer/level_initializer.hpp"
 
@@ -12,33 +20,86 @@
 namespace PHARE::solver
 {
 /**
- * @brief FKLevelInitializer loads the particles and B on the root level of a fully kinetic model,
- * at t=0, with E = 0.
+ * @brief FKLevelInitializer initializes the root level of a fully kinetic model with what the
+ * first step of SolverFK reads. Particles (x^0, v^0) and B^0 are loaded, E^0 = 0, then
+ *  - the particles move half a step ahead, x^{1/2} = x^0 + (dt/2) v^0,
+ *  - E moves half a step back, E^{-1/2} = E^0 - (dt/2) c^2 (curl B^0 - J), J being the current of
+ *    the paths x^{-1/2} -> x^0.
+ * The Gauss residual is then the one of t=0, minus c^2 times the charge density of the particles
+ * loaded. It is zero if the species are loaded at the same positions (init "position_seed" of the
+ * populations).
  */
 template<typename FKModel>
 class FKLevelInitializer : public LevelInitializer<typename FKModel::amr_types>
 {
-    using amr_types       = FKModel::amr_types;
-    using level_ptr       = amr_types::level_ptr;
-    using hierarchy_ptr   = amr_types::hierarchy_ptr;
-    using IPhysicalModelT = IPhysicalModel<amr_types>;
+    using amr_types                 = FKModel::amr_types;
+    using level_ptr                 = amr_types::level_ptr;
+    using hierarchy_ptr             = amr_types::hierarchy_ptr;
+    using IPhysicalModelT           = IPhysicalModel<amr_types>;
+    using Messenger                 = amr::HybridMessenger<FKModel>;
+    using GridLayoutT               = FKModel::gridlayout_type;
+    static constexpr auto dimension = GridLayoutT::dimension;
+
+    double dt_;
 
 public:
     using model_type = FKModel;
 
-    explicit FKLevelInitializer(PHARE::initializer::PHAREDict const& /*dict*/) {}
+    explicit FKLevelInitializer(PHARE::initializer::PHAREDict const& dict)
+        : dt_{dict["time_step"]["value"].template to<double>()}
+    {
+    }
 
     void initialize(hierarchy_ptr const& hierarchy, int levelNumber, level_ptr const& /*oldLevel*/,
                     IPhysicalModelT& model, amr::IMessenger<IPhysicalModelT>& messenger,
                     double initDataTime, bool isRegridding) override
     {
+        PHARE_LOG_SCOPE(1, "FKLevelInitializer::initialize");
+
         if (isRegridding or levelNumber != 0)
             throw std::runtime_error("FKLevelInitializer: only the root level is supported");
 
-        auto& level = amr_types::getLevel(*hierarchy, levelNumber);
-        model.initialize(level);
-        messenger.fillRootGhosts(model, level, initDataTime);
-        messenger.prepareStep(model, level, initDataTime);
+        auto& fkModel     = static_cast<FKModel&>(model);
+        auto& fkMessenger = dynamic_cast<Messenger&>(messenger);
+        auto& rm          = *fkModel.resourcesManager;
+        auto& ions        = fkModel.state.ions;
+        auto& E           = fkModel.state.electromag.E;
+        auto& B           = fkModel.state.electromag.B;
+        auto& J           = fkModel.state.J;
+
+        typename SolverFK<FKModel, amr_types>::Boxings_t boxings;
+        auto& level              = boxings.setup_level(*hierarchy, levelNumber);
+        auto const& patchBoxings = boxings[levelNumber].patches;
+
+        fkModel.initialize(level);
+        fkMessenger.fillRootGhosts(fkModel, level, initDataTime);
+
+        // overlapping patches were each filled over their whole domain,
+        // keep particles only on the patch owning their cell
+        for (auto& patch : rm.enumerate(level, ions))
+            ions.eraseDomainParticlesIn(
+                patchBoxings.at(amr::to_string(patch->getGlobalId())).nonOwnedBoxes);
+
+        auto const halfDt = 0.5 * dt_;
+        moveFKParticles(
+            level, fkModel, fkMessenger, patchBoxings, initDataTime,
+            [&](auto const& patch, auto& pop) {
+                auto const layout = amr::layoutFromPatch<GridLayoutT>(patch);
+                core::HalfStepLeapfrog<dimension>{layout.meshSize(), dt_, maxFKDisplacement}.drift(
+                    pop.domainParticles(), halfDt);
+            });
+        computeFKMoments(level, fkModel, fkMessenger, dt_, initDataTime);
+
+        depositFKCurrent(level, fkModel, fkMessenger, dt_, /*from=*/1., /*to=*/0.5, initDataTime);
+        for (auto& patch : rm.enumerate(level, B, J, E))
+            core::AmpereMaxwell{amr::layoutFromPatch<GridLayoutT>(*patch), fkModel.c2()}(B, J, E,
+                                                                                         -halfDt);
+
+        // E is labelled with its own time
+        TimeSetter{level, fkModel, initDataTime - halfDt}(E);
+        fkMessenger.fillElectricGhosts(E, level, initDataTime - halfDt);
+
+        fkMessenger.prepareStep(fkModel, level, initDataTime);
     }
 };
 
