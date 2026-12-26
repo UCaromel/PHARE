@@ -160,11 +160,13 @@ struct SeededLoader
     // loads every patch of the tiling and returns the particles sorted by cell, in load order
     static CellParticles load(std::vector<Box<int, dim>> const& tiling,
                               std::optional<std::size_t> seed, std::string const& pop = "protons",
-                              int const level = 0, std::uint32_t const ppc = 20)
+                              int const level = 0, std::uint32_t const ppc = 20,
+                              std::optional<std::size_t> positionSeed = {})
     {
         auto const [n, v, vth] = functions();
         MaxwellianParticleInitializer<ParticleArrayT, GridLayoutT> initializer{
-            n, v, vth, ppc, seed, Basis::Cartesian, {nullptr, nullptr, nullptr}, 1e-5, pop};
+            n,    v,   vth, ppc,         seed, Basis::Cartesian, {nullptr, nullptr, nullptr},
+            1e-5, pop, .05, positionSeed};
 
         auto const dl = for_N_make_array<dim>([](auto) { return 0.1; });
         CellParticles cells;
@@ -265,6 +267,28 @@ TEST(PerCellSeed, unseededLoadsDiffer)
     auto const a = Loader1D::load(wholeDomain1D, std::nullopt);
     auto const b = Loader1D::load(wholeDomain1D, std::nullopt);
     EXPECT_NE(a.at({5})[0].delta, b.at({5})[0].delta);
+}
+
+
+TEST(PerCellSeed, samePositionSeedGivesTwoPopulationsTheSamePositionsOnly)
+{
+    auto const box       = std::vector{Box2D{{0, 0}, {9, 9}}};
+    auto const protons   = Loader2D::load(box, 1337, "protons", 0, 20, 7);
+    auto const electrons = Loader2D::load(box, 1338, "electrons", 0, 20, 7);
+    auto const others    = Loader2D::load(box, 1338, "electrons", 0, 20, 8);
+
+    ASSERT_EQ(protons.size(), 100u);
+    for (auto const& [cell, particles] : protons)
+        for (std::size_t i = 0; i < particles.size(); ++i)
+        {
+            EXPECT_EQ(particles[i].delta, electrons.at(cell)[i].delta);
+            EXPECT_NE(particles[i].v, electrons.at(cell)[i].v);
+            EXPECT_NE(particles[i].delta, others.at(cell)[i].delta);
+        }
+
+    EXPECT_NE(protons.at({0, 0})[0].delta, protons.at({0, 1})[0].delta);
+    EXPECT_EQ(protons, Loader2D::load({Box2D{{0, 0}, {3, 9}}, Box2D{{4, 0}, {9, 9}}}, 1337,
+                                      "protons", 0, 20, 7));
 }
 
 

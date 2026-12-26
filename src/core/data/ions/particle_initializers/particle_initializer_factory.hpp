@@ -59,6 +59,13 @@ namespace core
                 if (dict.contains("init") && dict["init"].contains("seed"))
                     seed = dict["init"]["seed"].template to<std::optional<std::size_t>>();
 
+                std::optional<std::size_t> positionSeed;
+                if (dict.contains("init") && dict["init"].contains("position_seed"))
+                    positionSeed
+                        = dict["init"]["position_seed"].template to<std::optional<std::size_t>>();
+
+                double constexpr overAllocFactor = .05;
+
                 std::array<FunctionType, 3> magneticField = {nullptr, nullptr, nullptr};
 
                 if (basisName == "cartesian")
@@ -66,7 +73,7 @@ namespace core
                     return std::make_unique<
                         MaxwellianParticleInitializer<ParticleArray, GridLayout>>(
                         density, v, vth, nbrPartPerCell, seed, Basis::Cartesian, magneticField,
-                        densityCutOff, populationName);
+                        densityCutOff, populationName, overAllocFactor, positionSeed);
                 }
                 else if (basisName == "magnetic")
                 {
@@ -77,7 +84,7 @@ namespace core
                     return std::make_unique<
                         MaxwellianParticleInitializer<ParticleArray, GridLayout>>(
                         density, v, vth, nbrPartPerCell, seed, Basis::Magnetic, magneticField,
-                        densityCutOff, populationName);
+                        densityCutOff, populationName, overAllocFactor, positionSeed);
                 }
             }
             // TODO throw?

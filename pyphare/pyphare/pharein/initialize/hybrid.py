@@ -53,6 +53,10 @@ def _populate_populations(dp, sim):
         dp.add_string(partinit_path + "basis", "cartesian")
         if "init" in d and "seed" in d["init"]:
             dp.add_optional_size_t(partinit_path + "init/seed", d["init"]["seed"])
+        if d.get("init", {}).get("position_seed") is not None:
+            dp.add_optional_size_t(
+                partinit_path + "init/position_seed", d["init"]["position_seed"]
+            )
 
         dp.add_int(partinit_path + "nbr_part_per_cell", d["nbrParticlesPerCell"])
         dp.add_double(partinit_path + "density_cut_off", d["density_cut_off"])

@@ -7,6 +7,7 @@
 #include <string>
 #include <cassert>
 #include <cstdint>
+#include <optional>
 #include <functional>
 #include <stdexcept>
 
@@ -52,6 +53,10 @@ void localMagneticBasis(std::array<double, 3> B, std::array<std::array<double, 3
  * Each cell draws its particles from its own generator, keyed by (seed, population name, level,
  * global AMR cell index), so a seeded load does not depend on the patch tiling, the number of
  * MPI ranks or the load balancing. Without a seed, the key base is drawn from std::random_device.
+ * With a position seed, positions come from a stream of their own, keyed by (position seed, level,
+ * cell) without the population: populations with the same position seed and number of particles per
+ * cell are loaded at the same positions, so opposite charges of equal density cancel exactly.
+ *
  * Seeded values are reproducible for a given standard library only, since the std distributions
  * used to draw positions and velocities are implementation-defined.
  */
@@ -69,7 +74,7 @@ public:
         Basis const basis                                 = Basis::Cartesian,
         std::array<InputFunction, 3> const& magneticField = {nullptr, nullptr, nullptr},
         double const densityCutOff = 1e-5, std::string const& populationName = "",
-        double const over_alloc_factor = .05)
+        double const over_alloc_factor = .05, std::optional<std::size_t> positionSeed = {})
         : density_{density}
         , bulkVelocity_{bulkVelocity}
         , thermalVelocity_{thermalVelocity}
@@ -78,6 +83,7 @@ public:
         , nbrParticlePerCell_{nbrParticlesPerCell}
         , basis_{basis}
         , rngSeed_{seed}
+        , positionSeed_{positionSeed}
         , populationKey_{fnv1a64(populationName)}
         , over_alloc_factor_{over_alloc_factor}
     {
@@ -104,6 +110,9 @@ public:
     }
 
 private:
+    //! stands for the population in the key of the position streams
+    static constexpr std::uint64_t sharedPositionsKey_ = fnv1a64("shared positions");
+
     //! number of cells on the outer layer of the box, where incoming particles first land
     //! a box 2 cells or less wide in some direction has no interior, all its cells count
     NO_DISCARD static std::size_t surface_cell_count_(auto const& box)
@@ -127,6 +136,7 @@ private:
     std::uint32_t nbrParticlePerCell_;
     Basis basis_;
     std::optional<std::size_t> rngSeed_;
+    std::optional<std::size_t> positionSeed_;
     std::uint64_t populationKey_;
     double over_alloc_factor_ = .05;
 };
@@ -222,6 +232,11 @@ void MaxwellianParticleInitializer<ParticleArray, GridLayout>::loadParticles(
         auto const cellWeight = n[flatCellIdx] / nbrParticlePerCell_;
         auto const iCell      = icell(flatCellIdx, ndCellIndices);
         SplitMix64 randGen{cell_key(seed, populationKey_, layout.levelNumber(), iCell)};
+        std::optional<SplitMix64> sharedPositionGen;
+        if (positionSeed_)
+            sharedPositionGen.emplace(
+                cell_key(*positionSeed_, sharedPositionsKey_, layout.levelNumber(), iCell));
+        auto& positionGen = sharedPositionGen ? *sharedPositionGen : randGen;
         ParticleDeltaDistribution<double> deltaDistrib;
         std::array<double, 3> particleVelocity;
         std::array<std::array<double, 3>, 3> basis;
@@ -242,7 +257,7 @@ void MaxwellianParticleInitializer<ParticleArray, GridLayout>::loadParticles(
                 particleVelocity = basisTransform(basis, particleVelocity);
 
             particles.emplace_back(
-                Particle{cellWeight, iCell, deltas(deltaDistrib, randGen), particleVelocity});
+                Particle{cellWeight, iCell, deltas(deltaDistrib, positionGen), particleVelocity});
         }
     }
 }
