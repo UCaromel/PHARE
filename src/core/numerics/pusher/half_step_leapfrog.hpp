@@ -77,13 +77,29 @@ public:
                     "direction", std::to_string(d))("v", std::to_string(particle.v[d]))(
                     "duration", std::to_string(duration))("dx", std::to_string(meshSize_[d]))(
                     "max displacement", std::to_string(maxDisplacement_));
-
-            auto const position = particle.delta[d] + displacement;
-            auto const shift    = std::floor(position);
-            particle.delta[d]   = position - shift;
-            particle.iCell[d] += static_cast<int>(shift);
+            moveBy_(particle, d, displacement);
         }
         return particle;
+    }
+
+
+    // moves particle i by a length per direction, whatever its velocity
+    template<typename Particles>
+    void displace(Particles& particles, std::size_t const i,
+                  std::array<double, 3> const& length) const
+    {
+        auto moved = particles[i];
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            auto const displacement = length[d] / meshSize_[d];
+            if (!(std::abs(displacement) < maxDisplacement_)) // also true for NaN
+                throw DictionaryException{}("ID", "HalfStepLeapfrog::displace")(
+                    "direction", std::to_string(d))("length", std::to_string(length[d]))(
+                    "dx", std::to_string(meshSize_[d]))("max displacement",
+                                                        std::to_string(maxDisplacement_));
+            moveBy_(moved, d, displacement);
+        }
+        store_(particles, i, moved);
     }
 
 
@@ -91,10 +107,25 @@ private:
     template<typename Particles>
     void drift_(Particles& particles, std::size_t const i, double const duration) const
     {
-        auto const moved   = drifted(particles[i], duration);
+        store_(particles, i, drifted(particles[i], duration));
+    }
+
+    template<typename Particles, typename Particle>
+    static void store_(Particles& particles, std::size_t const i, Particle const& moved)
+    {
         particles[i].delta = moved.delta;
         if (moved.iCell != particles[i].iCell)
             particles.change_icell(moved.iCell, i);
+    }
+
+    // displacement in cells
+    template<typename Particle>
+    static void moveBy_(Particle& particle, std::size_t const d, double const displacement)
+    {
+        auto const position = particle.delta[d] + displacement;
+        auto const shift    = std::floor(position);
+        particle.delta[d]   = position - shift;
+        particle.iCell[d] += static_cast<int>(shift);
     }
 
     double dt_;
