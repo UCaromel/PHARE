@@ -1209,7 +1209,8 @@ namespace amr
 
         // The refine operator of the shadow Etot1: without a limiter, that of the other fields.
         // With one, Etot1 is computed by ionPressureStrategy_, made here, and the message of a
-        // spawn that stops names the coarse cells of the stencil without a positive ion pressure.
+        // spawn that stops names the coarse cell, or those of the stencil, without a positive ion
+        // pressure.
         void makeIonPressureStrategy_()
         {
             if (refinementConfig_.limiter.rule() == FieldRefinementLimiter::None)
@@ -1232,12 +1233,19 @@ namespace amr
             spawn_->explainInvalidCellsWith([&strategy = *ionPressureStrategy_](
                                                 patch_t const& coarse, auto const& cell) {
                 std::string causes;
-                strategy.forEachInvalidNeighbour(
-                    coarse, cell, [&](auto const& neighbour, double const rho, auto const& s) {
-                        causes += "; it is refined from a coarse neighbour, "
-                                  + SpawnStrategy::describeInvalidCell(
-                                      coarse.getPatchLevelNumber(), neighbour,
-                                      coarse.getPatchData(strategy.ids().Etot1)->getTime(), rho, s);
+                auto const describe = [&](auto const& coarseCell, double const rho, auto const& s) {
+                    return SpawnStrategy::describeInvalidCell(
+                        coarse.getPatchLevelNumber(), coarseCell,
+                        coarse.getPatchData(strategy.ids().Etot1)->getTime(), rho, s);
+                };
+                strategy.ifInvalidParent(coarse, cell, [&](auto const&... invalid) {
+                    causes += "; it is in a coarse cell no ion can be made from, "
+                              + describe(invalid...);
+                });
+                if (causes.empty())
+                    strategy.forEachInvalidNeighbour(coarse, cell, [&](auto const&... invalid) {
+                        causes
+                            += "; it is refined from a coarse neighbour, " + describe(invalid...);
                     });
                 return causes;
             });

@@ -253,15 +253,6 @@ public:
                                  B1[1], B1[2], Pi + Pe);
     }
 
-    //! stops the run on a coarse cell the first hybrid level cannot be refined from
-    [[noreturn]] void stopOnInvalidCoarseCell(int const level, auto const& cell, double const time,
-                                              double const rho, SpawnCellState const& state) const
-    {
-        stopCoupledRun("MHD-hybrid refinement, coarse cell: "
-                       + describeInvalidCell(level, cell, time, rho, state)
-                       + ", in the MHD state the first hybrid level is refined from");
-    }
-
     //! `explain(coarse, cell)`, added to the message when the run stops on the fine `cell` refined
     //! from the patch `coarse`
     void explainInvalidCellsWith(

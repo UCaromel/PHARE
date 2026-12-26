@@ -14,8 +14,6 @@
 #include <limits>
 #include <memory>
 #include <random>
-#include <stdexcept>
-#include <string>
 
 /*
  * The Etot1 of the fine cells rebuilt from the refined ion pressure Pi = P - Pe
@@ -163,11 +161,7 @@ struct Refinement
 
     void rebuild()
     {
-        Refiner{kernel(), conv}(coarse.view(), fine.view(), fine.Etot1, fine.ghostBox, ratio,
-                                [](Point const& cell, double, auto const&) {
-                                    throw std::runtime_error("coarse " + std::to_string(cell[0])
-                                                             + "," + std::to_string(cell[1]));
-                                });
+        Refiner{kernel(), conv}(coarse.view(), fine.view(), fine.Etot1, fine.ghostBox, ratio);
     }
 
     auto fineCell(int const i, int const j)
@@ -268,29 +262,33 @@ TEST(IonPressureRefiner, WritesTheUnsetValuesOnly)
 }
 
 
-// the coarse cell that holds the fine ones must be valid; a coarse neighbour that is not does not
-// stop the refinement by itself
-TEST(IonPressureRefiner, ReportsTheParentWithoutIonPressureNotTheNeighbours)
+// the fine cells of a coarse cell with Pi <= 0 get no value, even where the limited slope makes Pi
+// positive; a coarse neighbour with Pi <= 0 does not matter by itself
+TEST(IonPressureRefiner, LeavesTheChildrenOfAParentWithoutIonPressureUnset)
 {
-    auto const badAt = [](int const bad) {
-        return Refinement{{.rho = [](int, int) { return 1.; },
-                           .P   = [=](int i, int j) { return i == bad and j == 1 ? 0.1 : 0.53; }},
-                          0.2};
+    auto const stateOf = [](std::array<double, 3> const& Pi) {
+        return Case{.rho = [](int, int) { return 1.; },
+                    .P   = [=](int i, int) { return Pi[i] + 0.2; }};
     };
-    auto parent = badAt(1);
-    try
+    Refinement parent{stateOf({-5., -0.01, 0.9}), /*Te=*/0.2};
+    parent.rebuild();
+    // Pi alone by the same kernel
+    Grid coarsePi{"Pi", Scalar::P, parent.coarse.rho.shape(), NaN};
+    parent.coarse.set(coarsePi, [](int i, int) { return std::array{-5., -0.01, 0.9}[i]; });
+    Grid finePi{"Pi", Scalar::P, parent.fine.rho.shape(), NaN};
+    parent.refine(coarsePi, finePi);
+    for (int j : {2, 3})
     {
-        parent.rebuild();
-        FAIL() << "a coarse cell with Pi < 0 was refined";
-    }
-    catch (std::runtime_error const& e)
-    {
-        EXPECT_EQ(std::string{e.what()}, "coarse 1,1");
+        EXPECT_GT(parent.fine.at(finePi, 3, j), 0.4);
+        for (int i : {2, 3})
+            EXPECT_TRUE(std::isnan(parent.fine.at(parent.fine.Etot1, i, j)));
     }
 
-    auto neighbour = badAt(0);
-    EXPECT_NO_THROW(neighbour.rebuild());
-    EXPECT_GT(neighbour.fineCell(2, 2).Pi, 0);
+    Refinement neighbour{stateOf({-0.1, 0.33, 0.33}), /*Te=*/0.2};
+    neighbour.rebuild();
+    for (int i : {2, 3})
+        for (int j : {2, 3})
+            EXPECT_GT(neighbour.fineCell(i, j).Pi, 0);
 }
 
 
