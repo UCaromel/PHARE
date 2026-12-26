@@ -13,3 +13,10 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
   ${GTEST_LIBS})
 
 add_no_mpi_phare_test(${PROJECT_NAME} ${CMAKE_CURRENT_BINARY_DIR})
+
+
+set(name test-closed-cell-deposit)
+add_executable(${name} test_closed_cell_deposit.cpp)
+target_include_directories(${name} PRIVATE ${GTEST_INCLUDE_DIRS})
+target_link_libraries(${name} PRIVATE phare_core ${GTEST_LIBS})
+add_no_mpi_phare_test(${name} ${CMAKE_CURRENT_BINARY_DIR})

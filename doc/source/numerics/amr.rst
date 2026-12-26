@@ -332,7 +332,7 @@ cell and the cells around it. As long as the ions exist this only makes the MHD 
 When a block of cells loses its ions, what the smoothing carried through the edge of the block
 counts: the ions next to the edge had given a part of their mass to the other side, where it is
 not kept, and the block had received a part of ions that still exist elsewhere. The mass in the
-box changed at each move of the level, up or down at random, by about 1e-4 of the total in the
+box changed at each move of the level, up or down, by about 1e-4 of the total in the
 test runs with 30 ions per cell and population.
 
 **What is done.** When cells leave, their ions are smoothed once more, with the same weights but
@@ -387,15 +387,11 @@ is less smooth: in the cells that leave, the noise of the density was 8 to 11 % 
 to the noise it had: 2.7 % of the density instead of 2.4 %, for example), once, at the moment they
 leave.
 
-**What is still not kept.**
-
-* Momentum and energy where cells *become* hybrid. The ions made there have exactly the mass of
-  the MHD cell, but their velocities are drawn at random, so their momentum and energy are those
-  of the MHD state only on average. The error of one regrid is random, shrinks like one over the
-  square root of the number of ions made, and was as large as or larger than the one described
-  above.
-* A cell that leaves the hybrid level and the MHD level just below it at the same regrid, possible
-  with two MHD levels or more: the coarser level keeps the values it already had.
+**What is still not kept:** the momentum and energy where cells *become* hybrid. The ions made there
+have exactly the mass of the MHD cell, but their velocities are drawn at random, so their momentum
+and energy are those of the MHD state only on average. The error of one regrid is random, shrinks
+like one over the square root of the number of ions made, and was as large as or larger than the
+one described above.
 
 
 Fields at level boundaries
