@@ -191,8 +191,10 @@ class EcsimTest(SimulatorTest):
             self.assertLess(difference, 1e-9)
 
     def test_only_the_first_ghost_layer_is_read(self):
-        clean = run("clean", 2, 1, tiled, shift_passes=2)
-        poisoned = run("poisoned", 2, 1, tiled, shift_passes=2, poison_ghosts=True)
+        clean = run("clean", 2, 1, tiled, tolerance=1e-11, shift_passes=2)
+        poisoned = run(
+            "poisoned", 2, 1, tiled, tolerance=1e-11, shift_passes=2, poison_ghosts=True
+        )
         if cpp.mpi_rank() != 0:
             return
         for name in fields:

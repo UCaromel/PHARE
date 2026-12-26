@@ -21,7 +21,7 @@ net_charge_tolerance = 1e-6
 
 ecsim_defaults = {
     "rotation": "half_step",
-    "tolerance": 1e-11,
+    "tolerance": 1e-8,
     "first_tolerance": 1e-3,
     "restart": 60,
     "max_iterations": 1000,

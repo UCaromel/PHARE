@@ -148,7 +148,9 @@ class TestFullyKineticChecks(unittest.TestCase):
     def test_ecsim_options(self):
         self.assertIsNone(make_sim().ecsim)
         global_vars.sim = None
-        self.assertEqual(make_sim(ecsim=True).ecsim["rotation"], "half_step")
+        options = make_sim(ecsim=True).ecsim
+        self.assertEqual(options["rotation"], "half_step")
+        self.assertEqual(options["tolerance"], 1e-8)
         for wrong in [
             {"rotation": "end"},
             {"tolerance": 0},
