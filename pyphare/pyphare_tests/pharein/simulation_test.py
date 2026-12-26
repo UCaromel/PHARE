@@ -1601,7 +1601,17 @@ class TestInnerBoundary(unittest.TestCase):
 
     def simulation(self, **kwargs):
         return simulation.Simulation(
-            time_step=0.001, time_step_nbr=10, cells=(20, 20), dl=(0.1, 0.1), **kwargs
+            time_step=0.001,
+            time_step_nbr=10,
+            cells=(20, 20),
+            dl=(0.1, 0.1),
+            model_options=["MHDModel"],
+            max_mhd_level=1,
+            reconstruction="WENOZ",
+            limiter="None",
+            riemann="Rusanov",
+            mhd_timestepper="TVDRK3",
+            **kwargs,
         )
 
     def test_inner_boundary_fixed_state_is_accepted(self):

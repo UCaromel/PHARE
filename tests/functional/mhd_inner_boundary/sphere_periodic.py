@@ -124,7 +124,12 @@ def config(restart=None, out_dir=None, largest_patch_size=None):
     if largest_patch_size is not None:
         kwargs["largest_patch_size"] = largest_patch_size
     if ARGS.levels > 1:
-        kwargs["tagging_threshold"] = 0.1
+        # the tag looks at B1, small here: boxes, around the body
+        assert ARGS.levels == 2
+        kwargs["refinement_boxes"] = {"L0": {"B0": [(20, 20), (43, 43)]}}
+    else:
+        kwargs["refinement"] = "tagging"
+        kwargs["max_nbr_levels"] = 1
     if restart is not None:
         kwargs["restart_options"] = restart
     if ARGS.refinement_limiter != "none":
@@ -142,9 +147,7 @@ def config(restart=None, out_dir=None, largest_patch_size=None):
         final_time=final_time,
         cells=cells,
         dl=dl,
-        refinement="tagging",
         max_mhd_level=ARGS.levels,
-        max_nbr_levels=ARGS.levels,
         hyper_resistivity=0.0,
         resistivity=0.0,
         diag_options={
