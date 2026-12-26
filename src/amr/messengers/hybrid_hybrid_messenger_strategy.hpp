@@ -428,8 +428,7 @@ namespace amr
         void fillCurrentBorders(VecFieldT& J, level_t& level, double const fillTime) override
         {
             if constexpr (sumsParticleCurrent)
-                for (auto& refiner : currentBorderSumRefiners_)
-                    refiner.fill(level.getLevelNumber(), fillTime);
+                currentBorderSumRefiners_.fill(J, level.getLevelNumber(), fillTime);
             else
                 HybridMessengerStrategy<HybridModel>::fillCurrentBorders(J, level, fillTime);
         }
@@ -441,6 +440,22 @@ namespace amr
                 currentGhostsRefiners_.fill(J, level.getLevelNumber(), fillTime);
             else
                 HybridMessengerStrategy<HybridModel>::fillCurrentGhosts(J, level, fillTime);
+        }
+
+        void fillNodeBorders(FieldT& field, level_t& level, double const fillTime) override
+        {
+            if constexpr (sumsParticleCurrent)
+                nodeBorderSumRefiners_.fill(field, level.getLevelNumber(), fillTime);
+            else
+                HybridMessengerStrategy<HybridModel>::fillNodeBorders(field, level, fillTime);
+        }
+
+        void fillNodeGhosts(FieldT& field, level_t& level, double const fillTime) override
+        {
+            if constexpr (sumsParticleCurrent)
+                nodeGhostsRefiners_.fill(field, level.getLevelNumber(), fillTime);
+            else
+                HybridMessengerStrategy<HybridModel>::fillNodeGhosts(field, level, fillTime);
         }
 
 
@@ -735,8 +750,9 @@ namespace amr
             for (auto& refiner : popDensityBorderSumRefiners_)
                 refiner.registerLevel(hierarchy, level);
 
-            for (auto& refiner : currentBorderSumRefiners_)
-                refiner.registerLevel(hierarchy, level);
+            currentBorderSumRefiners_.registerLevel(hierarchy, level);
+            nodeBorderSumRefiners_.registerLevel(hierarchy, level);
+            nodeGhostsRefiners_.registerLevel(hierarchy, level);
         }
 
 
@@ -971,11 +987,23 @@ namespace amr
                         std::make_shared<FieldGhostInterpOverlapFillPattern<GridLayoutT>>());
 
             if constexpr (sumsParticleCurrent)
-                currentBorderSumRefiners_.emplace_back(resourcesManager_)
-                    .addStaticRefiner(
-                        info->modelCurrent, nullptr, info->modelCurrent,
+            {
+                for (auto const& current : info->sumBorderCurrents)
+                    currentBorderSumRefiners_.addStaticRefiner(
+                        current, nullptr, current,
                         std::make_shared<
                             TensorFieldGhostInterpOverlapFillPattern<GridLayoutT, /*rank_=*/1>>());
+
+                for (auto const& field : info->sumBorderNodeFields)
+                    nodeBorderSumRefiners_.addStaticRefiner(
+                        field, nullptr, field,
+                        std::make_shared<FieldGhostInterpOverlapFillPattern<GridLayoutT>>());
+
+                // one level: copies between patches, never refined
+                for (auto const& field : info->ghostNodeFields)
+                    nodeGhostsRefiners_.addStaticRefiner(field, fieldRefineOp_, field,
+                                                         nonOverwriteInteriorFieldFillPattern);
+            }
         }
 
 
@@ -1118,8 +1146,11 @@ namespace amr
         //! += density on ghost box overlap incomplete population moment nodes
         std::vector<FieldGhostSumRefinerPool> popDensityBorderSumRefiners_;
 
-        //! += particle current (fully kinetic only)
-        std::vector<VecFieldGhostSumRefinerPool> currentBorderSumRefiners_;
+        //! fully kinetic only: += of what particles deposit on the E nodes, one refiner per vector
+        VecFieldGhostSumRefinerPool currentBorderSumRefiners_{resourcesManager_};
+        //! fully kinetic only: += of what particles deposit on primal nodes, and ghosts there
+        FieldGhostSumRefinerPool nodeBorderSumRefiners_{resourcesManager_};
+        PatchGhostRefinerPool nodeGhostsRefiners_{resourcesManager_};
 
         InitRefinerPool electricInitRefiners_{resourcesManager_};
 

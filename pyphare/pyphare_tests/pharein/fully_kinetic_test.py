@@ -145,6 +145,61 @@ class TestFullyKineticChecks(unittest.TestCase):
                 model_options=["HybridModel"], c_over_va=None, current_filter_passes=1
             )
 
+    def test_ecsim_options(self):
+        self.assertIsNone(make_sim().ecsim)
+        global_vars.sim = None
+        self.assertEqual(make_sim(ecsim=True).ecsim["rotation"], "half_step")
+        for wrong in [
+            {"rotation": "end"},
+            {"tolerance": 0},
+            {"shift_iterations": 0},
+            {"restart": 1.5},
+            {"passes": 1},
+        ]:
+            global_vars.sim = None
+            with self.assertRaisesRegex(ValueError, "ecsim"):
+                make_sim(ecsim=wrong)
+        global_vars.sim = None
+        with self.assertRaisesRegex(ValueError, "interp_order=1"):
+            make_sim(ecsim=True, interp_order=2)
+        global_vars.sim = None
+        with self.assertRaisesRegex(ValueError, "only used by FullyKineticModel"):
+            make_sim(ecsim=True, model_options=["HybridModel"], c_over_va=None)
+
+    def _ecsim_populations(self, proton_init, electron_init, vx=0.0):
+        # c dt / dx = 1.25, dx = 25 Debye lengths, omega_pe dt = 0.25: no limit of the explicit
+        # scheme applies
+        sim = make_sim(time_step=0.005, ecsim=True)
+        cold = 0.04 * (dl * 10 / 0.2 / 25) ** 2
+        protons, electrons = pop(1, 1.0, 1.0, cold), pop(-1, 0.04, 1.0, cold, vx)
+        MaxwellianFluidModel(
+            bx=uniform(1.0),
+            by=uniform(0.0),
+            bz=uniform(0.0),
+            protons={**protons, "init": proton_init},
+            electrons={**electrons, "init": electron_init},
+        )
+        return sim
+
+    def test_ecsim_has_no_light_nor_debye_limit(self):
+        sim = self._ecsim_populations({"position_seed": 1}, {"position_seed": 1})
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            check_fully_kinetic(sim)
+
+    def test_ecsim_needs_no_charge_noise(self):
+        for init in [None, {"seed": 1}, {"position_seed": 2}]:
+            global_vars.sim = None
+            sim = self._ecsim_populations({"position_seed": 1}, init)
+            with self.assertRaisesRegex(ValueError, "position_seed"):
+                check_fully_kinetic(sim)
+
+    def test_ecsim_particles_still_cross_less_than_a_cell(self):
+        same = {"position_seed": 1}
+        sim = self._ecsim_populations(same, same, vx=10.0)
+        with self.assertRaisesRegex(ValueError, "bulk velocity"):
+            check_fully_kinetic(sim)
+
     def test_restarts_are_refused(self):
         with self.assertRaisesRegex(ValueError, "restarts"):
             make_sim(

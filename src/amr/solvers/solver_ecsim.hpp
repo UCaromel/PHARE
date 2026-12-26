@@ -1,0 +1,602 @@
+#ifndef PHARE_SOLVER_ECSIM_HPP
+#define PHARE_SOLVER_ECSIM_HPP
+
+#include "phare_mpi.hpp" // IWYU pragma: keep
+
+#include "core/models/quantities/hybrid_quantities.hpp"
+#include "core/numerics/differential_operators.hpp"
+#include "core/numerics/ecsim/mass_matrix.hpp"
+#include "core/numerics/interpolator/interpolator.hpp"
+#include "core/numerics/ion_updater/ion_updater.hpp"
+#include "core/numerics/krylov/gmres.hpp"
+#include "core/numerics/pusher/half_step_leapfrog.hpp"
+
+#include "amr/messengers/hybrid_messenger.hpp"
+#include "amr/messengers/hybrid_messenger_info.hpp"
+#include "amr/physical_models/physical_model.hpp"
+#include "amr/resources_manager/amr_utils.hpp"
+#include "amr/solvers/fk_particles.hpp"
+#include "amr/solvers/gauss_shift.hpp"
+#include "amr/solvers/level_vector.hpp"
+#include "amr/solvers/particle_level_boxings.hpp"
+#include "amr/solvers/solver.hpp"
+#include "amr/solvers/solver_field_evolvers.hpp"
+
+#include "initializer/data_provider.hpp"
+
+#include <SAMRAI/hier/Patch.h>
+#include <SAMRAI/hier/PatchLevel.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+
+
+namespace PHARE::solver
+{
+struct EcsimOptions
+{
+    explicit EcsimOptions(PHARE::initializer::PHAREDict const& dict)
+        : rotateInHalfStepB{dict["half_step_rotation"].template to<bool>()}
+        , tolerance{dict["tolerance"].template to<double>()}
+        , firstTolerance{dict["first_tolerance"].template to<double>()}
+        , restart{size_(dict, "restart")}
+        , maxIterations{size_(dict, "max_iterations")}
+        , shiftPasses{size_(dict, "shift_passes")}
+        , shiftIterations{size_(dict, "shift_iterations")}
+        , reportEvery{size_(dict, "report_every")}
+        , poisonGhosts{dict["poison_ghosts"].template to<bool>()}
+    {
+    }
+
+    bool rotateInHalfStepB; // false: B^n, unstable with a flow, a control only
+    double tolerance;       // of the solve that gives E, relative to its right hand side
+    double firstTolerance;  // of the solve that only gives B^{n+1/2}
+    std::size_t restart, maxIterations;
+    std::size_t shiftPasses, shiftIterations;
+    std::size_t reportEvery; // steps, 0: never
+    bool poisonGhosts;       // tests: NaN in the ghosts the scheme must not read
+
+private:
+    static std::size_t size_(PHARE::initializer::PHAREDict const& dict, std::string const& key)
+    {
+        return static_cast<std::size_t>(dict[key].template to<int>());
+    }
+};
+
+
+/**
+ * @brief SolverEcsim advances a fully kinetic model with the energy conserving semi-implicit
+ * method (ECsim, Lapenta 2017), theta = 1/2. At the start of the step from n to n+1 it holds
+ * E^n, B^n and the particles as (x^{n+1/2}, v^n). With beta = q dt / (2 m), alpha the rotation of
+ * a particle (ecsimRotation), and E' the electric field at n+1/2:
+ *
+ *  1. Jhat, M deposited with alpha(B^n), then E' solved from
+ *         E' + (c dt/2)^2 curl curl E' + (c^2 dt/2) M E' = E^n + (c^2 dt/2) (curl B^n - Jhat)
+ *  2. B^{n+1/2} = B^n - (dt/2) curl E'
+ *  3. Jhat, M deposited again with alpha(B^{n+1/2}), the same equation solved again: E'
+ *  4. B^{n+1} = B^n - dt curl E',   E^{n+1} = 2 E' - E^n
+ *  5. v^{n+1} from E' and B^{n+1/2} at x^{n+1/2}, then x^{n+3/2} = x^{n+1/2} + dt v^{n+1}
+ *  6. the electrons are shifted to restore Gauss's law (GaussShift)
+ *
+ * Total energy is conserved to the tolerance of the second solve, for any time step: the particles
+ * are pushed with the matrix, the rotation and the field of that solve. The first solve only
+ * chooses the field they rotate in. Rotating in B^n instead needs one solve, but light waves going
+ * against a flow then grow, whatever the cell size.
+ *
+ * On a level of uniform cells the areas that make the operator symmetric (but for the rotation)
+ * are all equal: dividing by them, as above, is the scaling the solver needs.
+ *
+ * Nodes shared by patches: the border sums add in the same order on every patch, and the solver
+ * works on all the copies with the same numbers, so they stay bitwise equal.
+ *
+ * One level only, order 1.
+ */
+template<typename FKModel, typename AMR_Types>
+class SolverEcsim : public ISolver<AMR_Types>
+{
+private:
+    static constexpr auto dimension    = FKModel::dimension;
+    static constexpr auto interp_order = FKModel::interp_order;
+
+    using Electromag       = FKModel::electromag_type;
+    using VecField         = FKModel::vecfield_type;
+    using Ions             = FKModel::ions_type;
+    using GridLayout       = FKModel::gridlayout_type;
+    using IPhysicalModel_t = IPhysicalModel<AMR_Types>;
+    using IMessenger       = amr::IMessenger<IPhysicalModel_t>;
+    using Messenger        = amr::HybridMessenger<FKModel>;
+    using Faraday_t        = FaradayLevelTransformer<FKModel>;
+    using MassMatrix_t     = core::MassMatrix<GridLayout>;
+    using Vector           = std::vector<double>;
+    using Clock            = std::chrono::steady_clock;
+
+public:
+    using patch_t     = AMR_Types::patch_t;
+    using level_t     = AMR_Types::level_t;
+    using hierarchy_t = AMR_Types::hierarchy_t;
+
+    // the updater only gives the boxes their particle selectors
+    using Boxings_t = ParticleLevelBoxings<core::IonUpdater<Ions, Electromag, GridLayout>,
+                                           GridLayout, AMR_Types>;
+
+
+    explicit SolverEcsim(PHARE::initializer::PHAREDict const& dict)
+        : ISolver<AMR_Types>{"FKEcsim"}
+        , options_{dict["ecsim"]}
+        , gmres_{options_.restart, options_.maxIterations}
+        , shift_{options_.shiftPasses, options_.shiftIterations, options_.poisonGhosts}
+    {
+    }
+
+    ~SolverEcsim() override = default;
+
+
+    std::string modelName() const override { return FKModel::model_name; }
+
+    void fillMessengerInfo(std::unique_ptr<amr::IMessengerInfo> const& info) const override
+    {
+        auto& fkInfo = dynamic_cast<amr::HybridMessengerInfo&>(*info);
+
+        fkInfo.ghostElectric.emplace_back(electromagHalf_.E.name());
+        fkInfo.ghostElectric.emplace_back(krylovE_.name());
+        fkInfo.ghostMagnetic.emplace_back(electromagHalf_.B.name());
+        fkInfo.sumBorderCurrents.emplace_back(massE_.name());
+        shift_.fillMessengerInfo(fkInfo);
+
+        // the messenger asks for the fields of a reflux, never done on one level
+        fkInfo.refluxElectric  = electromagHalf_.E.name();
+        fkInfo.fluxSumElectric = electromagHalf_.E.name();
+    }
+
+    void registerResources(IPhysicalModel_t& model) override
+    {
+        auto& rm = *dynamic_cast<FKModel&>(model).resourcesManager;
+        rm.registerResources(electromagHalf_);
+        rm.registerResources(krylovE_);
+        rm.registerResources(curlE_);
+        rm.registerResources(massE_);
+        rm.registerResources(shift_);
+    }
+
+    void allocate(IPhysicalModel_t& model, patch_t& patch, double const allocateTime) const override
+    {
+        auto& rm = *dynamic_cast<FKModel&>(model).resourcesManager;
+        rm.allocate(electromagHalf_, patch, allocateTime);
+        rm.allocate(krylovE_, patch, allocateTime);
+        rm.allocate(curlE_, patch, allocateTime);
+        rm.allocate(massE_, patch, allocateTime);
+        rm.allocate(shift_, patch, allocateTime);
+    }
+
+    void prepareStep(IPhysicalModel_t& /*model*/, level_t& /*level*/,
+                     double const /*currentTime*/) override
+    {
+    }
+
+    void resetFluxSum(IPhysicalModel_t& /*model*/, level_t& /*level*/) override {}
+
+    void accumulateFluxSum(IPhysicalModel_t& /*model*/, level_t& /*level*/,
+                           double const /*coef*/) override
+    {
+        throw std::runtime_error("SolverEcsim: refinement is not supported");
+    }
+
+    void reflux(IPhysicalModel_t& /*model*/, level_t& /*level*/, IMessenger& /*messenger*/,
+                double const /*time*/) override
+    {
+        throw std::runtime_error("SolverEcsim: refinement is not supported");
+    }
+
+    double computeStableDt(IPhysicalModel_t& /*model*/, level_t& /*level*/,
+                           CFLNumbers const& /*cflNumbers*/) override
+    {
+        throw std::runtime_error("SolverEcsim: adaptive time stepping is not supported");
+    }
+
+    void advanceLevel(hierarchy_t const& hierarchy, int const levelNumber, IPhysicalModel_t& model,
+                      IMessenger& fromCoarserMessenger, double const currentTime,
+                      double const newTime) override;
+
+    void onRegrid() override
+    {
+        boxings_.clear();
+        patches_.reset();
+    }
+
+
+    NO_DISCARD auto getCompileTimeResourcesViewList()
+    {
+        return std::forward_as_tuple(electromagHalf_, krylovE_, curlE_, massE_, shift_);
+    }
+
+    NO_DISCARD auto getCompileTimeResourcesViewList() const
+    {
+        return std::forward_as_tuple(electromagHalf_, krylovE_, curlE_, massE_, shift_);
+    }
+
+
+private:
+    enum Part { deposit, solve, push, shift, moments, nbrParts };
+    static constexpr std::array<char const*, nbrParts> partNames{"deposit", "solve", "push",
+                                                                 "shift", "moments"};
+
+    struct Counters
+    {
+        std::size_t steps = 0, firstIterations = 0, iterations = 0, exchanges = 0;
+        std::array<double, nbrParts> seconds{};
+    };
+
+    // what depends on the patches of the level
+    struct PatchData
+    {
+        std::weak_ptr<level_t> level;
+        std::unordered_map<std::string, MassMatrix_t> mass; // by patch id
+        core::WeightedDot dot;
+    };
+
+
+    auto& massOf_(patch_t const& patch)
+    {
+        return patches_->mass.at(amr::to_string(patch.getGlobalId()));
+    }
+
+    void setupPatches_(std::shared_ptr<level_t> const& level, FKModel& model, Messenger& messenger,
+                       double const time);
+
+    void deposit_(level_t& level, FKModel& model, Messenger& messenger, VecField& B,
+                  double const dt, double const time);
+
+    void applyOperator_(level_t& level, FKModel& model, Messenger& messenger, Vector const& in,
+                        Vector& out, double const dt, double const time);
+
+    std::size_t solve_(level_t& level, FKModel& model, Messenger& messenger, double const tolerance,
+                       double const dt, double const time);
+
+    void setE_(VecField& E, Vector const& values, level_t& level, FKModel& model,
+               Messenger& messenger, double const time);
+
+    void fillB_(VecField& B, level_t& level, FKModel& model, Messenger& messenger,
+                double const time);
+
+    void timed_(Part const part, auto&& fn)
+    {
+        auto const start = Clock::now();
+        fn();
+        counters_.seconds[part] += std::chrono::duration<double>(Clock::now() - start).count();
+    }
+
+    void report_();
+
+
+    EcsimOptions options_;
+
+    Electromag electromagHalf_{"EcsimHalf"}; // E' and the B the particles rotate in
+    VecField krylovE_{"ecsim_krylov_E", core::HybridQuantity::Vector::E};
+    VecField curlE_{"ecsim_curl_E", core::HybridQuantity::Vector::B};
+    VecField massE_{"ecsim_mass_E", core::HybridQuantity::Vector::J};
+
+    core::Gmres gmres_;
+    GaussShift<FKModel> shift_;
+    Boxings_t boxings_;
+    std::optional<PatchData> patches_;
+
+    Vector oldE_, eHalf_, source_, rhs_; // source_: the right hand side without Jhat
+    Counters counters_;
+};
+
+
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::setupPatches_(std::shared_ptr<level_t> const& level,
+                                                    FKModel& model, Messenger& messenger,
+                                                    double const time)
+{
+    if (patches_ and patches_->level.lock() == level)
+        return;
+
+    auto& rm = *model.resourcesManager;
+    patches_ = PatchData{level, {}, core::WeightedDot{}};
+    for (auto& patch : *level)
+        patches_->mass.emplace(amr::to_string(patch->getGlobalId()),
+                               MassMatrix_t{amr::layoutFromPatch<GridLayout>(*patch)});
+
+    LevelVector<GridLayout, std::decay_t<decltype(rm)>, level_t> const vectors{rm, *level};
+    patches_->dot = vectors.scalarProduct(
+        massE_, [&](auto& v) { messenger.fillCurrentBorders(v, *level, time); });
+    shift_.reset();
+}
+
+
+// Jhat in the model J, and the mass matrix of each patch
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::deposit_(level_t& level, FKModel& model, Messenger& messenger,
+                                               VecField& B, double const dt, double const time)
+{
+    auto& J = model.state.J;
+    for (auto& patch : model.resourcesManager->enumerate(level, J))
+    {
+        J.zero();
+        massOf_(*patch).zero();
+    }
+
+    forEachFKPopulation(
+        level, model, "SolverEcsim::deposit",
+        [&](auto const& patch, auto const& pop) {
+            massOf_(patch).accumulate(pop.domainParticles(),
+                                      amr::layoutFromPatch<GridLayout>(patch), B, J, pop.charge(),
+                                      0.5 * pop.charge() * dt / pop.mass());
+        },
+        B, J);
+
+    TimeSetter{level, model, time}(J);
+    messenger.fillCurrentBorders(J, level, time);
+    ++counters_.exchanges;
+}
+
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::applyOperator_(level_t& level, FKModel& model,
+                                                     Messenger& messenger, Vector const& in,
+                                                     Vector& out, double const dt,
+                                                     double const time)
+{
+    auto& rm = *model.resourcesManager;
+    setE_(krylovE_, in, level, model, messenger, time);
+
+    core::Point<std::uint32_t, dimension> one;
+    for (std::size_t d = 0; d < dimension; ++d)
+        one[d] = 1;
+
+    for (auto& patch : rm.enumerate(level, krylovE_, curlE_, massE_))
+    {
+        auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+        auto const curlOf = core::curl(layout, krylovE_);
+        auto const set    = [&](auto& field, auto const& component) {
+            layout.evalOnBiggerBox(
+                field, one, [&](auto const&... ijk) { field(ijk...) = component({ijk...}); });
+        };
+        set(curlE_[0], curlOf.x);
+        set(curlE_[1], curlOf.y);
+        set(curlE_[2], curlOf.z);
+
+        massOf_(*patch).apply(krylovE_, massE_);
+    }
+    messenger.fillCurrentBorders(massE_, level, time);
+    ++counters_.exchanges;
+
+    auto const massCoef = 0.5 * dt * model.c2();
+    auto const curlCoef = 0.5 * dt * massCoef;
+    std::size_t i       = 0;
+    for (auto& patch : rm.enumerate(level, curlE_, massE_))
+    {
+        auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+        auto const curlOf = core::curl(layout, curlE_);
+        auto const set    = [&](auto& mass, auto const& component) {
+            layout.evalOnBox(mass, [&](auto const&... ijk) {
+                double const sum = curlCoef * component({ijk...}) + massCoef * mass(ijk...);
+                out[i]           = in[i] + sum;
+                ++i;
+            });
+        };
+        set(massE_[0], curlOf.x);
+        set(massE_[1], curlOf.y);
+        set(massE_[2], curlOf.z);
+    }
+}
+
+
+// from the first guess in eHalf_, and leaves the solution there
+template<typename FKModel, typename AMR_Types>
+std::size_t SolverEcsim<FKModel, AMR_Types>::solve_(level_t& level, FKModel& model,
+                                                    Messenger& messenger, double const tolerance,
+                                                    double const dt, double const time)
+{
+    auto& rm = *model.resourcesManager;
+    LevelVector<GridLayout, std::decay_t<decltype(rm)>, level_t> const vectors{rm, level};
+
+    vectors.toVector(model.state.J, rhs_);
+    auto const coef = -0.5 * dt * model.c2();
+    for (std::size_t i = 0; i < rhs_.size(); ++i)
+        rhs_[i] = source_[i] + coef * rhs_[i];
+
+    TimeSetter{level, model, time}(massE_);
+    auto const report = gmres_.solve(
+        [&](Vector const& in, Vector& out) {
+            applyOperator_(level, model, messenger, in, out, dt, time);
+        },
+        patches_->dot, rhs_, eHalf_, tolerance);
+
+    if (!report.converged)
+        throw std::runtime_error("SolverEcsim: no convergence in "
+                                 + std::to_string(report.iterations) + " iterations, residual "
+                                 + std::to_string(report.residual / tolerance)
+                                 + " times the tolerance");
+    return report.iterations;
+}
+
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::setE_(VecField& E, Vector const& values, level_t& level,
+                                            FKModel& model, Messenger& messenger, double const time)
+{
+    auto& rm = *model.resourcesManager;
+    LevelVector<GridLayout, std::decay_t<decltype(rm)>, level_t> const vectors{rm, level};
+    vectors.toFields(values, E);
+    TimeSetter{level, model, time}(E);
+    messenger.fillElectricGhosts(E, level, time);
+    ++counters_.exchanges;
+    if (options_.poisonGhosts)
+        poisonUnreadGhosts(level, model, E);
+}
+
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::fillB_(VecField& B, level_t& level, FKModel& model,
+                                             Messenger& messenger, double const time)
+{
+    TimeSetter{level, model, time}(B);
+    messenger.fillMagneticGhosts(B, level, time);
+    ++counters_.exchanges;
+    if (options_.poisonGhosts)
+        poisonUnreadGhosts(level, model, B);
+}
+
+
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::advanceLevel(hierarchy_t const& hierarchy,
+                                                   int const levelNumber,
+                                                   IPhysicalModel_t& level_model,
+                                                   IMessenger& fromCoarserMessenger,
+                                                   double const currentTime, double const newTime)
+{
+    PHARE_LOG_SCOPE(1, "SolverEcsim::advanceLevel");
+
+    if (levelNumber != 0)
+        throw std::runtime_error("SolverEcsim: refinement is not supported");
+
+    auto& model         = dynamic_cast<FKModel&>(level_model);
+    auto& messenger     = dynamic_cast<Messenger&>(fromCoarserMessenger);
+    auto& level         = boxings_.setup_level(hierarchy, levelNumber);
+    auto const& boxes   = boxings_[levelNumber].patches;
+    auto& rm            = *model.resourcesManager;
+    auto& E             = model.state.electromag.E;
+    auto& B             = model.state.electromag.B;
+    auto const dt       = newTime - currentTime;
+    auto const halfTime = 0.5 * (currentTime + newTime);
+
+    setupPatches_(hierarchy.getPatchLevel(levelNumber), model, messenger, currentTime);
+    if (options_.poisonGhosts)
+        poisonUnreadGhosts(level, model, B);
+
+    LevelVector<GridLayout, std::decay_t<decltype(rm)>, level_t> const vectors{rm, level};
+
+    // first guess of E': E^n. Extrapolating it with the previous steps saves no iteration
+    vectors.toVector(E, oldE_);
+    eHalf_ = oldE_;
+
+    // E^n + (c^2 dt / 2) curl B^n
+    source_.clear();
+    auto const curlCoef = 0.5 * dt * model.c2();
+    for (auto& patch : rm.enumerate(level, E, B))
+    {
+        auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+        auto const curlB  = core::curl(layout, B);
+        auto const add    = [&](auto& field, auto const& component) {
+            layout.evalOnBox(field, [&](auto const&... ijk) {
+                source_.push_back(field(ijk...) + curlCoef * component({ijk...}));
+            });
+        };
+        add(E[0], curlB.x);
+        add(E[1], curlB.y);
+        add(E[2], curlB.z);
+    }
+
+    // 1. and 2. the B the particles rotate in
+    if (options_.rotateInHalfStepB)
+    {
+        timed_(deposit, [&] { deposit_(level, model, messenger, B, dt, halfTime); });
+        timed_(solve, [&] {
+            counters_.firstIterations
+                += solve_(level, model, messenger, options_.firstTolerance, dt, halfTime);
+            setE_(electromagHalf_.E, eHalf_, level, model, messenger, halfTime);
+            auto const halfDt = 0.5 * dt;
+            Faraday_t{level, model}(B, electromagHalf_.E, electromagHalf_.B, halfDt);
+            fillB_(electromagHalf_.B, level, model, messenger, halfTime);
+        });
+    }
+    else
+    {
+        for (auto& patch : rm.enumerate(level, B, electromagHalf_))
+            electromagHalf_.B.copyData(B);
+    }
+
+    // 3. E'
+    timed_(deposit, [&] { deposit_(level, model, messenger, electromagHalf_.B, dt, halfTime); });
+    timed_(solve, [&] {
+        counters_.iterations += solve_(level, model, messenger, options_.tolerance, dt, halfTime);
+        setE_(electromagHalf_.E, eHalf_, level, model, messenger, halfTime);
+
+        // 4. fields at n+1
+        Faraday_t{level, model}(B, electromagHalf_.E, B, dt);
+        fillB_(B, level, model, messenger, newTime);
+
+        for (std::size_t i = 0; i < oldE_.size(); ++i)
+            oldE_[i] = 2. * eHalf_[i] - oldE_[i];
+        setE_(E, oldE_, level, model, messenger, newTime);
+    });
+
+    // 5. particles
+    timed_(push, [&] {
+        core::Interpolator<dimension, interp_order> interpolator;
+        moveFKParticles(
+            level, model, messenger, boxes, newTime,
+            [&](auto const& patch, auto& pop) {
+                auto const layout = amr::layoutFromPatch<GridLayout>(patch);
+                core::HalfStepLeapfrog<dimension>{layout.meshSize(), dt, maxFKDisplacement}(
+                    pop.domainParticles(), electromagHalf_, pop.charge(), pop.mass(), interpolator,
+                    layout);
+            },
+            electromagHalf_);
+        ++counters_.exchanges;
+    });
+
+    // 6. Gauss's law
+    timed_(shift, [&] { shift_(level, model, messenger, boxes, dt, newTime); });
+
+    timed_(moments, [&] { computeFKMoments(level, model, messenger, dt, newTime); });
+
+    ++counters_.steps;
+    if (options_.reportEvery and counters_.steps % options_.reportEvery == 0)
+        report_();
+}
+
+
+// totals since the start of the run, times of the slowest rank
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::report_()
+{
+    std::size_t massBytes = 0;
+    for (auto const& [_, mass] : patches_->mass)
+        massBytes += mass.bytes();
+    std::array<double, 2> bytes{static_cast<double>(massBytes),
+                                static_cast<double>(gmres_.bytes())};
+    sumOverRanks(bytes);
+
+    auto seconds = counters_.seconds;
+    for (auto& s : seconds)
+        s = maxOverRanks(s);
+
+    if (mpi::rank() != 0)
+        return;
+
+    auto const& shift = shift_.counters();
+    std::cout << "ECSIM {\"steps\": " << counters_.steps
+              << ", \"first_iterations\": " << counters_.firstIterations
+              << ", \"iterations\": " << counters_.iterations
+              << ", \"exchanges\": " << counters_.exchanges
+              << ", \"reductions\": " << patches_->dot.reductions()
+              << ", \"shift_iterations\": " << shift.iterations
+              << ", \"shift_exchanges\": " << shift.exchanges
+              << ", \"shift_reductions\": " << shift.reductions << ", \"mass_bytes\": " << bytes[0]
+              << ", \"krylov_bytes\": " << bytes[1];
+    for (std::size_t p = 0; p < nbrParts; ++p)
+        std::cout << ", \"" << partNames[p] << "_s\": " << seconds[p];
+    std::cout << "}" << std::endl;
+}
+
+} // namespace PHARE::solver
+
+
+#endif

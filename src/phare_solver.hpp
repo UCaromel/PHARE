@@ -7,6 +7,7 @@
 
 #include "amr/solvers/solver_mhd.hpp"
 #include "amr/solvers/solver_fk.hpp"
+#include "amr/solvers/solver_ecsim.hpp"
 #include "amr/solvers/solver_ppc.hpp"
 #include "amr/multiphysics_integrator.hpp"
 #include "amr/physical_models/mhd_model.hpp"
@@ -95,7 +96,9 @@ struct FKStack<opts, CoreTypes, true>
     using Model_t      = FullyKineticModel<GridLayout_t, typename CoreTypes::Hybrid::Electromag_t,
                                            typename CoreTypes::Hybrid::Ions_t, amr::SAMRAI_Types,
                                            typename CoreTypes::Hybrid::Grid_t>;
-    using Solver_t     = PHARE::solver::SolverFK<Model_t, PHARE::amr::SAMRAI_Types>;
+    // the explicit one, and the energy conserving semi-implicit one: chosen at run time
+    using Solver_t      = PHARE::solver::SolverFK<Model_t, PHARE::amr::SAMRAI_Types>;
+    using EcsimSolver_t = PHARE::solver::SolverEcsim<Model_t, PHARE::amr::SAMRAI_Types>;
 
     using Splitter_t = PHARE::amr::Splitter<PHARE::core::DimConst<opts.dimension>,
                                             PHARE::core::InterpConst<opts.interp_order>,

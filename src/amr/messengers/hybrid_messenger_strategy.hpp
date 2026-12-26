@@ -23,6 +23,7 @@ namespace amr
     {
         using IonsT          = decltype(std::declval<HybridModel>().state.ions);
         using VecFieldT      = decltype(std::declval<HybridModel>().state.electromag.E);
+        using FieldT         = VecFieldT::field_type;
         using IPhysicalModel = HybridModel::Interface;
         using amr_types      = HybridModel::amr_types;
         using patch_t        = amr_types::patch_t;
@@ -134,6 +135,19 @@ namespace amr
                                        double const /*fillTime*/)
         {
             throw std::runtime_error(stratname_ + " does not fill current ghosts");
+        }
+
+        // the same two for a scalar on primal nodes
+        virtual void fillNodeBorders(FieldT& /*field*/, level_t& /*level*/,
+                                     double const /*fillTime*/)
+        {
+            throw std::runtime_error(stratname_ + " does not sum node field borders");
+        }
+
+        virtual void fillNodeGhosts(FieldT& /*field*/, level_t& /*level*/,
+                                    double const /*fillTime*/)
+        {
+            throw std::runtime_error(stratname_ + " does not fill node field ghosts");
         }
 
 

@@ -56,6 +56,7 @@ namespace amr
     private:
         using IonsT          = decltype(std::declval<HybridModel>().state.ions);
         using VecFieldT      = decltype(std::declval<HybridModel>().state.electromag.E);
+        using FieldT         = VecFieldT::field_type;
         using IPhysicalModel = HybridModel::Interface;
         using amr_types      = HybridModel::amr_types;
         using patch_t        = amr_types::patch_t;
@@ -360,6 +361,17 @@ namespace amr
         void fillCurrentGhosts(VecFieldT& J, level_t& level, double const fillTime)
         {
             strat_->fillCurrentGhosts(J, level, fillTime);
+        }
+
+        // fully kinetic only: the same two for a scalar on primal nodes
+        void fillNodeBorders(FieldT& field, level_t& level, double const fillTime)
+        {
+            strat_->fillNodeBorders(field, level, fillTime);
+        }
+
+        void fillNodeGhosts(FieldT& field, level_t& level, double const fillTime)
+        {
+            strat_->fillNodeGhosts(field, level, fillTime);
         }
 
         /* -------------------------------------------------------------------------

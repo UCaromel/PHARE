@@ -3,8 +3,9 @@ Setup checks of a FullyKineticModel simulation, in PHARE units (B0, n0, V_A, d_i
 the plasma frequency of a species is omega_p = (c/V_A) |q| sqrt(n/m), its cyclotron frequency
 Omega_c = |q| B / m and its Debye length v_th / omega_p.
 
-Errors are setups the explicit scheme cannot run (unstable, or without a solution for E),
-warnings are setups it runs inaccurately, errors as well with Simulation(strict=True).
+Errors are setups the scheme cannot run (unstable, or without a solution for E), warnings are
+setups it runs inaccurately, errors as well with Simulation(strict=True). The limits on the light
+CFL, the plasma period and the Debye length are those of the explicit scheme only: ECsim has none.
 """
 
 import warnings
@@ -18,6 +19,51 @@ max_dx_over_debye = 3.0
 max_speed_over_light = 0.3
 net_charge_tolerance = 1e-6
 
+ecsim_defaults = {
+    "rotation": "half_step",
+    "tolerance": 1e-11,
+    "first_tolerance": 1e-3,
+    "restart": 60,
+    "max_iterations": 1000,
+    "shift_passes": 1,
+    "shift_iterations": 3,
+    "report_every": 0,
+    "poison_ghosts": False,
+}
+
+
+def check_ecsim_options(ecsim, model_options, interp_order):
+    """None: explicit scheme. Else the options, defaults added"""
+    if ecsim is None or ecsim is False:
+        return None
+    if "FullyKineticModel" not in model_options:
+        raise ValueError("Error: ecsim is only used by FullyKineticModel")
+    if interp_order != 1:
+        raise ValueError("Error: ecsim needs interp_order=1")
+
+    given = {} if ecsim is True else dict(ecsim)
+    unknown = set(given) - set(ecsim_defaults)
+    if unknown:
+        raise ValueError(f"Error: unknown ecsim options {sorted(unknown)}")
+    options = {**ecsim_defaults, **given}
+
+    if options["rotation"] not in ("half_step", "start"):
+        raise ValueError("Error: ecsim rotation must be 'half_step' or 'start'")
+    for key in ("tolerance", "first_tolerance"):
+        if not 0 < options[key] < 1:
+            raise ValueError(f"Error: ecsim {key} must be between 0 and 1")
+    for key, least in {
+        "restart": 1,
+        "max_iterations": 1,
+        "shift_passes": 0,
+        "shift_iterations": 1,
+        "report_every": 0,
+    }.items():
+        value = options[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < least:
+            raise ValueError(f"Error: ecsim {key} must be an integer >= {least}")
+    return options
+
 
 def check_fully_kinetic_simulation(**kwargs):
     """checks needing only the Simulation arguments, raised at its construction"""
@@ -30,7 +76,7 @@ def check_fully_kinetic_simulation(**kwargs):
     dl = np.asarray(kwargs["dl"])
     c = kwargs["c_over_va"]
     light = c * dt * np.sqrt(np.sum(1.0 / dl**2))
-    if light >= 1:
+    if light >= 1 and kwargs["ecsim"] is None:
         raise ValueError(
             f"Error: FullyKineticModel light CFL c dt sqrt(sum 1/dx^2) = {light:.3f} >= 1"
         )
@@ -45,6 +91,28 @@ def check_fully_kinetic_simulation(**kwargs):
 def _cell_centers(sim):
     axes = [(np.arange(n) + 0.5) * d for n, d in zip(sim.cells, sim.dl)]
     return np.meshgrid(*axes, indexing="ij")
+
+
+def check_no_charge_noise(pops, density):
+    """The ECsim shift moves the electrons until Gauss's law holds with E^0 = 0: loaded away from the
+    ions, they would be moved on top of them at the first step, and heated. The charges of the
+    populations loaded at the same positions must cancel."""
+    groups = {}
+    for name, pop in pops.items():
+        seed = (pop.get("init") or {}).get("position_seed")
+        if seed is None:
+            raise ValueError(
+                f"Error: population {name} needs an init position_seed, shared with populations"
+                " of the opposite charge: ecsim starts without charge density"
+            )
+        key = (seed, pop["nbrParticlesPerCell"])
+        groups[key] = groups.get(key, 0.0) + pop["charge"] * density[name]
+    for (seed, ppc), charge in groups.items():
+        if np.abs(charge).max() > net_charge_tolerance:
+            raise ValueError(
+                f"Error: the charges of the populations with position_seed {seed} and {ppc}"
+                " particles per cell do not cancel: ecsim starts without charge density"
+            )
 
 
 def check_fully_kinetic(sim):
@@ -94,6 +162,9 @@ def check_fully_kinetic(sim):
             " density would act as a frozen background"
         )
 
+    if sim.ecsim is not None and sim.ecsim["shift_passes"] > 0:
+        check_no_charge_noise(pops, density)
+
     def plasma_frequency2(name):
         pop = pops[name]
         return c**2 * pop["charge"] ** 2 * density[name] / pop["mass"]
@@ -102,14 +173,14 @@ def check_fully_kinetic(sim):
     # with the total plasma frequency
     w_p = np.sqrt(sum(plasma_frequency2(name) for name in pops)).max()
     stability = (w_p * dt / 2) ** 2 + (c * dt) ** 2 * np.sum(1.0 / dl**2)
-    if stability >= 1:
+    if stability >= 1 and sim.ecsim is None:
         raise ValueError(
             f"Error: (w_p dt / 2)^2 + c^2 dt^2 sum 1/dx^2 = {stability:.3f} >= 1,"
             " the leapfrog is unstable"
         )
 
     problems = []
-    if w_p * dt > accurate_plasma_period:
+    if w_p * dt > accurate_plasma_period and sim.ecsim is None:
         problems.append(f"total plasma frequency times dt = {w_p * dt:.3f}")
 
     nbr_cells = np.prod(sim.cells)
@@ -153,7 +224,7 @@ def check_fully_kinetic(sim):
             if pop["mass"] == lightest
         )
         debye = 1 / np.sqrt(inverse_debye2.max())
-        if dl[d] > max_dx_over_debye * debye:
+        if dl[d] > max_dx_over_debye * debye and sim.ecsim is None:
             problems.append(
                 f"Debye length {debye:.3g} of the lightest species along {k}: d{k} /"
                 f" lambda_D = {dl[d] / debye:.1f} > {max_dx_over_debye:g},"

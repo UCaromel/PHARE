@@ -59,6 +59,8 @@ if(HighFive)
   phare_test_labels(hall_null_mode physics)
   phare_python3_exec(9       fully_kinetic test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR})
   phare_python3_exec(9       fully_kinetic_2d test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR} 2 1)
+  phare_python3_exec(9       ecsim test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 1)
+  phare_python3_exec(9       ecsim_2d test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2)
   # current filter: J ghosts at patch corners, Gauss with the filtered charge
   phare_python3_exec(9       fully_kinetic_2d_filter test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR} 2 1 --filter-passes 1)
   # phare_python3_exec(9       tagging     test_tagging.py      ${CMAKE_CURRENT_BINARY_DIR}) # serial or n = 2
@@ -77,6 +79,7 @@ if(HighFive)
     # patch border sums and particle exchange of the fully kinetic model between ranks
     phare_mpi_python3_exec(9 3 fully_kinetic test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR})
     phare_mpi_python3_exec(9 4 fully_kinetic_2d test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR} 2 1)
+    phare_mpi_python3_exec(9 4 ecsim_2d test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2)
     phare_mpi_python3_exec(9 4 fully_kinetic_2d_filter test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR} 2 1 --filter-passes 1)
     phare_mpi_python3_exec(9 4 mhd_shared_faces test_mhd_shared_faces.py ${CMAKE_CURRENT_BINARY_DIR})
 

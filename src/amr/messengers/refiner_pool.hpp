@@ -157,7 +157,7 @@ namespace amr
         }
 
         /** @brief executes the communications of the refiner registered under key. */
-        void fillByKey(std::string const& key, int const levelNumber, double const fillTime) const
+        void fillByKey(std::string const& key, int const levelNumber, double const fillTime)
         {
             if (refiners_.count(key) == 0)
                 throw std::runtime_error("no refiner for " + key);

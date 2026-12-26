@@ -28,6 +28,8 @@ namespace PHARE::solver
  * The Gauss residual is then the one of t=0, minus c^2 times the charge density of the particles
  * loaded. It is zero if the species are loaded at the same positions (init "position_seed" of the
  * populations).
+ *
+ * SolverEcsim needs the same particles, but E and B at the same time: E stays E^0 = 0.
  */
 template<typename FKModel>
 class FKLevelInitializer : public LevelInitializer<typename FKModel::amr_types>
@@ -41,12 +43,14 @@ class FKLevelInitializer : public LevelInitializer<typename FKModel::amr_types>
     static constexpr auto dimension = GridLayoutT::dimension;
 
     double dt_;
+    bool explicit_; // E half a step behind B
 
 public:
     using model_type = FKModel;
 
     explicit FKLevelInitializer(PHARE::initializer::PHAREDict const& dict)
         : dt_{dict["time_step"]["value"].template to<double>()}
+        , explicit_{!dict.contains("ecsim")}
     {
     }
 
@@ -90,14 +94,19 @@ public:
             });
         computeFKMoments(level, fkModel, fkMessenger, dt_, initDataTime);
 
-        depositFKCurrent(level, fkModel, fkMessenger, dt_, /*from=*/1., /*to=*/0.5, initDataTime);
-        for (auto& patch : rm.enumerate(level, B, J, E))
-            core::AmpereMaxwell{amr::layoutFromPatch<GridLayoutT>(*patch), fkModel.c2()}(B, J, E,
-                                                                                         -halfDt);
+        if (explicit_)
+        {
+            depositFKCurrent(level, fkModel, fkMessenger, dt_, /*from=*/1., /*to=*/0.5,
+                             initDataTime);
+            for (auto& patch : rm.enumerate(level, B, J, E))
+                core::AmpereMaxwell{amr::layoutFromPatch<GridLayoutT>(*patch),
+                                    fkModel.c2()}(B, J, E, -halfDt);
+        }
 
         // E is labelled with its own time
-        TimeSetter{level, fkModel, initDataTime - halfDt}(E);
-        fkMessenger.fillElectricGhosts(E, level, initDataTime - halfDt);
+        auto const timeOfE = explicit_ ? initDataTime - halfDt : initDataTime;
+        TimeSetter{level, fkModel, timeOfE}(E);
+        fkMessenger.fillElectricGhosts(E, level, timeOfE);
 
         fkMessenger.prepareStep(fkModel, level, initDataTime);
     }

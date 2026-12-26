@@ -785,6 +785,7 @@ def checker(func):
             "refinement_order",
             "c_over_va",
             "current_filter_passes",
+            "ecsim",
         ]
 
         kwargs = deepcopy(kwargs_in)  # local copy - dictionaries are weird
@@ -890,6 +891,11 @@ def checker(func):
         kwargs["model_options"] = check_model_options(**kwargs)
         kwargs["c_over_va"] = check_c_over_va(**kwargs)
         kwargs["current_filter_passes"] = check_current_filter_passes(**kwargs)
+        kwargs["ecsim"] = fully_kinetic.check_ecsim_options(
+            kwargs.get("ecsim"), kwargs["model_options"], kwargs["interp_order"]
+        )
+        if kwargs["ecsim"] is not None and kwargs["current_filter_passes"]:
+            raise ValueError("Error: current_filter_passes is not used by ecsim")
         if "FullyKineticModel" in kwargs["model_options"]:
             fully_kinetic.check_fully_kinetic_simulation(**kwargs)
 
@@ -1213,6 +1219,18 @@ class Simulation:
           t=0, and the one the diagnostics see. The setup stability check is not changed: the
           filter only lowers the plasma response at short wavelengths, the check without it
           stays conservative.
+        * **ecsim** (``bool`` or ``dict``), default=None (explicit scheme), selects the energy
+          conserving semi-implicit scheme: one linear solve for E per step, two with the default
+          rotation, any cell size and time step as long as no particle crosses a cell in a step.
+          ``True`` takes the defaults, a dictionary changes them: ``rotation`` ("half_step", the
+          particles rotate in B at the middle of the step, or "start", in B at its start: one
+          solve only but unstable for a plasma flowing through the grid), ``tolerance`` of the
+          solve, relative, which sets the error on total energy, ``first_tolerance`` of the solve
+          that only gives B at the middle of the step, ``restart`` and ``max_iterations`` of
+          GMRES, ``shift_passes`` (0: none) and ``shift_iterations`` of the electron shift that
+          restores Gauss's law, ``report_every`` steps (0: never) print costs, ``poison_ghosts``
+          for tests. Every population needs an init ``position_seed`` shared with others of
+          opposite charge.
 
     **MHD parameters:**
 

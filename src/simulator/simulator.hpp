@@ -309,8 +309,8 @@ void Simulator<opts>::finalize_init(initializer::PHAREDict const& dict)
     auto const lbm_id = lbm_->getId(); // moved on next line
     multiphysInteg_->setLoadBalancerManager(std::move(lbm_));
 
-    integrator_ = std::make_unique<Integrator>(dict, hierarchy_, multiphysInteg_, multiphysInteg_,
-                                               loadBalancer, finalTime_, lb_info, lbm_id);
+    integrator_  = std::make_unique<Integrator>(dict, hierarchy_, multiphysInteg_, multiphysInteg_,
+                                                loadBalancer, finalTime_, lb_info, lbm_id);
     startTime_   = integrator_->currentTime();
     currentTime_ = startTime_;
 
@@ -385,8 +385,19 @@ void Simulator<opts>::fk_init(initializer::PHAREDict const& dict)
     fk_.resman_->registerResources(fk_.model_->externalFieldManager.state());
 
     multiphysInteg_->registerModel(0, maxLevelNumber_ - 1, fk_.model_);
-    multiphysInteg_->registerAndInitSolver(0, maxLevelNumber_ - 1,
-                                           std::make_unique<SolverFK>(dict["simulation"]));
+    if (dict["simulation"].contains("ecsim"))
+    {
+        // only instantiated at the order it supports
+        if constexpr (opts.interp_order == 1)
+            multiphysInteg_->registerAndInitSolver(
+                0, maxLevelNumber_ - 1,
+                std::make_unique<typename PHARETypes::FK::EcsimSolver_t>(dict["simulation"]));
+        else
+            throw std::runtime_error("FullyKineticModel: ECsim needs interp_order 1");
+    }
+    else
+        multiphysInteg_->registerAndInitSolver(0, maxLevelNumber_ - 1,
+                                               std::make_unique<SolverFK>(dict["simulation"]));
     multiphysInteg_->registerAndSetupMessengers(messengerFactory_);
 
     if (dict["simulation"].contains("diagnostics"))

@@ -42,9 +42,13 @@ namespace amr
         std::string modelIonChargeFlux;
         std::string modelIonDensity;
 
-        // fully kinetic model only: the particle current, deposited by particles and summed on
-        // patch borders
-        std::string modelCurrent;
+        // fully kinetic model only: what particles deposit on the E nodes (vectors) and on primal
+        // nodes (scalars), summed on patch borders
+        std::vector<std::string> sumBorderCurrents;
+        std::vector<std::string> sumBorderNodeFields;
+        // fully kinetic model only: scalars on primal nodes whose patch ghosts are copied from
+        // neighbor patches
+        std::vector<std::string> ghostNodeFields;
         // fully kinetic model only: the currents whose patch ghosts are copied from neighbor
         // patches (the current filter reads them)
         std::vector<std::string> ghostCurrent;
