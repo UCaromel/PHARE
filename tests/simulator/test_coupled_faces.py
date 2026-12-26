@@ -227,6 +227,31 @@ class CoupledFacesTest(unittest.TestCase):
         self.assertRuns("run_next_to_a_body(11.6)")
         self.assertRefused("run_next_to_a_body(11.4)", "too close to the inner boundary planet")
 
+    def test_the_floors_hold_after_the_step_is_redone(self):
+        """level 0 redoes its step from the state saved before it: the floors, above the initial
+        state here, must be in the state the step ends with, next to a body or not"""
+        rest = {"density": 1.0, "velocity": (0.0, 0.0, 0.0), "B": (0.5, 0.4, 0.3), "pressure": 1.0}
+        for name, body in (("no body", {}), ("body", {"inner_boundary": body_at(12.0)})):
+            with self.subTest(name):
+                sim = config(
+                    open_faces,
+                    state=rest,
+                    time_step_nbr=2,
+                    mass_density_floor=1.2,
+                    refinement_boxes={"L0": {"B0": Box((4, 8), (15, 15))}},
+                    **body,
+                )
+                dw = self.advance(sim, 2)
+                self.assertEqual(dw.getNumberOfLevels(), 2)
+                outside = [
+                    values
+                    for values in self.domain_values(dw, "rho")
+                    if values != body.get("inner_boundary", {}).get("density")
+                ]
+                self.assertGreaterEqual(np.min(outside), 1.2 * (1 - 1e-12))
+                self.simulator.reset()
+                self.simulator = None
+
     def test_a_wind_on_a_body_downstream_of_the_hybrid_level(self):
         """the body stops the wind in the MHD level only: the hybrid level sees the uniform wind,
         faster than any wave, and the body keeps the plasma out of it"""

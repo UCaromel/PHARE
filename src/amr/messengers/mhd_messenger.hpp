@@ -421,10 +421,14 @@ namespace amr
         }
 
         /**
-         * @brief The redone step filled every ghost of the level: without a body nothing is left
-         * to do. Next to a body, the covered cells keep a state of their own, evolved with
-         * other fluxes than the finer level's: they take the average of the finer cells that
-         * are not inside the body, and the body's own cells follow.
+         * @brief The redone step filled every ghost of the level: without a body nor floors
+         * nothing is left to do. Next to a body, the covered cells keep a state of their own,
+         * evolved with other fluxes than the finer level's: they take the average of the finer
+         * cells that are not inside the body, and the body's own cells follow.
+         *
+         * The step is redone from the state saved before it, not from the one its floors
+         * corrected. The floors must hold in the state the next step saves: without them here
+         * the correction is lost at every step, and the density sinks below its floor.
          *
          * A finer level of the hybrid model has no MHD state to average. Its messenger has
          * already written the covered cells and refilled the ghosts (synchronize): only the
@@ -434,15 +438,26 @@ namespace amr
                              double const time) override
         {
             auto& mhdModel = dynamic_cast<MHDModel&>(model);
-            if (!mhdModel.hasInnerBoundary())
-                return;
 
             // only the MHD levels are registered here
-            if (sameLevelBuiltOn_.contains(coarseLevel.getLevelNumber() + 1))
-            {
+            bool const average = mhdModel.hasInnerBoundary()
+                                 and sameLevelBuiltOn_.contains(coarseLevel.getLevelNumber() + 1);
+            if (average)
                 averageFinerState_(mhdModel, coarseLevel);
+
+            // on the ghosts too: a ghost takes the correction of the cell it copies
+            if (mhdModel.positivityFloors.any())
+                for (auto& patch : resourcesManager_->enumerate(coarseLevel, mhdModel.state))
+                    core::ToPrimitiveConverter<GridLayoutT>{layoutFromPatch<GridLayoutT>(*patch)}(
+                        mhdModel.gamma_, mhdModel.state.rho, mhdModel.state.rhoV,
+                        mhdModel.state.B1, mhdModel.state.Etot1, mhdModel.state.V,
+                        mhdModel.state.P, mhdModel.positivityFloors);
+
+            if (average)
                 fillStateGhosts(mhdModel.state, coarseLevel, time);
-            }
+
+            if (!mhdModel.hasInnerBoundary())
+                return;
 
             auto& state     = mhdModel.state;
             auto& ibm       = *mhdModel.innerBoundaryManager;
@@ -523,12 +538,6 @@ namespace amr
                 copyCovered(layoutFromPatch<GridLayoutT>(*patch),
                             [&](auto const& idx) { return isEvolved_(cellStatus(idx)); });
             }
-
-            if (mhdModel.positivityFloors.any())
-                for (auto& patch : rm.enumerate(coarseLevel, state))
-                    core::ToPrimitiveConverter<GridLayoutT>{layoutFromPatch<GridLayoutT>(*patch)}(
-                        mhdModel.gamma_, state.rho, state.rhoV, state.B1, state.Etot1, state.V,
-                        state.P, mhdModel.positivityFloors);
         }
 
         void postInnerBoundarySetup(IPhysicalModel& model, level_t& level,
