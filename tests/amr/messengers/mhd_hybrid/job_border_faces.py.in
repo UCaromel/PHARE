@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+#
+# MHD on level 0, hybrid on level 1, a plasma at rest, so cold and in so small a B that none of
+# its ions crosses the border of level 1: the ions test_mhd_hybrid_border_faces.cpp adds, light
+# enough for the energy they take from a cell of level 0, are the only ones to do so. PHARE_TEST_CASE: "box", level 1 is a square; "corner", it has the shape of
+# an L.
+
+import os
+
+import pyphare.pharein as ph
+from pyphare.core.box import Box
+
+boxes = {
+    "box": {"B0": Box((8, 8), (23, 23))},
+    "corner": {"B0": Box((8, 8), (23, 15)), "B1": Box((8, 16), (15, 23))},
+}[os.environ.get("PHARE_TEST_CASE", "box")]
+
+ph.Simulation(
+    time_step=0.005,
+    time_step_nbr=1,
+    cells=(32, 32),
+    dl=(0.5, 0.5),
+    refinement_boxes={"L0": boxes},
+    max_mhd_level=1,
+    model_options=["MHDModel", "HybridModel"],
+    interp_order=@INTERP@,
+    smallest_patch_size=6,
+    largest_patch_size=32,
+    reconstruction="WENOZ",
+    limiter="None",
+    riemann="Rusanov",
+    mhd_timestepper="TVDRK3",
+    hall=True,
+    refinement_limiter="mc_gate",
+)
+
+ph.MHDModel(
+    density=lambda x, y: 1.0 + 0 * x,
+    vx=lambda x, y: 0 * x,
+    vy=lambda x, y: 0 * x,
+    vz=lambda x, y: 0 * x,
+    bx=lambda x, y: 0 * x,
+    by=lambda x, y: 0 * x,
+    bz=lambda x, y: 1e-3 + 0 * x,
+    p=lambda x, y: 4e-7 + 0 * x,
+    protons={
+        "mass": 1.0,
+        "charge": 1.0,
+        "nbr_part_per_cell": 16,
+        "init": {"seed": 2026},
+    },
+)
+ph.ElectronModel(closure="isothermal", Te=0.0)

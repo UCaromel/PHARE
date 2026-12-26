@@ -198,3 +198,37 @@ else()
     set_property(TEST ${name}-${case} PROPERTY RESOURCE_LOCK ${name})
   endforeach()
 endif()
+
+
+# the border face each ion crossing the border of level 1 beside a line between two patches is
+# counted on: level 1 a square, or with a concave corner (PHARE_TEST_CASE)
+foreach(interp 1 3)
+  set(name test-mhd-hybrid-border-faces-interp${interp})
+  set(job job_border_faces_interp${interp})
+  add_executable(${name} test_mhd_hybrid_border_faces.cpp)
+  add_dependencies(${name} cpp_etc)
+  target_compile_definitions(${name} PRIVATE PHARE_TEST_INTERP=${interp} PHARE_TEST_JOB="${job}")
+  target_include_directories(${name} PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
+    ${GTEST_INCLUDE_DIRS}
+    )
+  target_link_libraries(${name} PRIVATE phare_simulator pybind11::embed ${GTEST_LIBS})
+  set(INTERP ${interp})
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/job_border_faces.py.in
+                 ${CMAKE_CURRENT_BINARY_DIR}/${job}.py @ONLY)
+  if(${PHARE_EXEC_LEVEL_MIN} GREATER ${PHARE_UNLEVELED_TEST_LEVEL}
+     OR (testMPI AND NOT forceSerialTests))
+    skip_building(${name})
+    continue()
+  endif()
+  add_phare_test_build_flags_(${name})
+  foreach(case box corner)
+    add_test(NAME ${name}-${case}
+             COMMAND sh ${PHARE_PROJECT_DIR}/res/cmake/gtest_output.sh ./${name}
+             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    set_exe_paths_(${name}-${case})
+    set_property(TEST ${name}-${case} APPEND PROPERTY ENVIRONMENT PHARE_TEST_CASE=${case})
+    set_property(TEST ${name}-${case} PROPERTY RESOURCE_LOCK ${name})
+  endforeach()
+endforeach()

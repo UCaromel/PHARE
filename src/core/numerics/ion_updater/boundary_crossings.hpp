@@ -41,15 +41,17 @@ struct BoundaryCrossing
  * (UpdaterMode::all) of the ion updater: level ghost particles entering the patch domain, domain
  * particles leaving the level. Particles moving between patches of the level are not crossings.
  * Each crossing is counted by one patch only, the one whose domain the particle enters or
- * leaves, on a border face of one of its domain cells (BorderFaceChooser).
+ * leaves, on the border face of the level nearest to it (BorderFaceChooser). That face may be one
+ * of a neighbour patch, when the particle crosses the line between the two patches as well.
  */
 template<std::size_t dim>
 struct BoundaryCrossings
 {
     CrossingVelocity velocity = CrossingVelocity::held;
+    //! the cells of the level up to BorderFaceChooser::levelWidth cells from the patch
+    std::vector<Box<int, dim>> levelBoxes;
     std::vector<BoundaryCrossing<dim>> crossings;
-    //! the m_s w of the crossings no border face of the patch near them took, 0 unless the level
-    //! border has a concave corner shared by several patches
+    //! the m_s w of the crossings no border face near them took: 0, for tests
     double unattributed = 0;
 
     void clear()
@@ -62,16 +64,20 @@ struct BoundaryCrossings
 
 /**
  * @brief The border face of the level a crossing is counted on: among the faces between a
- * domain cell of the patch (isOwned) near the inside position and a cell outside the level
- * (!inLevel), the one nearest to the outside position (positions in cell units, distances
- * scaled by the mesh size); between equally near faces, the one the outside position is
- * furthest beyond. A particle crossing one face of the border, the usual case, is counted on
- * that face; one crossing at a corner of the border on the face it went furthest through. The
- * cells near the inside position are those within one cell of it, then within two.
+ * cell of the level (inLevel) near the inside position and a cell outside the level, the one
+ * nearest to the outside position (positions in cell units, distances scaled by the mesh size);
+ * between equally near faces, the one the outside position is furthest beyond. A particle crossing
+ * one face of the border, the usual case, is counted on that face; one crossing at a corner of the
+ * border on the face it went furthest through. The cells near the inside position are those within
+ * one cell of it, then within two. The choice depends on the level only, not on how it is cut into
+ * patches.
  */
 template<std::size_t dim>
 struct BorderFaceChooser
 {
+    //! inLevel is asked about cells up to this far from that of the inside position
+    static constexpr int levelWidth = 3;
+
     std::array<double, dim> meshSize;
 
     struct Choice
@@ -82,9 +88,9 @@ struct BorderFaceChooser
         int inward = 0; //!< +1 when crossing the face along +direction enters the level
     };
 
-    template<typename IsOwned, typename InLevel>
+    template<typename InLevel>
     Choice operator()(std::array<double, dim> const& inside, std::array<double, dim> const& outside,
-                      IsOwned const& isOwned, InLevel const& inLevel) const
+                      InLevel const& inLevel) const
     {
         Point<int, dim> center;
         for (std::size_t d = 0; d < dim; ++d)
@@ -105,7 +111,7 @@ struct BorderFaceChooser
                 for (int rest = k, d = 0; d < static_cast<int>(dim); ++d, rest /= width)
                     cell[d] = center[d] - reach + rest % width;
 
-                if (!isOwned(cell))
+                if (!inLevel(cell))
                     continue;
                 for (std::size_t d = 0; d < dim; ++d)
                     for (int const side : {0, 1})

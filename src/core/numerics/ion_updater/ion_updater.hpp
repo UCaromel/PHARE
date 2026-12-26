@@ -465,8 +465,7 @@ void IonUpdater<Ions, Electromag, GridLayout>::countCrossing_(
     auto const& inside  = entering ? after : before;
     auto const& outside = entering ? before : after;
     auto const choice   = BorderFaceChooser<dimension>{dl}(
-        inside, outside, [&](auto const& cell) { return boxing.isOwned(cell); },
-        [&](auto const& cell) { return isIn(cell, boxing.nonLevelGhostBox); });
+        inside, outside, [&](auto const& cell) { return isIn(cell, crossings.levelBoxes); });
 
     double const mw = mass * particle.weight;
     if (!choice.found)

@@ -512,6 +512,10 @@ namespace amr
                 refiner.removeLevel(levelNumber);
             for (auto& refiner : depositVecBorderSums_)
                 refiner.removeLevel(levelNumber);
+            for (auto& refiner : crossingBorderSums_)
+                refiner.removeLevel(levelNumber);
+            for (auto& refiner : crossingVecBorderSums_)
+                refiner.removeLevel(levelNumber);
             chargeDensityPatchGhostsRefiners_.removeLevel(levelNumber);
             chargeFluxPatchGhostsRefiners_.removeLevel(levelNumber);
         }
@@ -958,6 +962,8 @@ namespace amr
                 return nullptr;
             auto& crossings    = crossings_[patch.getGlobalId()];
             crossings.velocity = crossingVelocity_;
+            if (crossings.levelBoxes.empty())
+                crossings.levelBoxes = inLevelBoxes_.at(patch.getGlobalId());
             return &crossings;
         }
 
@@ -1391,10 +1397,16 @@ namespace amr
 
             inLevelBoxes_.clear();
             crossings_.clear();
-            auto const sameLevel = makeSameLevelNeighbors(*hierarchy, levelNumber);
+            auto const levelBoxes = periodicImagesOfLevelBoxes<dimension>(*hierarchy, *level);
             for (auto const& patch : *level)
-                inLevelBoxes_.emplace(patch->getGlobalId(),
-                                      makeNonLevelGhostBoxFor<GridLayoutT>(*patch, sameLevel));
+            {
+                auto const around = core::grow(phare_box_from<dimension>(patch->getBox()),
+                                               core::BorderFaceChooser<dimension>::levelWidth);
+                auto& inLevel     = inLevelBoxes_[patch->getGlobalId()];
+                for (auto const& [box, _] : levelBoxes)
+                    if (auto const near = around * box)
+                        inLevel.push_back(*near);
+            }
             PHARE_DEBUG_DO(checkLevelGhostOwnership<GridLayoutT>(
                                *hierarchy, *level, [&](auto const& patch) -> auto const& {
                                    return levelGhostOwnership_.at(patch.getGlobalId());
@@ -1409,6 +1421,10 @@ namespace amr
             for (auto& refiner : depositBorderSums_)
                 refiner.registerLevel(hierarchy, level);
             for (auto& refiner : depositVecBorderSums_)
+                refiner.registerLevel(hierarchy, level);
+            for (auto& refiner : crossingBorderSums_)
+                refiner.registerLevel(hierarchy, level);
+            for (auto& refiner : crossingVecBorderSums_)
                 refiner.registerLevel(hierarchy, level);
             chargeDensityPatchGhostsRefiners_.registerLevel(hierarchy, level);
             chargeFluxPatchGhostsRefiners_.registerLevel(hierarchy, level);
@@ -2008,6 +2024,21 @@ namespace amr
                     std::make_shared<
                         TensorFieldGhostInterpOverlapFillPattern<GridLayoutT, /*rank_=*/1>>());
 
+            // the fluxes of the particles crossing the border on the face of a neighbour patch
+            crossingBorderSums_.clear();
+            crossingVecBorderSums_.clear();
+            core::for_N<dimension>([&](auto const direction) {
+                auto const flux = fluxOf_<direction>(pointFlux_);
+                for (auto const* field : {&flux.rho, &flux.Etot})
+                    crossingBorderSums_.emplace_back(mhdRM_).addStaticRefiner(
+                        field->name(), nullptr, field->name(),
+                        std::make_shared<FieldGhostInterpOverlapFillPattern<MHDLayout>>());
+                crossingVecBorderSums_.emplace_back(mhdRM_).addStaticRefiner(
+                    flux.rhoV.name(), nullptr, flux.rhoV.name(),
+                    std::make_shared<
+                        TensorFieldGhostInterpOverlapFillPattern<MHDLayout, /*rank_=*/1>>());
+            });
+
             // as HybridHybridMessengerStrategy, after a finer hybrid level synchronized
             chargeDensityPatchGhostsRefiners_.addStaticRefiner(hybridInfo.modelIonDensity, nullptr,
                                                                hybridInfo.modelIonDensity,
@@ -2334,7 +2365,8 @@ namespace amr
 
         /**
          * @brief Adds to the flux sums, on the border faces of the level, the fluxes of the
-         * particles that crossed them during the MHD step: a crossing of m w (w the weight, the
+         * particles that crossed them during the MHD step, those a patch counted on the face of
+         * a neighbour included (addNeighbourCrossings_): a crossing of m w (w the weight, the
          * density per particle) through a face of normal d moves m w dV, dV the cell volume,
          * through dV / dl_d of face area over the duration dt of the step: m w dl_d / dt for the
          * mass, times v for the momentum, times v^2 / 2 for the energy (crossings only). The
@@ -2345,20 +2377,34 @@ namespace amr
         void addCrossingFluxes_(level_t& level)
         {
             double const dt = afterPushCoarseTime_ - beforePushCoarseTime_;
-            auto& sum       = *fluxSum_;
-            for (auto& patch : mhdRM_->enumerate(level, sum))
+            // pointFlux_ is free until the next evaluation of the fluxes
+            auto& sum = *fluxSum_;
+            for (auto& patch : mhdRM_->enumerate(level, sum, pointFlux_))
             {
+                pointFlux_.zero();
                 auto const it = crossings_.find(patch->getGlobalId());
                 if (it == crossings_.end())
                     continue;
                 auto const layout = layoutFromPatch<MHDLayout>(*patch);
                 auto const dl     = layout.meshSize();
+                auto const domain   = layout.AMRBox();
+                auto const& inLevel = inLevelBoxes_.at(patch->getGlobalId());
                 for (auto const& crossing : it->second.crossings)
                     core::for_N<dimension>([&](auto const direction) {
                         constexpr std::size_t d = direction;
                         if (crossing.direction != d)
                             return;
-                        auto f           = fluxOf_<d>(sum);
+                        // the cell of the level beside the face: of this patch alone, or not
+                        // (patches may overlap)
+                        auto inside = crossing.face;
+                        if (!core::isIn(inside, inLevel))
+                            inside[d] -= 1;
+                        bool const ofThisPatchOnly
+                            = core::isIn(inside, domain)
+                              and std::ranges::count_if(inLevel, [&](auto const& box) {
+                                      return core::isIn(inside, box);
+                                  }) == 1;
+                        auto f           = fluxOf_<d>(ofThisPatchOnly ? sum : pointFlux_);
                         auto const local = layout.AMRToLocal(crossing.face);
                         double const m   = crossing.mass * dl[d] / dt;
                         f.rho(local) += m;
@@ -2369,6 +2415,35 @@ namespace amr
                             f.rhoV(components_[c])(local) += m * v[c];
                         f.Etot(local) += 0.5 * m * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
                     });
+            }
+            addNeighbourCrossings_(level);
+        }
+
+
+        // pointFlux_ holds on each patch the fluxes of the particles it counted on faces that are
+        // not its own only, most in its ghosts, and zero elsewhere: their sum over the patches is
+        // added to the flux sums of those with these faces in their domain.
+        void addNeighbourCrossings_(level_t& level)
+        {
+            for (auto& border : crossingBorderSums_)
+                border.fill(level.getLevelNumber(), afterPushCoarseTime_);
+            for (auto& border : crossingVecBorderSums_)
+                border.fill(level.getLevelNumber(), afterPushCoarseTime_);
+
+            for (auto& patch : mhdRM_->enumerate(level, *fluxSum_, pointFlux_))
+            {
+                auto const layout = layoutFromPatch<MHDLayout>(*patch);
+                core::for_N<dimension>([&](auto const direction) {
+                    constexpr std::size_t d = direction;
+                    auto to                 = fluxOf_<d>(*fluxSum_);
+                    auto const from         = fluxOf_<d>(pointFlux_);
+                    layout.evalOnBox(to.rho, [&](auto const&... ijk) {
+                        to.rho(ijk...) += from.rho(ijk...);
+                        for (auto const c : components_)
+                            to.rhoV(c)(ijk...) += from.rhoV(c)(ijk...);
+                        to.Etot(ijk...) += from.Etot(ijk...);
+                    });
+                });
             }
         }
 
@@ -2751,8 +2826,8 @@ namespace amr
         SAMRAI::xfer::RefineAlgorithm domainParticlesCopy_;
 
         std::map<SAMRAI::hier::GlobalId, core::LevelGhostOwnership<dimension>> levelGhostOwnership_;
-        //! per patch, its box and the parts of its particle ghost box in the level (the
-        //! ion updater's, amr::makeNonLevelGhostBoxFor): a cell outside them is outside the level
+        //! per patch, the cells of the level up to BorderFaceChooser::levelWidth cells from it,
+        //! periodic images included: there, a cell outside these boxes is outside the level
         std::map<SAMRAI::hier::GlobalId, std::vector<core::Box<int, dimension>>> inLevelBoxes_;
         //! per patch, the particles crossing the border of the level since the MHD step start
         std::map<SAMRAI::hier::GlobalId, Crossings> crossings_;
@@ -2785,6 +2860,10 @@ namespace amr
         std::vector<RefinerPool<HybResMan, RefinerType::PatchFieldBorderSum>> depositBorderSums_;
         std::vector<RefinerPool<HybResMan, RefinerType::PatchVecFieldBorderSum>>
             depositVecBorderSums_;
+        // the fluxes of the crossings counted on faces of neighbour patches (addCrossingFluxes_)
+        std::vector<RefinerPool<MHDResMan, RefinerType::PatchFieldBorderSum>> crossingBorderSums_;
+        std::vector<RefinerPool<MHDResMan, RefinerType::PatchVecFieldBorderSum>>
+            crossingVecBorderSums_;
 
         // fluxes at the last and at the previous evaluation, the MHD solver's flux sums and E
         // sum (on this level, see registerReturnComms_), the hybrid solver's E and E sum
