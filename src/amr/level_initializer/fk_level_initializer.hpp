@@ -19,6 +19,7 @@
 #include "initializer/data_provider.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace PHARE::solver
 {
@@ -73,6 +74,11 @@ public:
             throw std::runtime_error("FKLevelInitializer: regrids are not supported yet");
         if (levelNumber != 0 and explicit_)
             throw std::runtime_error("FKLevelInitializer: several levels need ECsim");
+        // E would be the one of the start, or 0. Restarts are not supported: runs start at 0
+        if (levelNumber != 0 and initDataTime != 0.)
+            throw std::runtime_error("FKLevelInitializer: level " + std::to_string(levelNumber)
+                                     + " appears at time " + std::to_string(initDataTime)
+                                     + ", levels created after the start are not supported yet");
 
         auto& fkModel     = static_cast<FKModel&>(model);
         auto& fkMessenger = dynamic_cast<Messenger&>(messenger);

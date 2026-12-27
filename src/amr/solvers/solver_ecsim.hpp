@@ -983,6 +983,7 @@ void SolverEcsim<FKModel, AMR_Types>::advanceLevel(hierarchy_t const& hierarchy,
         advanceAllLevels_(hierarchy, model, dt, newTime);
     else
     {
+        composite_.reset(); // finer levels may just have been removed
         auto& messenger   = dynamic_cast<Messenger&>(fromCoarserMessenger);
         auto& level       = boxings_.setup_level(hierarchy, levelNumber);
         auto const& boxes = boxings_[levelNumber].patches;
