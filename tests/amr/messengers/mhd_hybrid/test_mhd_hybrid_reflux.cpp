@@ -538,24 +538,14 @@ TEST(MHDHybridReflux, PoyntingFluxOfUniformFieldsIsExBThroughEveryFace)
     Vec3 const E{0.3, -0.7, 0.45}, B{1.1, 0.35, -0.6};
     auto const S = cross(E, B);
 
-    // the convention of the MHD energy flux for a given E (MHDEquations::non_ideal_contributions):
-    // the flux along d gains (E x B)_d
-    PHARE::core::MHDEquations const equations{5. / 3., 0.};
-    PHARE::core::PerIndexVector<double> const Et{E[0], E[1], E[2]}, Bt{B[0], B[1], B[2]};
-    std::array<double, 2> mhd{};
-    {
-        PHARE::core::PerIndexVector<double> FB{0., 0., 0.};
-        equations.non_ideal_contributions<PHARE::core::Direction::X>(Et, Bt, FB, mhd[0]);
-        equations.non_ideal_contributions<PHARE::core::Direction::Y>(Et, Bt, FB, mhd[1]);
-    }
-
+    // the MHD energy flux along d gains (E x B)_d for a given E (Godunov::non_ideal_energy_flux_)
     // the time integral over the MHD step of the flux through a face of area A is the sum
     // times dt A: the sum is (E x B)_d, the integral (E x B)_d dt A
     double maxError = 0;
     for (auto const& f : poyntingSums(n, uniform(E), uniform(B)))
     {
         maxError = std::max(maxError, std::abs(f.value - S[f.d]));
-        EXPECT_NEAR(f.value, mhd[f.d], 1e-14) << "direction " << f.d;
+        EXPECT_NEAR(f.value, S[f.d], 1e-14) << "direction " << f.d;
     }
     std::cout << "uniform E, B: max |Poynting sum - (E x B)_d| " << maxError << "\n";
     EXPECT_LT(maxError, 1e-14);
