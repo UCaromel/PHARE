@@ -8,6 +8,8 @@
 #include "core/numerics/pusher/particle_lanes.hpp"
 #include "core/numerics/pusher/hyb_xsimd.hpp"
 #include "core/numerics/interpolator/interpolator.hpp"
+#include "core/numerics/interpolator/cell_polynomial.hpp"
+#include "core/data/ndarray/ndarray_vector.hpp"
 #include "core/data/grid/gridlayoutdefs.hpp"
 #include "core/models/quantities/hybrid_quantities.hpp"
 
@@ -22,7 +24,9 @@
 #include <iterator>
 #include <algorithm>
 #include <string>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace PHARE::core
@@ -432,7 +436,7 @@ public:
         cellDep.begin(targets, fields.amrToLocal, /*withMargin=*/true);
 
         typename CellDep::RowBlock row[CellDep::maxRowBlocks];
-        CellCache<nbrPointsSupport(Interpolator::interp_order)> cache;
+        CellCache<static_cast<int>(Interpolator::interp_order)> cache;
 
         auto pushRow = [&](std::array<int, dim> const& cell, std::size_t const first,
                            std::size_t const last) {
@@ -941,8 +945,33 @@ private:
     }
 
 
-    // interpolation of one component on the block lanes, same sum order as MeshToParticle
-    template<std::size_t nbrPts, typename Starts, typename Weights>
+    // the stencil data (start indices or weights) of a component along iDim: E and B are read with
+    // the weights on the primal nodes, averaged to the dual ones where the component is dual
+    // (Interpolator::gatherWeights_), one more node than along a primal direction
+    template<auto quantity, std::size_t iDim>
+    [[gnu::always_inline]] static auto const* along_(auto const& dual, auto const& primal)
+    {
+        constexpr auto centerings = GridLayout::centering(quantity);
+        if constexpr (centerings[iDim] == QtyCentering::dual)
+            return &dual[iDim];
+        else
+            return &primal[iDim];
+    }
+
+    // number of nodes along each direction of the stencil a component is read on
+    template<auto quantity, std::size_t nbrPrimal>
+    static constexpr std::array<std::size_t, dim> nbrGatherNodes_()
+    {
+        auto const centerings = GridLayout::centering(quantity);
+        std::array<std::size_t, dim> nbrNodes{};
+        for (std::size_t iDim = 0; iDim < dim; ++iDim)
+            nbrNodes[iDim] = nbrPrimal + (centerings[iDim] == QtyCentering::dual ? 1 : 0);
+        return nbrNodes;
+    }
+
+    // interpolation of one component on the block lanes, same sum order as MeshToParticle.
+    // starts, weights: per direction, pointers to the lanes and to the [node][lane] array
+    template<std::array<std::size_t, dim> nbrNodes, typename Starts, typename Weights>
     [[gnu::always_inline]] static void gatherBlock_(BlockField const& f, Starts const& starts,
                                                     Weights const& weights,
                                                     double (&out)[blockSize])
@@ -955,7 +984,7 @@ private:
             for (std::size_t l = 0; l < blockSize; ++l)
             {
                 double acc = 0.;
-                for (std::size_t ix = 0; ix < nbrPts; ++ix)
+                for (std::size_t ix = 0; ix < nbrNodes[0]; ++ix)
                     acc += data[(*xs)[l] + static_cast<int>(ix)] * (*xw)[ix][l];
                 out[l] = acc;
             }
@@ -968,11 +997,11 @@ private:
             for (std::size_t l = 0; l < blockSize; ++l)
             {
                 double acc = 0.;
-                for (std::size_t ix = 0; ix < nbrPts; ++ix)
+                for (std::size_t ix = 0; ix < nbrNodes[0]; ++ix)
                 {
                     int const row = ((*xs)[l] + static_cast<int>(ix)) * ny + (*ys)[l];
                     double Y      = 0.;
-                    for (std::size_t iy = 0; iy < nbrPts; ++iy)
+                    for (std::size_t iy = 0; iy < nbrNodes[1]; ++iy)
                         Y += data[row + static_cast<int>(iy)] * (*yw)[iy][l];
                     acc += Y * (*xw)[ix][l];
                 }
@@ -988,17 +1017,17 @@ private:
             for (std::size_t l = 0; l < blockSize; ++l)
             {
                 double acc = 0.;
-                for (std::size_t ix = 0; ix < nbrPts; ++ix)
+                for (std::size_t ix = 0; ix < nbrNodes[0]; ++ix)
                 {
                     double Y = 0.;
-                    for (std::size_t iy = 0; iy < nbrPts; ++iy)
+                    for (std::size_t iy = 0; iy < nbrNodes[1]; ++iy)
                     {
                         int const row = (((*xs)[l] + static_cast<int>(ix)) * ny + (*ys)[l]
                                          + static_cast<int>(iy))
                                             * nz
                                         + (*zs)[l];
                         double Z = 0.;
-                        for (std::size_t iz = 0; iz < nbrPts; ++iz)
+                        for (std::size_t iz = 0; iz < nbrNodes[2]; ++iz)
                             Z += data[row + static_cast<int>(iz)] * (*zw)[iz][l];
                         Y += Z * (*yw)[iy][l];
                     }
@@ -1010,27 +1039,34 @@ private:
     }
 
 
-    // start indices and weights of the block lanes, as Interpolator::localIndexAndWeights_
-    template<typename Interpolator_t, QtyCentering centering, std::size_t nbrPts, typename Delta>
-    [[gnu::always_inline]] static void
-    indexAndWeightsBlock_(int const (&localCell)[dim][blockSize], Delta const& delta,
-                          int (&starts)[dim][blockSize], double (&weights)[dim][nbrPts][blockSize])
+    // start indices and weights of the block lanes on the primal and on the dual nodes, as
+    // Interpolator::gatherWeights_
+    template<typename Interpolator_t, std::size_t nbrPts, typename Delta>
+    [[gnu::always_inline]] static void gatherWeightsBlock_(
+        int const (&localCell)[dim][blockSize], Delta const& delta,
+        int (&dualStarts)[dim][blockSize], double (&dualWeights)[dim][nbrPts + 1][blockSize],
+        int (&primalStarts)[dim][blockSize], double (&primalWeights)[dim][nbrPts][blockSize])
     {
-        constexpr auto order = Interpolator_t::interp_order;
+        constexpr auto order  = Interpolator_t::interp_order;
+        constexpr auto primal = QtyCentering::primal;
         for (std::size_t iDim = 0; iDim < dim; ++iDim)
             for (std::size_t l = 0; l < blockSize; ++l)
             {
                 double const d = delta[iDim][l];
                 int const lc   = localCell[iDim][l];
                 int const s
-                    = lc
-                      - Interpolator_t::template computeStartLeftShift<QtyCentering, centering>(d);
+                    = lc - Interpolator_t::template computeStartLeftShift<QtyCentering, primal>(d);
                 std::array<double, nbrPts> w;
+                std::array<double, nbrPts + 1> averaged;
                 Weighter<order>{}.computeWeight(
-                    PHARE::core::detail::interpolator_relative_position<centering>(d, lc - s), w);
-                starts[iDim][l] = s;
+                    PHARE::core::detail::interpolator_relative_position<primal>(d, lc - s), w);
+                averagePrimalWeightsToDual(w, averaged);
+                primalStarts[iDim][l] = s;
+                dualStarts[iDim][l]   = s - 1;
                 for (std::size_t k = 0; k < nbrPts; ++k)
-                    weights[iDim][k][l] = w[k];
+                    primalWeights[iDim][k][l] = w[k];
+                for (std::size_t k = 0; k < nbrPts + 1; ++k)
+                    dualWeights[iDim][k][l] = averaged[k];
             }
     }
 
@@ -1101,24 +1137,17 @@ private:
         }
 
         int dStarts[dim][blockSize], pStarts[dim][blockSize];
-        double dWeights[dim][nbrPts][blockSize], pWeights[dim][nbrPts][blockSize];
-        indexAndWeightsBlock_<Interpolator_t, QtyCentering::dual>(localCell, b.delta, dStarts,
-                                                                  dWeights);
-        indexAndWeightsBlock_<Interpolator_t, QtyCentering::primal>(localCell, b.delta, pStarts,
-                                                                    pWeights);
+        double dWeights[dim][nbrPts + 1][blockSize], pWeights[dim][nbrPts][blockSize];
+        gatherWeightsBlock_<Interpolator_t, nbrPts>(localCell, b.delta, dStarts, dWeights, pStarts,
+                                                    pWeights);
 
         double EB[6][blockSize];
         auto gather = [&]<auto quantity>(std::size_t const c) {
-            constexpr auto centerings = GridLayout::centering(quantity);
-            auto starts               = [&]<std::size_t... i>(std::index_sequence<i...>) {
-                return std::make_tuple(
-                    (centerings[i] == QtyCentering::primal ? &pStarts[i] : &dStarts[i])...);
+            [&]<std::size_t... i>(std::index_sequence<i...>) {
+                gatherBlock_<nbrGatherNodes_<quantity, nbrPts>()>(
+                    f.EB[c], std::make_tuple(along_<quantity, i>(dStarts, pStarts)...),
+                    std::make_tuple(along_<quantity, i>(dWeights, pWeights)...), EB[c]);
             }(std::make_index_sequence<dim>{});
-            auto weights = [&]<std::size_t... i>(std::index_sequence<i...>) {
-                return std::make_tuple(
-                    (centerings[i] == QtyCentering::primal ? &pWeights[i] : &dWeights[i])...);
-            }(std::make_index_sequence<dim>{});
-            gatherBlock_<nbrPts>(f.EB[c], starts, weights, EB[c]);
         };
         gather.template operator()<Scalar::Ex>(0);
         gather.template operator()<Scalar::Ey>(1);
@@ -1172,14 +1201,14 @@ private:
     }
 
     /** one component interpolated on the lanes (gatherBlock_): the stencil rows along the last
-     * (contiguous) index loaded as one row of 4 doubles per lane and transposed
+     * (contiguous) index loaded as one row of doubles per lane and transposed
      * (hyb::xs::loadRows), the fma chain as GCC contracts gatherBlock_ (bitwise with the AutoVec
      * backend). Row loads are faster than indexed loads (vgatherdpd) at all orders.
      */
-    template<std::size_t nbrPts>
-    [[gnu::always_inline]] static hyb::xs::bd
-    gatherXs_(BlockField const& f, hyb::xs::bi const* (&starts)[dim],
-              hyb::xs::bd const (*(&weights)[dim])[nbrPts])
+    template<std::array<std::size_t, dim> nbrNodes>
+    [[gnu::always_inline]] static hyb::xs::bd gatherXs_(BlockField const& f,
+                                                        hyb::xs::bi const* const (&starts)[dim],
+                                                        hyb::xs::bd const* const (&weights)[dim])
     {
         constexpr int W = 4;
         using namespace hyb::xs;
@@ -1187,41 +1216,45 @@ private:
         int size           = 1;
         for (std::size_t i = 0; i < dim; ++i)
             size *= static_cast<int>(f.shape[i]);
-        bi const last(static_cast<int>(nbrPts) - 1);
+        // the last node of the stencil along each direction
+        auto const last = [](std::size_t const iDim) __attribute__((always_inline)) {
+            return bi(static_cast<int>(nbrNodes[iDim]) - 1);
+        };
         bd acc(0.);
-        bd cols[nbrPts];
+        bd cols[nbrNodes[dim - 1]];
         if constexpr (dim == 1)
         {
             bi const row = *starts[0];
             loadRows(data, row, size, xsimd::any(row > bi(size - W)), cols);
-            for (std::size_t ix = 0; ix < nbrPts; ++ix)
-                acc = xsimd::fma(cols[ix], (*weights[0])[ix], acc);
+            for (std::size_t ix = 0; ix < nbrNodes[0]; ++ix)
+                acc = xsimd::fma(cols[ix], weights[0][ix], acc);
         }
         else if constexpr (dim == 2)
         {
             bi const ny(static_cast<int>(f.shape[1]));
             // rows grow with ix: the last one bounds them all
-            bool const edge = xsimd::any((*starts[0] + last) * ny + *starts[1] > bi(size - W));
-            for (std::size_t ix = 0; ix < nbrPts; ++ix)
+            bool const edge = xsimd::any((*starts[0] + last(0)) * ny + *starts[1] > bi(size - W));
+            for (std::size_t ix = 0; ix < nbrNodes[0]; ++ix)
             {
                 bi const row = (*starts[0] + bi(static_cast<int>(ix))) * ny + *starts[1];
                 loadRows(data, row, size, edge, cols);
                 bd Y(0.);
-                for (std::size_t iy = 0; iy < nbrPts; ++iy)
-                    Y = xsimd::fma(cols[iy], (*weights[1])[iy], Y);
-                acc = xsimd::fma(Y, (*weights[0])[ix], acc);
+                for (std::size_t iy = 0; iy < nbrNodes[1]; ++iy)
+                    Y = xsimd::fma(cols[iy], weights[1][iy], Y);
+                acc = xsimd::fma(Y, weights[0][ix], acc);
             }
         }
         else
         {
             bi const ny(static_cast<int>(f.shape[1]));
             bi const nz(static_cast<int>(f.shape[2]));
-            bool const edge = xsimd::any(
-                ((*starts[0] + last) * ny + *starts[1] + last) * nz + *starts[2] > bi(size - W));
-            for (std::size_t ix = 0; ix < nbrPts; ++ix)
+            bool const edge
+                = xsimd::any(((*starts[0] + last(0)) * ny + *starts[1] + last(1)) * nz + *starts[2]
+                             > bi(size - W));
+            for (std::size_t ix = 0; ix < nbrNodes[0]; ++ix)
             {
                 bd Y(0.);
-                for (std::size_t iy = 0; iy < nbrPts; ++iy)
+                for (std::size_t iy = 0; iy < nbrNodes[1]; ++iy)
                 {
                     bi const row = ((*starts[0] + bi(static_cast<int>(ix))) * ny + *starts[1]
                                     + bi(static_cast<int>(iy)))
@@ -1229,11 +1262,11 @@ private:
                                    + *starts[2];
                     loadRows(data, row, size, edge, cols);
                     bd Z(0.);
-                    for (std::size_t iz = 0; iz < nbrPts; ++iz)
-                        Z = xsimd::fma(cols[iz], (*weights[2])[iz], Z);
-                    Y = xsimd::fma(Z, (*weights[1])[iy], Y);
+                    for (std::size_t iz = 0; iz < nbrNodes[2]; ++iz)
+                        Z = xsimd::fma(cols[iz], weights[2][iz], Z);
+                    Y = xsimd::fma(Z, weights[1][iy], Y);
                 }
-                acc = xsimd::fma(Y, (*weights[0])[ix], acc);
+                acc = xsimd::fma(Y, weights[0][ix], acc);
             }
         }
         return acc;
@@ -1348,26 +1381,28 @@ private:
         using Scalar                 = HybridQuantity::Scalar;
 
         bi dS[dim], pS[dim];
-        bd dW[dim][nbrPts], pW[dim][nbrPts];
+        bd dW[dim][nbrPts + 1], pW[dim][nbrPts];
         for (std::size_t iDim = 0; iDim < dim; ++iDim)
         {
             bi const localCell = cell[iDim] + bi(f.amrToLocal[iDim]);
-            startAndWeights<order, true>(localCell, delta[iDim], dS[iDim], dW[iDim]);
-            startAndWeights<order, false>(localCell, delta[iDim], pS[iDim], pW[iDim]);
+            // as Interpolator::gatherWeights_
+            startAndWeights<order>(localCell, delta[iDim], pS[iDim], pW[iDim]);
+            dS[iDim] = pS[iDim] - bi(1);
+            averagePrimalWeightsToDual(pW[iDim], dW[iDim]);
         }
 
         // always_inline: GCC otherwise outlines the lambda
         auto gather = [&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
             constexpr auto centerings = GridLayout::centering(quantity);
             bi const* starts[dim];
-            bd const(*weights[dim])[nbrPts];
+            bd const* weights[dim];
             for (std::size_t i = 0; i < dim; ++i)
             {
                 bool const primal = centerings[i] == QtyCentering::primal;
                 starts[i]         = primal ? &pS[i] : &dS[i];
-                weights[i]        = primal ? &pW[i] : &dW[i];
+                weights[i]        = primal ? pW[i] : dW[i];
             }
-            EB[c] = gatherXs_<nbrPts>(f.EB[c], starts, weights);
+            EB[c] = gatherXs_<nbrGatherNodes_<quantity, nbrPts>()>(f.EB[c], starts, weights);
         };
         bool unionDone = false;
         if constexpr (!std::is_same_v<std::decay_t<UnionGather>, std::nullptr_t>)
@@ -1417,50 +1452,45 @@ private:
     // ---- cell kernels: same-cell gather on sorted domain arrays ----
     //
     // Blocks are formed per cell row (pushBlocks_). At mid step, a block whose lanes all sit in
-    // the row's cell is "uniform": per direction, the stencil start of a component is either
-    // fixed or one of two values (lc - o - 1 + (delta >= .5)):
-    //   order 1: primal fixed, dual shifts; order 2: primal shifts, dual fixed;
-    //   order 3: primal fixed, dual shifts.
-    // The per-direction union of the two stencils (nbrPts + 1 nodes where it shifts) is loaded
+    // the row's cell is "uniform": per direction, the stencil starts at a fixed node at orders 1
+    // and 3, and at one of two nodes at order 2 (one further right if delta >= .5), for primal and
+    // dual components alike (the dual stencil starts one node left of the primal one).
+    // The per-direction union of the stencils of the cell (one node more at order 2) is loaded
     // from the field once per cell and component (CellCache), and every lane picks its stencil
-    // out of it by a select on delta < .5 along the shifting directions. The weights, the
-    // products and the order of the fma chain are those of gatherXs_, only where the values come
-    // from changes, so the result is bitwise that of gatherXs_.
+    // out of it, at order 2 by a select on delta < .5. The weights, the products and the order of
+    // the fma chain are those of gatherXs_, only where the values come from changes, so the result
+    // is bitwise that of gatherXs_.
     // The sort keys stay cells (not half cells): the rows, the box queries of the messengers and
     // the deposit windows are per cell, and half-cell keys would cut the lane fill of a row by
-    // 2^dim. The select costs one blend per shifting direction, applied to the partial sums of
-    // the outer directions (one chain per union row) and to the values of the last direction.
+    // 2^dim. The select costs one blend per direction, applied to the partial sums of the outer
+    // directions (one chain per union row) and to the values of the last direction.
+
+    // whether the stencil start depends on the half of the cell the particle is in
+    static constexpr bool startShifts_(int const order) { return order == 2; }
 
     // lc - (stencil start when delta < .5): the union starts there
     static constexpr int unionOffset_(int const order, bool const dual)
     {
-        if (order == 1)
-            return dual ? 1 : 0;
-        if (order == 2)
-            return 1;
-        return dual ? 2 : 1;
+        return (order == 1 ? 0 : 1) + (dual ? 1 : 0);
     }
 
-    template<int order, typename Centerings>
-    static constexpr std::array<bool, dim> unionShift_(Centerings const& centerings)
+    // number of nodes of the union along each direction, from those of the stencil
+    static constexpr std::array<std::size_t, dim>
+    nbrUnionNodes_(std::array<std::size_t, dim> nbrNodes, bool const shifts)
     {
-        std::array<bool, dim> shift{};
-        for (std::size_t i = 0; i < dim; ++i)
-            shift[i] = (centerings[i] == QtyCentering::dual) != (order == 2);
-        return shift;
+        for (auto& nbr : nbrNodes)
+            nbr += shifts ? 1 : 0;
+        return nbrNodes;
     }
-
-    // order 1: a row of coefficients along the last direction (2 or 3) is stored as 4 doubles
-    static constexpr int basisRow = 4;
 
     // the six field unions of one cell (union of the stencils of the particles of the cell)
-    template<std::size_t nbrPts>
+    template<int order>
     struct CellCache
     {
         static constexpr std::size_t maxU = [] {
-            std::size_t n = std::max<std::size_t>(nbrPts + 1, basisRow);
-            for (std::size_t i = 1; i < dim; ++i)
-                n *= nbrPts + 1;
+            std::size_t n = 1;
+            for (std::size_t i = 0; i < dim; ++i) // the widest stencil is dual along i
+                n *= nbrPointsSupport(order) + 1 + (startShifts_(order) ? 1 : 0);
             return n;
         }();
         alignas(64) double U[6][maxU];
@@ -1468,15 +1498,15 @@ private:
     };
 
     // the union of the component on cell (local index lc): U[i0][i1][i2] row-major, sizes
-    // nbrPts + Shift[d]
-    template<std::size_t nbrPts, std::array<bool, dim> Shift, int order, typename Centerings>
+    // nbrUnion
+    template<std::array<std::size_t, dim> nbrUnion, int order, typename Centerings>
     [[gnu::always_inline]] static void loadUnion_(BlockField const& f, Centerings const& centerings,
                                                   std::array<int, dim> const& lc, double* U)
     {
         std::array<int, dim> b;
         for (std::size_t i = 0; i < dim; ++i)
             b[i] = lc[i] - unionOffset_(order, centerings[i] == QtyCentering::dual);
-        constexpr int U0   = nbrPts + Shift[0];
+        constexpr int U0   = nbrUnion[0];
         double const* data = f.data;
         if constexpr (dim == 1)
         {
@@ -1485,7 +1515,7 @@ private:
         }
         else if constexpr (dim == 2)
         {
-            constexpr int U1 = nbrPts + Shift[1];
+            constexpr int U1 = nbrUnion[1];
             int const ny     = f.shape[1];
             for (int i = 0; i < U0; ++i)
                 for (int j = 0; j < U1; ++j)
@@ -1493,8 +1523,8 @@ private:
         }
         else
         {
-            constexpr int U1 = nbrPts + Shift[1];
-            constexpr int U2 = nbrPts + Shift[2];
+            constexpr int U1 = nbrUnion[1];
+            constexpr int U2 = nbrUnion[2];
             int const ny     = f.shape[1];
             int const nz     = f.shape[2];
             for (int i = 0; i < U0; ++i)
@@ -1507,41 +1537,41 @@ private:
 
     /** gatherXs_ from a union: chain of direction D over the union block U (directions >= D).
      * Same fma chain as gatherXs_: innermost acc = fma(value, w, acc) from 0, outer
-     * acc = fma(partial sum, w, acc) from 0. On a shifting direction lane l uses union row
+     * acc = fma(partial sum, w, acc) from 0. If the stencil start shifts, lane l uses union row
      * i + 1 - (delta_l < .5): for the last direction a select of the two values, for the outer
      * ones a select of the two partial sums (each computed with the same chain as gatherXs_).
      */
-    template<std::size_t nbrPts, std::array<bool, dim> Shift, std::size_t D = 0>
+    template<std::array<std::size_t, dim> nbrNodes, bool shifts, std::size_t D = 0>
     [[gnu::always_inline]] static hyb::xs::bd
     unionChainXs_(double const* U, hyb::xs::bm const (&m)[dim],
-                  hyb::xs::bd const (*(&weights)[dim])[nbrPts])
+                  hyb::xs::bd const* const (&weights)[dim])
     {
         using namespace hyb::xs;
-        constexpr std::size_t stride = [] {
+        constexpr auto nbrUnion      = nbrUnionNodes_(nbrNodes, shifts);
+        constexpr std::size_t stride = [nbrUnion] {
             std::size_t s = 1;
             for (std::size_t e = D + 1; e < dim; ++e)
-                s *= nbrPts + Shift[e];
+                s *= nbrUnion[e];
             return s;
         }();
         bd acc(0.);
         if constexpr (D == dim - 1)
         {
-            for (std::size_t i = 0; i < nbrPts; ++i)
+            for (std::size_t i = 0; i < nbrNodes[D]; ++i)
             {
-                bd const val = Shift[D] ? xsimd::select(m[D], bd(U[i]), bd(U[i + 1])) : bd(U[i]);
-                acc          = xsimd::fma(val, (*weights[D])[i], acc);
+                bd const val = shifts ? xsimd::select(m[D], bd(U[i]), bd(U[i + 1])) : bd(U[i]);
+                acc          = xsimd::fma(val, weights[D][i], acc);
             }
         }
         else
         {
-            constexpr std::size_t R = nbrPts + Shift[D];
-            bd S[R];
-            for (std::size_t r = 0; r < R; ++r)
-                S[r] = unionChainXs_<nbrPts, Shift, D + 1>(U + r * stride, m, weights);
-            for (std::size_t i = 0; i < nbrPts; ++i)
+            bd S[nbrUnion[D]];
+            for (std::size_t r = 0; r < nbrUnion[D]; ++r)
+                S[r] = unionChainXs_<nbrNodes, shifts, D + 1>(U + r * stride, m, weights);
+            for (std::size_t i = 0; i < nbrNodes[D]; ++i)
             {
-                bd const val = Shift[D] ? xsimd::select(m[D], S[i], S[i + 1]) : S[i];
-                acc          = xsimd::fma(val, (*weights[D])[i], acc);
+                bd const val = shifts ? xsimd::select(m[D], S[i], S[i + 1]) : S[i];
+                acc          = xsimd::fma(val, weights[D][i], acc);
             }
         }
         return acc;
@@ -1567,12 +1597,13 @@ private:
     [[gnu::always_inline]] static bool
     unionGatherXs_(std::array<int, dim> const& rowCell, Cache& cache, BlockFields const& f,
                    hyb::xs::bi const (&midCell)[dim], hyb::xs::bd const (&midDelta)[dim],
-                   hyb::xs::bd const (&dW)[dim][nbrPts], hyb::xs::bd const (&pW)[dim][nbrPts],
+                   hyb::xs::bd const (&dW)[dim][nbrPts + 1], hyb::xs::bd const (&pW)[dim][nbrPts],
                    hyb::xs::bd (&EB)[6])
     {
         using namespace hyb::xs;
-        constexpr int order = Interpolator_t::interp_order;
-        auto same           = midCell[0] == bi(rowCell[0]);
+        constexpr int order   = Interpolator_t::interp_order;
+        constexpr bool shifts = startShifts_(order);
+        auto same             = midCell[0] == bi(rowCell[0]);
         for (std::size_t i = 1; i < dim; ++i)
             same = same & (midCell[i] == bi(rowCell[i]));
         if (!xsimd::all(same))
@@ -1585,8 +1616,9 @@ private:
                 lc[i] = rowCell[i] + f.amrToLocal[i];
             forEachComponent_([&]<auto quantity>(std::size_t const c) {
                 constexpr auto centerings = GridLayout::centering(quantity);
-                constexpr auto shift      = unionShift_<order>(centerings);
-                loadUnion_<nbrPts, shift, order>(f.EB[c], centerings, lc, cache.U[c]);
+                constexpr auto nbrUnion
+                    = nbrUnionNodes_(nbrGatherNodes_<quantity, nbrPts>(), shifts);
+                loadUnion_<nbrUnion, order>(f.EB[c], centerings, lc, cache.U[c]);
             });
             cache.loaded = true;
         }
@@ -1596,131 +1628,23 @@ private:
             m[i] = midDelta[i] < bd(.5);
         forEachComponent_([&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
             constexpr auto centerings = GridLayout::centering(quantity);
-            constexpr auto shift      = unionShift_<order>(centerings);
-            bd const(*weights[dim])[nbrPts];
+            bd const* weights[dim];
             for (std::size_t i = 0; i < dim; ++i)
-                weights[i] = centerings[i] == QtyCentering::primal ? &pW[i] : &dW[i];
-            EB[c] = unionChainXs_<nbrPts, shift>(cache.U[c], m, weights);
+                weights[i] = centerings[i] == QtyCentering::primal ? pW[i] : dW[i];
+            EB[c] = unionChainXs_<nbrGatherNodes_<quantity, nbrPts>(), shifts>(cache.U[c], m,
+                                                                               weights);
         });
         return true;
     }
 
-    // ---- order 1: the unions in the basis {1, d, (d - 1/2)+} per direction ----
-    //
-    // On a cell a component is linear in d along its primal directions, and linear on each half of
-    // the cell along its dual ones: one polynomial per component for all the lanes, evaluated
-    // without weights nor selects (3D: 84 fma for the six components instead of 116 fma and 52
-    // selects). Equal to the weighted sums up to rounding.
+    // ---- the gather of a block of a cell row from the cell's polynomials (CellPolynomial) ----
     template<int order>
     static constexpr bool basisGather = order == 1;
 
-    // number of coefficients over the directions [from, to)
-    template<std::array<bool, dim> Shift>
-    static constexpr int basisSize_(std::size_t const from, std::size_t const to)
-    {
-        int size = 1;
-        for (std::size_t i = from; i < to; ++i)
-            size *= 2 + Shift[i];
-        return size;
-    }
-
-    /** the 2 or 3 values at stride `stride` from u to coefficients: a, b to {a, b - a}, or
-     * a, b, c (nodes at d = -1/2, 1/2, 3/2) to {(a + b) / 2, b - a, (c - b) - (b - a)} */
-    template<bool shift, typename T>
-    [[gnu::always_inline]] static void toBasis_(T* const u, int const stride)
-    {
-        T const a = u[0], b = u[stride], slope = b - a;
-        if constexpr (shift)
-        {
-            u[2 * stride] = (u[2 * stride] - b) - slope;
-            u[0]          = .5 * (a + b);
-        }
-        u[stride] = slope;
-    }
-
-    /** coefficients C of a component on the cell of local index lc: its union (see loadUnion_),
-     * then toBasis_ along each direction, by rows of the last one */
-    template<std::array<bool, dim> Shift>
-    [[gnu::always_inline]] static void loadBasis_(BlockField const& f,
-                                                  std::array<int, dim> const& lc, double* const C)
-    {
-        constexpr std::size_t last = dim - 1;
-        constexpr int rows         = basisSize_<Shift>(0, last);
-        std::array<int, dim> start;
-        for (std::size_t i = 0; i < dim; ++i)
-            start[i] = lc[i] - static_cast<int>(Shift[i]);
-
-        __m256d row[rows];
-        constexpr __mmask8 mask = Shift[last] ? 7 : 3;
-        for (int r = 0; r < rows; ++r)
-        {
-            int index = start[0] + (dim > 1 ? r / basisSize_<Shift>(1, last) : 0);
-            if constexpr (dim > 1)
-                index = index * static_cast<int>(f.shape[1]) + start[1]
-                        + (dim > 2 ? r % basisSize_<Shift>(1, last) : 0);
-            if constexpr (dim > 2)
-                index = index * static_cast<int>(f.shape[2]) + start[2];
-            row[r] = _mm256_maskz_loadu_pd(mask, f.data + index);
-        }
-        if constexpr (dim > 1)
-            for (int k = 0; k < basisSize_<Shift>(1, last); ++k)
-                toBasis_<Shift[0]>(row + k, basisSize_<Shift>(1, last));
-        if constexpr (dim > 2)
-            for (int k = 0; k < 2 + Shift[0]; ++k)
-                toBasis_<Shift[1]>(row + k * basisSize_<Shift>(1, last), 1);
-        for (int r = 0; r < rows; ++r)
-        {
-            // (a, b, c) - (0, a, b), then the last direction as in toBasis_
-            __m256d const shifted = _mm256_maskz_permutex_pd(0b1110, row[r], 0b10010000);
-            __m256d diff          = row[r] - shifted; // a, b - a, c - b
-            if constexpr (Shift[last])
-            {
-                __m256d const slope = _mm256_maskz_permutex_pd(0b0100, diff, 0b00010000);
-                __m256d const mean  = _mm256_mul_pd(_mm256_set1_pd(.5),
-                                                    row[r] + _mm256_permutex_pd(row[r], 0b11100101));
-                diff                = _mm256_mask_mov_pd(diff - slope, 1, mean);
-            }
-            _mm256_storeu_pd(C + basisRow * r, diff);
-        }
-    }
-
-    // the polynomial C at (x, upper = (x - 1/2)+), directions >= D
-    template<std::array<bool, dim> Shift, std::size_t D = 0>
-    [[gnu::always_inline]] static hyb::xs::bd
-    basisSum_(double const* const C, hyb::xs::bd const (&x)[dim], hyb::xs::bd const (&upper)[dim])
-    {
-        using hyb::xs::bd;
-        auto const coef = [&](int const k) __attribute__((always_inline)) {
-            if constexpr (D == dim - 1)
-                return bd(C[k]);
-            else
-                return basisSum_<Shift, D + 1>(C + k * basisSize_<Shift>(D + 1, dim - 1) * basisRow,
-                                               x, upper);
-        };
-        bd sum = xsimd::fma(coef(1), x[D], coef(0));
-        if constexpr (Shift[D])
-            sum = xsimd::fma(coef(2), upper[D], sum);
-        return sum;
-    }
-
-    // one component at order 1 at one position: data at the start node, weight w of the second
-    // node per direction
-    template<std::size_t D = 0>
-    [[gnu::always_inline]] static double linear_(double const* const data,
-                                                 std::array<int, dim> const& strides,
-                                                 std::array<double, dim> const& w)
-    {
-        auto const value = [&](int const i) __attribute__((always_inline)) {
-            if constexpr (D == dim - 1)
-                return data[i];
-            else
-                return linear_<D + 1>(data + i * strides[D], strides, w);
-        };
-        return std::fma(w[D], value(1), (1. - w[D]) * value(0));
-    }
-
-    // the lanes of `lanes` (bits), wherever they are: EB replaced, lane by lane
-    [[gnu::noinline]] static void linearLanes_(unsigned lanes, BlockFields const& f,
+    // the lanes of `lanes` (bits), wherever they are: EB replaced, lane by lane, by the
+    // interpolator
+    template<typename Interpolator_t>
+    [[gnu::noinline]] static void gatherLanes_(unsigned lanes, BlockFields const& f,
                                                hyb::xs::bi const (&cell)[dim],
                                                hyb::xs::bd const (&delta)[dim],
                                                hyb::xs::bd (&EB)[6])
@@ -1735,43 +1659,42 @@ private:
             st(x[i], delta[i]);
             sti(c[i], cell[i]);
         }
+        auto const fields = [&]<std::size_t... k>(std::index_sequence<k...>) {
+            return std::make_tuple(NdArrayView<dim, double const>{f.EB[k].data, f.EB[k].shape}...);
+        }(std::make_index_sequence<6>{});
+
         for (; lanes != 0; lanes &= lanes - 1)
         {
             auto const l = std::countr_zero(lanes);
-            forEachComponent_([&]<auto quantity>(std::size_t const k) {
-                constexpr auto centerings = GridLayout::centering(quantity);
-                std::array<double, dim> w;
-                std::array<int, dim> strides;
-                int start = 0;
-                for (std::size_t i = 0; i < dim; ++i)
-                {
-                    bool const dual = centerings[i] == QtyCentering::dual;
-                    bool const low  = dual and x[i][l] < .5;
-                    w[i]            = dual ? (low ? x[i][l] + .5 : x[i][l] - .5) : x[i][l];
-                    start = start * static_cast<int>(f.EB[k].shape[i]) + c[i][l] + f.amrToLocal[i]
-                            - static_cast<int>(low);
-                }
-                strides[dim - 1] = 1;
-                for (std::size_t i = dim - 1; i > 0; --i)
-                    strides[i - 1] = strides[i] * static_cast<int>(f.EB[k].shape[i]);
-                out[k][l] = linear_(f.EB[k].data + start, strides, w);
-            });
+            std::array<int, dim> localCell;
+            std::array<double, dim> position;
+            for (std::size_t i = 0; i < dim; ++i)
+            {
+                localCell[i] = c[i][l] + f.amrToLocal[i];
+                position[i]  = x[i][l];
+            }
+            auto const eb
+                = Interpolator_t::template gather<GridLayout>(fields, localCell, position);
+            for (std::size_t k = 0; k < 6; ++k)
+                out[k][l] = eb[k];
         }
         for (std::size_t k = 0; k < 6; ++k)
             EB[k] = ld(out[k]);
     }
 
-    /** the gather of a block at order 1: the lanes in rowCell from the cell's polynomials (made at
-     * the first block of the row), the few others one by one; false, with nothing done, if most
-     * lanes are in other cells
+    /** the lanes in rowCell from the cell's polynomials (made at the first block of the row), the
+     * few others one by one; false, with nothing done, if most lanes are in other cells
      */
-    template<typename Cache>
+    template<typename Interpolator_t, typename Cache>
     [[gnu::always_inline]] static bool
     basisGatherXs_(std::array<int, dim> const& rowCell, Cache& cache, BlockFields const& f,
                    hyb::xs::bi const (&midCell)[dim], hyb::xs::bd const (&midDelta)[dim],
                    hyb::xs::bd (&EB)[6])
     {
         using namespace hyb::xs;
+        using Polynomial = hyb::CellPolynomial<dim, Interpolator_t::interp_order>;
+        static_assert(Polynomial::nbrCoefs <= Cache::maxU);
+
         auto same = midCell[0] == bi(rowCell[0]);
         for (std::size_t i = 1; i < dim; ++i)
             same = same & (midCell[i] == bi(rowCell[i]));
@@ -1786,22 +1709,27 @@ private:
                 lc[i] = rowCell[i] + f.amrToLocal[i];
             forEachComponent_(
                 [&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
-                    loadBasis_<unionShift_<1>(GridLayout::centering(quantity))>(f.EB[c], lc,
-                                                                                cache.U[c]);
+                    Polynomial::template load<isDual_<quantity>()>(f.EB[c].data, f.EB[c].shape, lc,
+                                                                   cache.U[c]);
                 });
             cache.loaded = true;
         }
 
-        bd upper[dim];
-        for (std::size_t i = 0; i < dim; ++i)
-            upper[i] = bd(_mm512_max_pd(midDelta[i] - bd(.5), _mm512_setzero_pd()));
-        forEachComponent_([&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
-            constexpr auto shift = unionShift_<1>(GridLayout::centering(quantity));
-            EB[c]                = basisSum_<shift>(cache.U[c], midDelta, upper);
-        });
+        typename Polynomial::Functions const functions{midDelta};
+        for (std::size_t c = 0; c < 6; ++c)
+            EB[c] = Polynomial::at(cache.U[c], functions);
         if (away != 0) [[unlikely]]
-            linearLanes_(away, f, midCell, midDelta, EB);
+            gatherLanes_<Interpolator_t>(away, f, midCell, midDelta, EB);
         return true;
+    }
+
+    template<auto quantity>
+    static constexpr std::array<bool, dim> isDual_()
+    {
+        std::array<bool, dim> dual{};
+        for (std::size_t i = 0; i < dim; ++i)
+            dual[i] = GridLayout::centering(quantity)[i] == QtyCentering::dual;
+        return dual;
     }
 
     /** the lanes of particles [first, first + n) (lane l >= n: particle n - 1) straight from the
@@ -1890,13 +1818,14 @@ private:
                 delta, cell, v, midCell, f, coef1,
                 [&](bi const(&mid)[dim], bd const(&midDelta)[dim], bd(&EB)[6])
                     __attribute__((always_inline)) -> bool {
-                        return basisGatherXs_(rowCell, cache, f, mid, midDelta, EB);
+                        return basisGatherXs_<Interpolator_t>(rowCell, cache, f, mid, midDelta, EB);
                     });
         else
         {
-            auto unionGather = [&](bi const(&mid)[dim], bd const(&midDelta)[dim],
-                                   bd const(&dW)[dim][nbrPts], bd const(&pW)[dim][nbrPts],
-                                   bd(&EB)[6]) __attribute__((always_inline)) -> bool {
+            auto unionGather
+                = [&](bi const(&mid)[dim], bd const(&midDelta)[dim],
+                      bd const(&dW)[dim][nbrPts + 1], bd const(&pW)[dim][nbrPts],
+                      bd(&EB)[6]) __attribute__((always_inline)) -> bool {
                 return unionGatherXs_<Interpolator_t, nbrPts>(rowCell, cache, f, mid, midDelta, dW,
                                                               pW, EB);
             };
@@ -2203,7 +2132,7 @@ private:
                 and end == hyb::rawSize(particles) and particles.csrValid())
             {
 #if PHARE_HYB_XSIMD
-                CellCache<nbrPointsSupport(Interpolator_t::interp_order)> cache;
+                CellCache<static_cast<int>(Interpolator_t::interp_order)> cache;
 #endif
                 auto const& csr       = particles.csr();
                 int const* const ends = particles.rowEnds();

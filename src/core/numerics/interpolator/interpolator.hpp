@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cassert>
+#include <tuple>
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
@@ -648,7 +649,25 @@ public:
                                         GridLayout const& layout)
     {
         using E_B_tuple = std::tuple<std::array<double, 3>, std::array<double, 3>>;
-        using Scalar    = HybridQuantity::Scalar;
+
+        auto const& [Ex, Ey, Ez] = Em.E();
+        auto const& [Bx, By, Bz] = Em.B();
+
+        auto const [pEx, pEy, pEz, pBx, pBy, pBz]
+            = gather<GridLayout>(std::tie(Ex, Ey, Ez, Bx, By, Bz),
+                                 layout.AMRToLocal(Point{currPart.iCell}), currPart.delta);
+
+        return E_B_tuple{{pEx, pEy, pEz}, {pBx, pBy, pBz}};
+    }
+
+    /**\brief the six fields (Ex, Ey, Ez, Bx, By, Bz) interpolated at the position delta of the
+     * cell of local index localCell
+     */
+    template<typename GridLayout, typename Fields, typename LocalCell, typename Delta>
+    PHARE_ALWAYS_INLINE static std::array<double, 6>
+    gather(Fields const& fields, LocalCell const& localCell, Delta const& delta)
+    {
+        using Scalar = HybridQuantity::Scalar;
 
         // the particle's weights are computed once, on the primal nodes and averaged to the
         // dual ones (gatherWeights_); each E and B component then picks, direction by
@@ -657,25 +676,16 @@ public:
         // particle where B curves, since Ohm's law builds E = -v x B from B averaged to the E
         // nodes: an error of (k dx)^2/8 to (k dx)^2/4 of the magnetic force.
 
-        auto const gatherWeights = gatherWeights_(layout, currPart.iCell, currPart.delta);
+        auto const gatherWeights = gatherWeights_(localCell, delta);
         auto const indexWeights  = gatherWeights.indexWeights();
 
-        E_B_tuple particle_EB;
-        auto& [pE, pB]        = particle_EB;
-        auto& [pEx, pEy, pEz] = pE;
-        auto& [pBx, pBy, pBz] = pB;
-
-        auto const& [Ex, Ey, Ez] = Em.E();
-        auto const& [Bx, By, Bz] = Em.B();
-
-        pEx = meshToParticle<Scalar::Ex>(Ex, layout, indexWeights);
-        pEy = meshToParticle<Scalar::Ey>(Ey, layout, indexWeights);
-        pEz = meshToParticle<Scalar::Ez>(Ez, layout, indexWeights);
-        pBx = meshToParticle<Scalar::Bx>(Bx, layout, indexWeights);
-        pBy = meshToParticle<Scalar::By>(By, layout, indexWeights);
-        pBz = meshToParticle<Scalar::Bz>(Bz, layout, indexWeights);
-
-        return particle_EB;
+        auto const& [Ex, Ey, Ez, Bx, By, Bz] = fields;
+        return {meshToParticle_<Scalar::Ex, GridLayout>(Ex, indexWeights),
+                meshToParticle_<Scalar::Ey, GridLayout>(Ey, indexWeights),
+                meshToParticle_<Scalar::Ez, GridLayout>(Ez, indexWeights),
+                meshToParticle_<Scalar::Bx, GridLayout>(Bx, indexWeights),
+                meshToParticle_<Scalar::By, GridLayout>(By, indexWeights),
+                meshToParticle_<Scalar::Bz, GridLayout>(Bz, indexWeights)};
     }
 
 
@@ -858,7 +868,6 @@ protected:
     using AveragedWeights
         = std::array<std::array<double, nbrPointsSupport(interpOrder) + 1>, dimension>;
 
-    MeshToParticle<dimension> meshToParticle_;
     ParticleToMesh<dimension> particleToMesh_;
 
     Starts primal_startIndex_;
@@ -886,13 +895,12 @@ protected:
     // Ohm's law divides it by: the density behind a strong shock then empties (#1577).
     //
     // Returned by value: per-particle scratch, which can live in registers.
-    template<typename GridLayout, typename ICell, typename Delta>
-    PHARE_ALWAYS_INLINE static GatherWeights gatherWeights_(GridLayout const& layout,
-                                                            ICell const& iCell, Delta const& delta)
+    template<typename LocalCell, typename Delta>
+    PHARE_ALWAYS_INLINE static GatherWeights gatherWeights_(LocalCell const& localCell,
+                                                            Delta const& delta)
     {
         GatherWeights g;
-        primalIndexAndWeights_(layout.AMRToLocal(Point{iCell}), delta, g.primalStarts,
-                               g.primalWeights);
+        primalIndexAndWeights_(localCell, delta, g.primalStarts, g.primalWeights);
         for (auto iDim = 0u; iDim < dimension; ++iDim)
         {
             // for a particle at the particle ghost width outside the patch, that node is the last
@@ -906,9 +914,11 @@ protected:
 
 private:
     template<auto quantity, typename GridLayout>
-    NO_DISCARD auto meshToParticle(auto const& field, GridLayout const&, auto const& indexWeights)
+    NO_DISCARD PHARE_ALWAYS_INLINE static double meshToParticle_(auto const& field,
+                                                                 auto const& indexWeights)
     {
-        return meshToParticle_.template operator()<GridLayout, quantity>(field, indexWeights);
+        return MeshToParticle<dimension>{}.template operator()<GridLayout, quantity>(field,
+                                                                                     indexWeights);
     }
 
     // raw storage of the density and the three flux components, all of the same shape
@@ -977,7 +987,7 @@ private:
                 bi const lc = ldi(&in.cell[iDim][0]) + bi(amrToLocal[iDim]);
                 bi s;
                 bd wl[nbrPts];
-                startAndWeights<static_cast<int>(interpOrder), false>(lc, d, s, wl);
+                startAndWeights<static_cast<int>(interpOrder)>(lc, d, s, wl);
                 sti(&starts[iDim][0], s);
                 for (std::size_t k = 0; k < nbrPts; ++k)
                     st(&w[iDim][k][0], wl[k]);

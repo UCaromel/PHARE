@@ -78,14 +78,15 @@ static_assert(bi::size == laneCount);
 {
     return bi(_mm512_cvttpd_epi32(static_cast<__m512d>(v)));
 }
-/** cols[k][l] = base[row[l] + k], k < K <= 4 (the field gather of the push): lane l loads one
+/** cols[k][l] = base[row[l] + k], k < K <= 5 (the field gather of the push): lane l loads one
  * contiguous row of W = 4 doubles (ymm) at base + row[l], the 8 x W tile is transposed
  * in registers (unpacklo/hi + shuf_f64x2; xsimd 13 has no transpose) and only its first K columns
- * are kept. The values are the ones gather() reads, so the interpolation sums are unchanged.
+ * are kept. A fifth column (dual direction at order 3) is loaded lane by lane. The values are the
+ * ones gather() reads, so the interpolation sums are unchanged.
  *
- * A row reads W - K doubles past the stencil. Ghost nodes do not bound this (the stencil may end
- * at the last node of the field), so a lane whose row passes the end of the buffer (row + W >
- * size) loads only the elements below size, by an AVX-512 masked load (masked-off elements are
+ * For K < W a row reads W - K doubles past the stencil. Ghost nodes do not bound this (the stencil
+ * may end at the last node of the field), so a lane whose row passes the end of the buffer (row + W
+ * > size) loads only the elements below size, by an AVX-512 masked load (masked-off elements are
  * not accessed, no fault). `edge` (any lane of the stencil past size - W, from its last row)
  * selects that path for the whole call; the usual call takes the unmasked path.
  */
@@ -94,7 +95,7 @@ template<std::size_t K>
                                             bool const edge, bd (&cols)[K])
 {
     constexpr int W = 4;
-    static_assert(K >= 1 and K <= 4);
+    static_assert(K >= 1 and K <= 5);
     alignas(32) int r[laneCount];
     sti(r, row);
     __m256d y[laneCount];
@@ -130,6 +131,12 @@ template<std::size_t K>
         cols[2] = bd(_mm512_shuffle_f64x2(t0, t2, 0xDD));
     if constexpr (K > 3)
         cols[3] = bd(_mm512_shuffle_f64x2(t1, t3, 0xDD));
+    if constexpr (K > 4)
+    {
+        double const* const fifth = base + 4;
+        cols[4] = bd(_mm512_setr_pd(fifth[r[0]], fifth[r[1]], fifth[r[2]], fifth[r[3]], fifth[r[4]],
+                                    fifth[r[5]], fifth[r[6]], fifth[r[7]]));
+    }
 }
 
 // 1. where m, else 0.
@@ -139,40 +146,24 @@ template<std::size_t K>
 }
 
 
-/** start index and weights of 8 lanes, as Interpolator::localIndexAndWeights_ /
- * computeStartLeftShift + Weighter<order>::computeWeight, same expression order.
+/** start index and weights of 8 lanes on the primal nodes, as
+ * Interpolator::primalIndexAndWeights_, same expression order.
  * lc: local cell, d: delta.
  */
 // the multiply-adds are explicit fma where GCC contracts the AutoVec lane loops
-template<int order, bool dual, std::size_t nbrPts>
+template<int order, std::size_t nbrPts>
 [[gnu::always_inline]] inline void startAndWeights(bi const lc, bd const d, bi& s, bd (&w)[nbrPts])
 {
     static_assert(order >= 1 and order <= 3, "hyb::Xsimd: interp order 1, 2 or 3");
     if constexpr (order == 1)
-    {
-        if constexpr (dual)
-            s = lc - toI(ones(d < bd(.5)));
-        else
-            s = lc;
-    }
+        s = lc;
     else if constexpr (order == 3)
-    {
-        if constexpr (dual)
-            s = lc - bi(1) - toI(ones(d < bd(.5)));
-        else
-            s = lc - bi(1);
-    }
+        s = lc - bi(1);
     else
-    {
-        if constexpr (dual)
-            s = lc - bi(1);
-        else
-            s = lc - toI(ones(d < bd(.5)));
-    }
+        s = lc - toI(ones(d < bd(.5)));
     // position relative to the first stencil node from delta alone, as
-    // detail::interpolator_relative_position: shift - offset is exact
-    bd const shift = toD(lc - s);
-    bd const rel   = dual ? d + (shift - bd(.5)) : d + shift;
+    // detail::interpolator_relative_position
+    bd const rel = d + toD(lc - s);
     if constexpr (order == 1)
     {
         w[1] = rel;
