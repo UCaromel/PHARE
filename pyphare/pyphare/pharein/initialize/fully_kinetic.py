@@ -19,7 +19,7 @@ def populateDict(sim):
         dp.add_string(path + "filter", options["filter"])
         poison = options["poison_ghosts"]
         dp.add_int(path + "poison_ghosts", -1 if poison is None else poison)
-        for key in ("tolerance", "first_tolerance"):
+        for key in ("filter_blend", "tolerance", "first_tolerance"):
             dp.add_double(path + key, options[key])
         for key in (
             "restart",

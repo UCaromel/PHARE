@@ -168,7 +168,7 @@ TEST(FullyKineticGhosts, filteredFillAndFilteredSumAreTransposes)
 
     for (std::string const name : {"two_pass", "binomial"})
     {
-        core::EcsimFilter<GridLayout> const filter{name};
+        core::EcsimFilter<GridLayout> const filter{name, 0.05};
 
         for (auto& patch : rm.enumerate(level, E))
         {

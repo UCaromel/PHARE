@@ -24,6 +24,7 @@ ecsim_filters = ("two_pass", "binomial", "none")
 ecsim_defaults = {
     "rotation": "half_step",
     "filter": "two_pass",
+    "filter_blend": 0.05,
     "tolerance": 1e-8,
     "first_tolerance": 1e-3,
     "restart": 60,
@@ -54,6 +55,8 @@ def check_ecsim_options(ecsim, model_options, interp_order):
         raise ValueError("Error: ecsim rotation must be 'half_step' or 'start'")
     if options["filter"] not in ecsim_filters:
         raise ValueError(f"Error: ecsim filter must be one of {ecsim_filters}")
+    if not 0 <= options["filter_blend"] < 1:
+        raise ValueError("Error: ecsim filter_blend must be in [0, 1)")
     for key in ("tolerance", "first_tolerance"):
         if not 0 < options[key] < 1:
             raise ValueError(f"Error: ecsim {key} must be between 0 and 1")

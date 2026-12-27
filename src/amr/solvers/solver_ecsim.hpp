@@ -60,6 +60,7 @@ struct EcsimOptions
         , reportEvery{size_(dict, "report_every")}
         , poisonGhosts{dict["poison_ghosts"].template to<int>()}
         , filter{dict["filter"].template to<std::string>()}
+        , filterBlend{dict["filter_blend"].template to<double>()}
     {
     }
 
@@ -71,6 +72,7 @@ struct EcsimOptions
     std::size_t reportEvery; // steps, 0: never
     int poisonGhosts;        // tests: see GhostPoison
     std::string filter;      // see EcsimFilter
+    double filterBlend;
 
 private:
     static std::size_t size_(PHARE::initializer::PHAREDict const& dict, std::string const& key)
@@ -144,7 +146,7 @@ public:
     explicit SolverEcsim(PHARE::initializer::PHAREDict const& dict)
         : ISolver<AMR_Types>{"FKEcsim"}
         , options_{dict["ecsim"]}
-        , filter_{options_.filter}
+        , filter_{options_.filter, options_.filterBlend}
         , poison_{options_.poisonGhosts}
         , gmres_{options_.restart, options_.maxIterations}
         , shift_{options_.shiftPasses, options_.shiftIterations, filter_, poison_}

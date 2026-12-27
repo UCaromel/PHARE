@@ -63,6 +63,7 @@ protected:
 
     std::array<std::string, 3> const names{"two_pass", "binomial", "none"};
     std::array<int, 3> const reaches{4, 2, 1};
+    std::array<double, 2> const blends{0., 0.05};
 
     // fn on the physical nodes and `layers` ghosts, NaN beyond
     void set(auto& vecfield, int const layers, auto&& fn)
@@ -140,9 +141,10 @@ TYPED_TEST(EcsimFilterTest, readsTheGhostsItClaimsAndNoMore)
 TYPED_TEST(EcsimFilterTest, transposeIsTheTranspose)
 {
     using Filter_t = TestFixture::Filter_t;
-    for (auto const& name : this->names)
+    for (std::size_t n = 0; n < this->names.size() * this->blends.size(); ++n)
     {
-        Filter_t const filter{name};
+        auto const& name = this->names[n % this->names.size()];
+        Filter_t const filter{name, this->blends[n / this->names.size()]};
         this->setRandom(this->x, Filter_t::particleReach);
         this->setRandom(this->y, filter.ghosts());
         this->set(this->out, 0, [&](auto const&...) { return this->nan; });
@@ -181,17 +183,19 @@ TYPED_TEST(EcsimFilterTest, wavesAreDampedAsExpected)
     static constexpr auto pi   = std::numbers::pi;
     static constexpr double w1 = 9. / 32;
     static constexpr double w3 = -1. / 32;
-    auto const response        = [](std::string const& name, double const k) {
-        if (name == "two_pass")
-            return 0.5 + 2 * w1 * std::cos(k) + 2 * w3 * std::cos(3 * k);
-        return name == "binomial" ? 0.5 + 0.5 * std::cos(k) : 1.;
+    auto const response        = [](std::string const& name, double const blend, double const k) {
+        auto const F = name == "two_pass" ? 0.5 + 2 * w1 * std::cos(k) + 2 * w3 * std::cos(3 * k)
+                                                 : 0.5 + 0.5 * std::cos(k);
+        return (1 - blend) * F + blend;
     };
 
-    for (auto const& name : this->names)
+    for (std::size_t n = 0; n < this->names.size() * this->blends.size(); ++n)
         for (std::array<double, 3> const k :
              {std::array{0., 0., 0.}, {pi / 4, 0.3, 1.1}, {pi, 0., 0.2}})
         {
-            Filter_t const filter{name};
+            auto const& name = this->names[n % this->names.size()];
+            auto const blend = this->blends[n / this->names.size()];
+            Filter_t const filter{name, blend};
             if (!filter.active())
                 continue;
 
@@ -209,7 +213,7 @@ TYPED_TEST(EcsimFilterTest, wavesAreDampedAsExpected)
 
             double expected = 1.;
             for (std::size_t d = 0; d < dim; ++d)
-                expected *= response(name, k[d]);
+                expected *= response(name, blend, k[d]);
             for (std::size_t c = 0; c < 3; ++c)
                 for (std::size_t i = 0; i < this->x[c].size(); ++i)
                     if (!std::isnan(this->x[c].data()[i]))

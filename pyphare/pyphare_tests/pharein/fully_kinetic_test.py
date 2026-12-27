@@ -152,9 +152,12 @@ class TestFullyKineticChecks(unittest.TestCase):
         self.assertEqual(options["rotation"], "half_step")
         self.assertEqual(options["tolerance"], 1e-8)
         self.assertEqual(options["filter"], "two_pass")
+        self.assertEqual(options["filter_blend"], 0.05)
         for wrong in [
             {"rotation": "end"},
             {"filter": "three_pass"},
+            {"filter_blend": 1},
+            {"filter_blend": -0.1},
             {"poison_ghosts": True},
             {"tolerance": 0},
             {"shift_iterations": 0},

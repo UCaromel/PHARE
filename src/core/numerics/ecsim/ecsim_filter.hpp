@@ -28,6 +28,9 @@ namespace PHARE::core
  *     none      1
  *
  * the first two being zero for waves of 2 cells, which a particle cannot tell from a constant.
+ * A density that alternates from cell to cell then has no electric field to push it back, and one
+ * grows at a level border. F is therefore blended with the identity, (1 - blend) F + blend, in
+ * every direction: these waves keep a response `blend`.
  *
  * Total energy is conserved for any F if what the particles deposit goes through the transpose of
  * F. On one patch that is not F: F reads `reach` more ghosts than it writes, so its transpose
@@ -50,12 +53,12 @@ public:
 
     static_assert(GridLayout::options.field_ghost_width >= particleReach + maxReach);
 
-    explicit EcsimFilter(std::string const& name)
+    explicit EcsimFilter(std::string const& name, double const blend = 0.)
     {
         if (name == "two_pass")
-            set_({1. / 2, 9. / 32, 0., -1. / 32}, 3);
+            set_({1. / 2, 9. / 32, 0., -1. / 32}, 3, blend);
         else if (name == "binomial")
-            set_({1. / 2, 1. / 4, 0., 0.}, 1);
+            set_({1. / 2, 1. / 4, 0., 0.}, 1, blend);
         else if (name != "none")
             throw std::runtime_error("EcsimFilter: unknown filter " + name);
     }
@@ -208,10 +211,12 @@ private:
         });
     }
 
-    void set_(std::array<double, maxReach + 1> const& weights, std::size_t const reach)
+    void set_(std::array<double, maxReach + 1> const& weights, std::size_t const reach,
+              double const blend)
     {
-        weights_ = weights;
-        reach_   = reach;
+        for (std::size_t m = 0; m < weights.size(); ++m)
+            weights_[m] = (1. - blend) * weights[m] + (m == 0 ? blend : 0.);
+        reach_ = reach;
     }
 
     std::array<double, maxReach + 1> weights_{1., 0., 0., 0.};

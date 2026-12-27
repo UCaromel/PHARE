@@ -1227,7 +1227,10 @@ class Simulation:
           solve only but unstable for a plasma flowing through the grid), ``filter`` between the
           grid and the particles, both ways ("two_pass", compensated, the default; "binomial",
           damps waves of 8 cells and less more; "none", a plasma flowing through the grid is
-          then heated by grid noise), ``tolerance`` of the solve, relative, which sets the error on total energy (default 1e-8),
+          then heated by grid noise), ``filter_blend`` b (default 0.05): the filter F is
+          replaced by (1 - b) F + b, because F alone is zero at 2 cells per wave and nothing
+          then restores the density there, ``tolerance`` of the solve, relative, which sets
+          the error on total energy (default 1e-8),
           ``first_tolerance`` of the solve that only gives B at the middle of the step, ``restart`` and ``max_iterations`` of
           GMRES, ``shift_passes`` (0: none) and ``shift_iterations`` of the electron shift that
           restores Gauss's law, ``report_every`` steps (0: never) print costs and the
