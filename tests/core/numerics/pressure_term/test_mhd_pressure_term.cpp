@@ -372,23 +372,21 @@ TYPED_TEST(MHDPressureTermTest, pressureFieldEntersEdgeEButNotTheGodunovFluxes)
     StateView state{rhoF.field, vF.view, bF.view, pF.field};
 
     GodunovInfo const info{5.0 / 3.0, 0.25};
-    Godunov<typename TestFixture::Layout, ConstantReconstruction, Rusanov, MHDEquations> godunov{
-        info, layout};
+    using Godunov_t
+        = Godunov<typename TestFixture::Layout, ConstantReconstruction, Rusanov, MHDEquations>;
+    Godunov_t godunov{info, layout};
 
     UpwindConstrainedTransportState<VecField> ct;
 
     AllFluxes<Field, VecField> fluxes{
         {"rho_fx", MHDQuantity::Scalar::ScalarFlux_x},
         {"rhoV_fx", MHDQuantity::Vector::VecFlux_x},
-        {"B_fx", MHDQuantity::Vector::VecFlux_x},
         {"Etot_fx", MHDQuantity::Scalar::ScalarFlux_x},
         {"rho_fy", MHDQuantity::Scalar::ScalarFlux_y},
         {"rhoV_fy", MHDQuantity::Vector::VecFlux_y},
-        {"B_fy", MHDQuantity::Vector::VecFlux_y},
         {"Etot_fy", MHDQuantity::Scalar::ScalarFlux_y},
         {"rho_fz", MHDQuantity::Scalar::ScalarFlux_z},
         {"rhoV_fz", MHDQuantity::Vector::VecFlux_z},
-        {"B_fz", MHDQuantity::Vector::VecFlux_z},
         {"Etot_fz", MHDQuantity::Scalar::ScalarFlux_z},
     };
     NonIdealElectricFieldState<VecField> hotState{true, 0.25};
@@ -410,9 +408,9 @@ TYPED_TEST(MHDPressureTermTest, pressureFieldEntersEdgeEButNotTheGodunovFluxes)
         scalarGrids.emplace_back(f.name(), layout, f.physicalQuantity(), nan);
         f.setBuffer(&scalarGrids.back());
     };
-    for (auto* vf : std::array{&ct.vt_x, &ct.vt_y, &ct.vt_z, &fluxes.rhoV_fx, &fluxes.B_fx,
-                               &fluxes.rhoV_fy, &fluxes.B_fy, &fluxes.rhoV_fz, &fluxes.B_fz,
-                               &hotState.E(), &coldState.E(), &hotState.E_pressure()})
+    for (auto* vf :
+         std::array{&ct.vt_x, &ct.vt_y, &ct.vt_z, &fluxes.rhoV_fx, &fluxes.rhoV_fy, &fluxes.rhoV_fz,
+                    &hotState.E(), &coldState.E(), &hotState.E_pressure()})
         addVec(*vf);
     for (auto* f :
          std::array{&ct.aL_x, &ct.aR_x, &ct.dL_x, &ct.dR_x, &ct.aL_y, &ct.aR_y, &ct.dL_y, &ct.dR_y,
@@ -442,24 +440,21 @@ TYPED_TEST(MHDPressureTermTest, pressureFieldEntersEdgeEButNotTheGodunovFluxes)
         // flux fields of directions that do not exist in this dimension are never written
         for (auto& f : {fluxes.rho_fx, fluxes.Etot_fx})
             addField(f);
-        for (auto& vf : {fluxes.rhoV_fx, fluxes.B_fx})
-            for (std::size_t c = 0; c < 3; ++c)
-                addField(vf[c]);
+        for (std::size_t c = 0; c < 3; ++c)
+            addField(fluxes.rhoV_fx[c]);
         if constexpr (dim > 1)
         {
             for (auto& f : {fluxes.rho_fy, fluxes.Etot_fy})
                 addField(f);
-            for (auto& vf : {fluxes.rhoV_fy, fluxes.B_fy})
-                for (std::size_t c = 0; c < 3; ++c)
-                    addField(vf[c]);
+            for (std::size_t c = 0; c < 3; ++c)
+                addField(fluxes.rhoV_fy[c]);
         }
         if constexpr (dim > 2)
         {
             for (auto& f : {fluxes.rho_fz, fluxes.Etot_fz})
                 addField(f);
-            for (auto& vf : {fluxes.rhoV_fz, fluxes.B_fz})
-                for (std::size_t c = 0; c < 3; ++c)
-                    addField(vf[c]);
+            for (std::size_t c = 0; c < 3; ++c)
+                addField(fluxes.rhoV_fz[c]);
         }
         return s;
     };
@@ -481,8 +476,9 @@ TYPED_TEST(MHDPressureTermTest, pressureFieldEntersEdgeEButNotTheGodunovFluxes)
     };
     CTStateView hotCT{hotE.view, bF.view};
     CTStateView coldCT{coldE.view, bF.view};
-    UpwindConstrainedTransport<typename TestFixture::Layout, ConstantReconstruction> const
-        constrainedTransport{{0.0, 0.0, HyperMode::constant}, layout};
+    UpwindConstrainedTransport<typename TestFixture::Layout, ConstantReconstruction,
+                               Godunov_t::uct_coefficients> const constrainedTransport{
+        {0.0, 0.0, HyperMode::constant}, layout};
     constrainedTransport(ct, hotState, hotCT, b0F.view);
     constrainedTransport(ct, coldState, coldCT, b0F.view);
 

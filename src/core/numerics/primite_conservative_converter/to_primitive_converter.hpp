@@ -2,10 +2,9 @@
 #define PHARE_CORE_NUMERICS_TO_PRIMITIVE_CONVERTER_HPP
 
 
-#include <cmath>
-
 #include "core/utilities/index/index.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
+#include "core/models/quantities/mhd_quantities.hpp"
 #include "core/numerics/primite_conservative_converter/mhd_conversion.hpp"
 #include "core/numerics/primite_conservative_converter/positivity_floors.hpp"
 
