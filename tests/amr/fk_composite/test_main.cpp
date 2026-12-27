@@ -1,0 +1,1188 @@
+// The fields and particles of several levels seen as one grid (src/amr/fk): fills from the
+// unknowns, their transposes, volumes, transfer of particles. No solve, no SAMRAI hierarchy: the
+// patches are given by hand, spread over the ranks. The same tests run on every layout below.
+//
+// test-fk-composite --dump=<dir> writes the 2D fills for a comparison with other codes.
+
+#include "phare_core.hpp"
+#include "phare_mpi.hpp"
+#include "simulator/simulator_def.hpp"
+
+#include "core/data/particles/particle_array.hpp"
+#include "core/numerics/ecsim/ecsim_filter.hpp"
+#include "core/numerics/ecsim/ecsim_interpolator.hpp"
+#include "mpi/mpi_utils.hpp"
+
+#include "amr/fk/composite_fill.hpp"
+#include "amr/fk/composite_levels.hpp"
+#include "amr/fk/composite_volumes.hpp"
+#include "amr/fk/particle_transfer.hpp"
+
+#include "tests/core/data/vecfield/test_vecfield_fixtures.hpp"
+
+#include "gtest/gtest.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <random>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+
+using namespace PHARE;
+using namespace PHARE::amr::fk;
+
+static constexpr double nan_ = std::numeric_limits<double>::quiet_NaN();
+static constexpr double H    = 0.25; // coarse cell
+static std::string dumpDirectory;
+
+
+double sumOverRanks(double value)
+{
+    MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    return value;
+}
+double maxOverRanks(double value)
+{
+    MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    return value;
+}
+
+
+template<std::size_t dim>
+struct Layout
+{
+    std::string name;
+    int cells; // of the domain, in each direction
+    std::vector<Boxes<dim>> levels;
+};
+
+template<std::size_t dim>
+Boxes<dim> tiles(Box<dim> const& box, int const size)
+{
+    Box<dim> counts;
+    for (std::size_t d = 0; d < dim; ++d)
+    {
+        counts.lower[d] = 0;
+        counts.upper[d] = (box.upper[d] - box.lower[d] + 1) / size - 1;
+    }
+    Boxes<dim> all;
+    forEachPoint(counts, [&](auto const& i) {
+        Box<dim> tile;
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            tile.lower[d] = box.lower[d] + i[d] * size;
+            tile.upper[d] = tile.lower[d] + size - 1;
+        }
+        all.push_back(tile);
+    });
+    return all;
+}
+
+// from the coarse cells refined, first and past the end in each direction
+template<std::size_t dim>
+Boxes<dim> fineOf(std::vector<std::array<std::array<int, 2>, dim>> const& boxes)
+{
+    Boxes<dim> fine;
+    for (auto const& box : boxes)
+    {
+        Box<dim> coarse;
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            coarse.lower[d] = box[d][0];
+            coarse.upper[d] = box[d][1] - 1;
+        }
+        fine.push_back(refined(coarse));
+    }
+    return fine;
+}
+
+template<std::size_t dim>
+Box<dim> cube(int const lower, int const upper)
+{
+    return {core::ConstArray<int, dim>(lower), core::ConstArray<int, dim>(upper)};
+}
+
+
+template<std::size_t dim>
+std::vector<Layout<dim>> layouts()
+{
+    if constexpr (dim == 1)
+    {
+        auto const coarse = tiles(cube<1>(0, 31), 8);
+        return {{"one level", 32, {coarse}},
+                {"one box", 32, {coarse, fineOf<1>({{{{10, 22}}}})}},
+                {"patches touching", 32, {coarse, fineOf<1>({{{{10, 16}}}, {{{16, 22}}}})}},
+                {"two boxes, 1 cell between", 32, {coarse, fineOf<1>({{{{6, 11}}}, {{{12, 20}}}})}},
+                {"one refined cell", 32, {coarse, fineOf<1>({{{{12, 13}}}})}},
+                {"across the domain", 32, {coarse, fineOf<1>({{{{27, 32}}}, {{{0, 5}}}})}},
+                {"three levels",
+                 32,
+                 {coarse, fineOf<1>({{{{6, 16}}}, {{{16, 26}}}}),
+                  fineOf<1>({{{{16, 30}}}, {{{30, 34}}}})}}};
+    }
+    else if constexpr (dim == 2)
+    {
+        auto const coarse = tiles(cube<2>(0, 31), 8);
+        return {
+            {"one level", 32, {coarse}},
+            {"one box", 32, {coarse, fineOf<2>({{{{10, 22}, {10, 22}}}})}},
+            {"L", 32, {coarse, fineOf<2>({{{{8, 14}, {8, 22}}}, {{{14, 24}, {8, 14}}}})}},
+            {"boxes touching at a corner",
+             32,
+             {coarse, fineOf<2>({{{{6, 14}, {6, 14}}}, {{{14, 24}, {14, 24}}}})}},
+            {"patches touching", 32, {coarse, tiles(refined(cube<2>(10, 21)), 8)}},
+            {"thin boxes",
+             32,
+             {coarse,
+              fineOf<2>({{{{6, 26}, {8, 10}}}, {{{6, 26}, {11, 14}}}, {{{20, 21}, {14, 26}}}})}},
+            {"across the domain",
+             32,
+             {coarse, fineOf<2>({{{{26, 32}, {26, 32}}},
+                                 {{{0, 6}, {26, 32}}},
+                                 {{{26, 32}, {0, 4}}},
+                                 {{{0, 6}, {0, 4}}}})}},
+            {"three levels",
+             32,
+             {coarse, tiles(refined(cube<2>(5, 24)), 10),
+              fineOf<2>({{{{14, 24}, {14, 40}}}, {{{24, 40}, {14, 26}}}})}}};
+    }
+    else
+    {
+        auto const coarse = tiles(cube<3>(0, 15), 8);
+        return {{"one box", 16, {coarse, fineOf<3>({{{{5, 11}, {5, 11}, {5, 11}}}})}},
+                {"L",
+                 16,
+                 {coarse, fineOf<3>({{{{4, 8}, {4, 8}, {4, 12}}},
+                                     {{{8, 12}, {4, 8}, {4, 8}}},
+                                     {{{4, 8}, {8, 12}, {4, 8}}}})}}};
+    }
+}
+
+
+template<std::size_t dim>
+class Composite
+{
+public:
+    static constexpr SimOpts opts{.dimension = dim, .interp_order = 1, .fully_kinetic = true};
+    using GridLayout_t = core::PHARE_Types<opts>::Hybrid::GridLayout_t;
+    using Filter       = core::EcsimFilter<GridLayout_t>;
+    using VecField     = core::UsableVecField<dim>;
+
+    // the arrays of the patches of a vector field (electric or magnetic)
+    struct Fields
+    {
+        std::vector<std::vector<VecField>> fields;
+        std::vector<LevelViews<dim>> views;
+    };
+
+
+    explicit Composite(Layout<dim> const& layout)
+        : levels{patchesOf_(layout), core::ConstArray<int, dim>(layout.cells), mpi::rank()}
+        , nbrCells{layout.cells}
+    {
+    }
+
+    double cell(std::size_t const l) const { return H / (1 << l); }
+    double volume(std::size_t const l) const { return std::pow(cell(l), dim); }
+
+    // of a local patch
+    Box<dim> box(std::size_t const l, std::size_t const i) const
+    {
+        return levels[l].patches[levels[l].local[i]].box;
+    }
+
+    GridLayout_t gridLayout(std::size_t const l, std::size_t const i) const
+    {
+        auto const b = box(l, i);
+        std::array<std::uint32_t, dim> cells;
+        core::Point<double, dim> origin;
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            cells[d]  = b.upper[d] - b.lower[d] + 1;
+            origin[d] = b.lower[d] * cell(l);
+        }
+        return {core::ConstArray<double, dim>(cell(l)), cells, origin, b};
+    }
+
+    Fields make(Quantity const quantity, double const value) const
+    {
+        Fields made;
+        for (std::size_t l = 0; l < levels.size(); ++l)
+        {
+            auto& fields = made.fields.emplace_back();
+            auto& views  = made.views.emplace_back();
+            fields.reserve(levels[l].local.size());
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+            {
+                auto& field = fields.emplace_back("f", gridLayout(l, i),
+                                                  quantity == Quantity::magnetic
+                                                      ? core::HybridQuantity::Vector::B
+                                                      : core::HybridQuantity::Vector::E);
+                auto& view  = views.emplace_back();
+                for (std::size_t c = 0; c < 3; ++c)
+                {
+                    auto const samples
+                        = Centering<dim>{quantity, c}.samplesOf(grown(box(l, i), widths.ghosts));
+                    // the arrays of PHARE are the ones CompositeFill describes
+                    for (std::size_t d = 0; d < dim; ++d)
+                        EXPECT_EQ(field[c].shape()[d],
+                                  static_cast<std::uint32_t>(samples.shape()[d]));
+                    view.push_back({field[c].data(), samples});
+                    std::fill_n(field[c].data(), field[c].size(), value);
+                }
+            }
+        }
+        return made;
+    }
+
+    // node fields are the third component of an electric one, in 1D and 2D; here, arrays of nodes
+    struct Nodes
+    {
+        std::vector<std::vector<std::vector<double>>> values;
+        std::vector<LevelViews<dim>> views;
+    };
+    Nodes makeNodes(double const value) const
+    {
+        Nodes made;
+        for (std::size_t l = 0; l < levels.size(); ++l)
+        {
+            auto& values = made.values.emplace_back();
+            auto& views  = made.views.emplace_back();
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+            {
+                auto const samples
+                    = Centering<dim>{Quantity::node, 0}.samplesOf(grown(box(l, i), widths.ghosts));
+                auto& v = values.emplace_back(samples.size(), value);
+                views.push_back({{v.data(), samples}});
+            }
+        }
+        return made;
+    }
+
+
+    // the samples particles of patch p may read through the filter: up to `reach` from its cells
+    // that are not refined
+    Boxes<dim> readBy(Quantity const quantity, std::size_t const l, std::size_t const p,
+                      std::size_t const c, int const reach) const
+    {
+        Centering<dim> const centering{quantity, c};
+        auto const& cells = levels[l].patches[p].box;
+        Boxes<dim> const all{centering.samplesOf(grown(cells, reach))};
+        auto notRead = all;
+        for (auto const& free : levels.notRefined(l, cells))
+            notRead = without(notRead, centering.samplesOf(grown(free, reach)));
+        return without(all, notRead);
+    }
+
+    // fn(level, local patch, component, sample)
+    void forEachRead(Quantity const quantity, int const reach, auto&& fn) const
+    {
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                for (std::size_t c = 0; c < nbrComponents(quantity); ++c)
+                    for (auto const& samples : readBy(quantity, l, levels[l].local[i], c, reach))
+                        forEachPoint(samples, [&](auto const& s) { fn(l, i, c, s); });
+    }
+
+    Boxes<dim> unknowns(Quantity const quantity, std::size_t const l, std::size_t const c,
+                        Box<dim> const& samples) const
+    {
+        Centering<dim> const centering{quantity, c};
+        if (quantity != Quantity::magnetic)
+            return without(levels.inside(l, centering, samples),
+                           levels.covered(l, centering, samples));
+        // B: no refined cell around
+        auto const cells = centering.cellsOf(samples);
+        Boxes<dim> left{samples};
+        for (auto const& refinedCells : without(Boxes<dim>{cells}, levels.notRefined(l, cells)))
+            left = without(left, centering.samplesOf(refinedCells));
+        return left;
+    }
+
+    // on the samples of the patches, without ghosts
+    void forEachUnknown(Quantity const quantity, auto&& fn) const
+    {
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                for (std::size_t c = 0; c < nbrComponents(quantity); ++c)
+                    for (auto const& samples :
+                         unknowns(quantity, l, c, Centering<dim>{quantity, c}.samplesOf(box(l, i))))
+                        forEachPoint(samples, [&](auto const& s) { fn(l, i, c, s); });
+    }
+
+    // patches of the level holding a sample, without ghosts
+    int nbrHolders(Quantity const quantity, std::size_t const l, std::size_t const c,
+                   Point<dim> const& s) const
+    {
+        int n = 0;
+        for (auto const& patch : levels[l].patches)
+            for (auto const& shift : levels[l].shifts)
+                n += core::isIn(
+                    s, core::shift(Centering<dim>{quantity, c}.samplesOf(patch.box), shift));
+        return n;
+    }
+
+    // a number that looks random, the same for all the copies of a sample
+    double noise(std::size_t const l, std::size_t const c, Point<dim> const& s) const
+    {
+        long long k = 15485863LL * (l + 1) + 1299709LL * (c + 1);
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            long long const n = nbrCells << l;
+            long long const i = (s[d] % n + n) % n;
+            k += (104729 + 7919 * static_cast<long long>(d)) * i * (i + 31 + 7 * d);
+            k = k * 48271 % 2147483647;
+        }
+        return k / 2147483647. - 0.5;
+    }
+
+    // in coarse cells
+    static double position(Centering<dim> const& centering, std::size_t const l,
+                           Point<dim> const& s, std::size_t const d)
+    {
+        return (s[d] + (centering.primal[d] ? 0. : 0.5)) / (1 << l);
+    }
+
+    // without the periodic seam of a linear function: copies across the domain are left out
+    bool inDomain(Centering<dim> const& centering, std::size_t const l, Point<dim> const& s) const
+    {
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            auto const x = position(centering, l, s, d);
+            if (x < 5 or x > nbrCells - 5)
+                return false;
+        }
+        return true;
+    }
+
+    // F f, on the samples particles read directly
+    Fields filtered(Quantity const quantity, Fields& f, Filter const& filter) const
+    {
+        auto out = make(quantity, nan_);
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                filter.apply(gridLayout(l, i), f.fields[l][i].super(), out.fields[l][i].super());
+        return out;
+    }
+
+
+    CompositeLevels<dim> levels;
+    int nbrCells;
+    FillWidths widths{};
+
+private:
+    static auto patchesOf_(Layout<dim> const& layout)
+    {
+        std::vector<std::vector<typename CompositeLevels<dim>::Patch>> levels;
+        int next = 0;
+        for (auto const& boxes : layout.levels)
+        {
+            auto& level = levels.emplace_back();
+            for (auto const& b : boxes)
+                level.push_back({b, next++ % mpi::size()});
+        }
+        return levels;
+    }
+};
+
+
+template<typename Dim>
+class FKComposite : public ::testing::Test
+{
+protected:
+    static constexpr std::size_t dim = Dim::value;
+    using Composite_t                = Composite<dim>;
+
+    void onEachLayout(auto&& test)
+    {
+        for (auto const& layout : layouts<dim>())
+        {
+            SCOPED_TRACE(layout.name);
+            Composite_t composite{layout};
+            test(composite, layout.name);
+        }
+    }
+
+    static auto noisy(Composite_t const& composite, Quantity const quantity)
+    {
+        auto f = composite.make(quantity, nan_);
+        composite.forEachUnknown(quantity, [&](auto l, auto i, auto c, auto const& s) {
+            f.views[l][i][c](s) = composite.noise(l, c, s);
+        });
+        return f;
+    }
+};
+
+using Dims = ::testing::Types<std::integral_constant<std::size_t, 1>,
+                              std::integral_constant<std::size_t, 2>,
+                              std::integral_constant<std::size_t, 3>>;
+TYPED_TEST_SUITE(FKComposite, Dims);
+
+
+
+// NaN everywhere but on the unknowns: every sample a particle reads must get a number, and all the
+// copies of a sample the same bits
+TYPED_TEST(FKComposite, fillsAllTheSamplesTheParticlesRead)
+{
+    this->onEachLayout([&](auto& composite, auto const&) {
+        for (auto const quantity : {Quantity::electric, Quantity::magnetic})
+        {
+            auto f = this->noisy(composite, quantity);
+            CompositeFill<TestFixture::dim> fill{composite.levels, quantity};
+            fill.fill(f.views);
+
+            double missing = 0, read = 0;
+            composite.forEachRead(quantity, 4, [&](auto l, auto i, auto c, auto const& s) {
+                ++read;
+                missing += !std::isfinite(f.views[l][i][c](s));
+            });
+            EXPECT_EQ(sumOverRanks(missing), 0);
+            EXPECT_GT(sumOverRanks(read), 0);
+
+            // all the samples of a rank holding a position, periodic images included
+            using Key
+                = std::pair<std::pair<std::size_t, std::size_t>, std::array<int, TestFixture::dim>>;
+            std::map<Key, double> seen;
+            std::size_t different = 0, shared = 0;
+            composite.forEachRead(quantity, 4, [&](auto l, auto i, auto c, auto const& s) {
+                Key key{{l, c}, {}};
+                for (std::size_t d = 0; d < TestFixture::dim; ++d)
+                {
+                    int const n   = composite.nbrCells << l;
+                    key.second[d] = (s[d] % n + n) % n;
+                }
+                auto const value       = f.views[l][i][c](s);
+                auto const [it, isNew] = seen.emplace(key, value);
+                shared += !isNew;
+                different += it->second != value;
+            });
+            EXPECT_EQ(different, 0u);
+            if (mpi::size() == 1)
+            {
+                EXPECT_GT(shared, 0u);
+            }
+        }
+    });
+}
+
+
+TYPED_TEST(FKComposite, givesBackConstantsAndLinearFields)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        auto const linear = [&](auto const& centering, auto l, auto const& s) {
+            double value = 0.3;
+            for (std::size_t d = 0; d < dim; ++d)
+                value += (1. - 1.7 * d) * composite.position(centering, l, s, d);
+            return value;
+        };
+
+        for (auto const quantity : {Quantity::electric, Quantity::magnetic})
+        {
+            CompositeFill<dim> fill{composite.levels, quantity};
+            auto f = composite.make(quantity, nan_);
+            composite.forEachUnknown(
+                quantity, [&](auto l, auto i, auto c, auto const& s) { f.views[l][i][c](s) = 1.; });
+            fill.fill(f.views);
+            double error = 0;
+            composite.forEachRead(quantity, 4, [&](auto l, auto i, auto c, auto const& s) {
+                error = std::max(error, std::abs(f.views[l][i][c](s) - 1.));
+            });
+            EXPECT_EQ(maxOverRanks(error), 0.);
+
+            auto g = composite.make(quantity, nan_);
+            composite.forEachUnknown(quantity, [&](auto l, auto i, auto c, auto const& s) {
+                g.views[l][i][c](s) = linear(Centering<dim>{quantity, c}, l, s);
+            });
+            fill.fill(g.views);
+            auto const F = composite.filtered(quantity, g,
+                                              typename Composite<dim>::Filter{"two_pass", 0.05});
+            std::array<double, 2> seen{}; // coarse level, finer ones
+            double bare = 0;
+            composite.forEachRead(quantity, 4, [&](auto l, auto i, auto c, auto const& s) {
+                Centering<dim> const centering{quantity, c};
+                if (composite.inDomain(centering, l, s))
+                    bare = std::max(bare, std::abs(g.views[l][i][c](s) - linear(centering, l, s)));
+            });
+            composite.forEachRead(quantity, 0, [&](auto l, auto i, auto c, auto const& s) {
+                Centering<dim> const centering{quantity, c};
+                if (composite.inDomain(centering, l, s))
+                    seen[l > 0] = std::max(seen[l > 0],
+                                           std::abs(F.views[l][i][c](s) - linear(centering, l, s)));
+            });
+            bare = maxOverRanks(bare);
+            for (auto& e : seen)
+                e = maxOverRanks(e);
+            if (quantity == Quantity::magnetic)
+            {
+                EXPECT_LT(bare, 1e-13);
+            }
+            else if (mpi::rank() == 0)
+                std::cout << dim << "D " << name << ": linear E, error in coarse cells: filled "
+                          << bare << ", read through F: outside " << seen[0] << " inside "
+                          << seen[1] << "\n";
+        }
+
+        // nodes: linear is exact, and so is a constant E = its gradient
+        CompositeFill<dim> fill{composite.levels, Quantity::node};
+        auto phi = composite.makeNodes(nan_);
+        Centering<dim> const node{Quantity::node, 0};
+        composite.forEachUnknown(Quantity::node, [&](auto l, auto i, auto c, auto const& s) {
+            phi.views[l][i][c](s) = linear(node, l, s);
+        });
+        fill.fill(phi.views);
+        double error = 0;
+        composite.forEachRead(Quantity::node, 4, [&](auto l, auto i, auto c, auto const& s) {
+            if (composite.inDomain(node, l, s))
+                error = std::max(error, std::abs(phi.views[l][i][c](s) - linear(node, l, s)));
+        });
+        EXPECT_LT(maxOverRanks(error), 1e-13);
+    });
+}
+
+
+// max |F Q grad phi - grad F Q phi|, over the samples particles read directly. `spoil` changes the
+// filled E before F
+template<std::size_t dim>
+double gradientMismatch(Composite<dim>& composite, auto&& spoil)
+{
+    auto phi = composite.makeNodes(nan_);
+    composite.forEachUnknown(Quantity::node, [&](auto l, auto i, auto c, auto const& s) {
+        phi.views[l][i][c](s) = composite.noise(l, c, s);
+    });
+    CompositeFill<dim> nodeFill{composite.levels, Quantity::node};
+    nodeFill.fill(phi.views);
+
+    auto const next = [](auto s, auto const d) {
+        ++s[d];
+        return s;
+    };
+    auto E = composite.make(Quantity::electric, nan_);
+    composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+        auto const& p       = phi.views[l][i][0];
+        E.views[l][i][c](s) = c < dim ? (p(next(s, c)) - p(s)) / composite.cell(l) : p(s);
+    });
+    CompositeFill<dim> fill{composite.levels, Quantity::electric};
+    fill.fill(E.views);
+    spoil(E);
+
+    // phi in a node component of an electric field, to go through the same filter
+    typename Composite<dim>::Filter const filter{"two_pass", 0.05};
+    auto const FE = composite.filtered(Quantity::electric, E, filter);
+
+    double mismatch = 0;
+    composite.forEachRead(Quantity::electric, 0, [&](auto l, auto i, auto c, auto const& s) {
+        std::array<double, 4> const w{0.95 / 2 + 0.05, 0.95 * 9 / 32, 0., -0.95 / 32};
+        auto const Fphi = [&](auto const& at) {
+            double sum = 0;
+            forEachPoint(cube<dim>(-3, 3), [&](auto const& m) {
+                double weight = 1.;
+                for (std::size_t d = 0; d < dim; ++d)
+                    weight *= w[std::abs(m[d])];
+                if (weight != 0.)
+                    sum += weight * phi.views[l][i][0](at + m);
+            });
+            return sum;
+        };
+        double const expected
+            = c < dim ? (Fphi(next(s, c)) - Fphi(s)) / composite.cell(l) : Fphi(s);
+        mismatch = std::max(mismatch, std::abs(FE.views[l][i][c](s) - expected) * H);
+    });
+    return maxOverRanks(mismatch);
+}
+
+TYPED_TEST(FKComposite, filledGradientIsTheGradientOfTheFill)
+{
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        auto const mismatch = gradientMismatch(composite, [](auto&) {});
+        EXPECT_LT(mismatch, 1e-14);
+        if (mpi::rank() == 0)
+            std::cout << TestFixture::dim << "D " << name << ": F Q grad - grad F Q " << mismatch
+                      << "\n";
+    });
+}
+
+// the test above must see a wrong fill, that constants and transposes do not: here, E beyond the
+// border comes from one sample further along itself
+TYPED_TEST(FKComposite, wrongFillIsSeen)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const&) {
+        if (composite.levels.size() == 1)
+            return;
+        auto const mismatch = gradientMismatch(composite, [&](auto& E) {
+            for (std::size_t l = 1; l < composite.levels.size(); ++l)
+                for (std::size_t i = 0; i < E.views[l].size(); ++i)
+                    for (std::size_t c = 0; c < dim; ++c)
+                    {
+                        Centering<dim> const centering{Quantity::electric, c};
+                        auto all = E.views[l][i][c].box;
+                        --all.upper[c];
+                        for (auto const& beyond :
+                             without(Boxes<dim>{all}, composite.levels.inside(l, centering, all)))
+                            forEachPoint(beyond, [&](auto s) {
+                                auto& value = E.views[l][i][c](s);
+                                ++s[c];
+                                value = E.views[l][i][c](s);
+                            });
+                    }
+        });
+        EXPECT_GT(mismatch, 1e-3);
+    });
+}
+
+
+// x . (F Q y) = (transpose(Q) transpose(F) x) . y, x unrelated from one patch to another
+TYPED_TEST(FKComposite, transposeIsTheTranspose)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const&) {
+        for (std::string const name : {"none", "two_pass"})
+        {
+            typename Composite<dim>::Filter const filter{name, 0.05};
+            CompositeFill<dim> fill{composite.levels, Quantity::electric};
+            auto y        = this->noisy(composite, Quantity::electric);
+            auto const y0 = this->noisy(composite, Quantity::electric);
+            fill.fill(y.views);
+            auto Fy    = filter.active() ? composite.filtered(Quantity::electric, y, filter)
+                                         : composite.make(Quantity::electric, nan_);
+            auto& seen = filter.active() ? Fy : y;
+
+            std::mt19937_64 gen(11 + mpi::rank());
+            std::normal_distribution<double> normal;
+            auto x      = composite.make(Quantity::electric, 0.);
+            double left = 0, scale = 0;
+            // what particles deposit on: 1 sample from their cells at most
+            for (std::size_t l = 0; l < composite.levels.size(); ++l)
+                for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                    for (auto const& cells : composite.levels.notRefined(l, composite.box(l, i)))
+                        for (std::size_t c = 0; c < 3; ++c)
+                        {
+                            Centering<dim> const centering{Quantity::electric, c};
+                            auto reach = centering.samplesOf(cells);
+                            for (std::size_t d = 0; d < dim; ++d)
+                                if (!centering.primal[d])
+                                {
+                                    --reach.lower[d];
+                                    ++reach.upper[d];
+                                }
+                            forEachPoint(reach, [&](auto const& s) {
+                                double const value = normal(gen);
+                                x.views[l][i][c](s) += value;
+                                left += value * seen.views[l][i][c](s);
+                                scale += std::abs(value * seen.views[l][i][c](s));
+                            });
+                        }
+            if (filter.active())
+                for (std::size_t l = 0; l < composite.levels.size(); ++l)
+                    for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                        filter.transpose(composite.gridLayout(l, i), x.fields[l][i].super());
+            fill.transpose(x.views);
+
+            double right = 0;
+            composite.forEachUnknown(
+                Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+                    right += x.views[l][i][c](s) * y0.views[l][i][c](s)
+                             / composite.nbrHolders(Quantity::electric, l, c, s);
+                });
+            scale = sumOverRanks(scale);
+            EXPECT_GT(scale, 0.);
+            EXPECT_LT(std::abs(sumOverRanks(left) - sumOverRanks(right)) / scale, 1e-14) << name;
+
+            // copies of an unknown: same bits
+            std::map<std::pair<std::pair<std::size_t, std::size_t>, std::array<int, dim>>, double>
+                values;
+            std::size_t different = 0;
+            composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c,
+                                                             auto const& s) {
+                std::array<int, dim> node;
+                for (std::size_t d = 0; d < dim; ++d)
+                    node[d] = s[d] % (composite.nbrCells << l);
+                auto const value = x.views[l][i][c](s);
+                different += values.emplace(std::pair{std::pair{l, c}, node}, value).first->second
+                             != value;
+            });
+            EXPECT_EQ(different, 0u);
+        }
+
+        // nodes, for the charge
+        CompositeFill<dim> fill{composite.levels, Quantity::node};
+        auto y = composite.makeNodes(nan_), x = composite.makeNodes(0.);
+        composite.forEachUnknown(Quantity::node, [&](auto l, auto i, auto c, auto const& s) {
+            y.views[l][i][c](s) = composite.noise(l, c, s);
+        });
+        fill.fill(y.views);
+        std::mt19937_64 gen(5 + mpi::rank());
+        std::normal_distribution<double> normal;
+        double left = 0, right = 0, scale = 0;
+        composite.forEachRead(Quantity::node, 4, [&](auto l, auto i, auto c, auto const& s) {
+            auto const value    = normal(gen);
+            x.views[l][i][c](s) = value;
+            left += value * y.views[l][i][c](s);
+            scale += std::abs(value * y.views[l][i][c](s));
+        });
+        fill.transpose(x.views);
+        composite.forEachUnknown(Quantity::node, [&](auto l, auto i, auto c, auto const& s) {
+            right += x.views[l][i][c](s) * composite.noise(l, c, s)
+                     / composite.nbrHolders(Quantity::node, l, c, s);
+        });
+        EXPECT_LT(std::abs(sumOverRanks(left) - sumOverRanks(right)) / sumOverRanks(scale), 1e-14);
+    });
+}
+
+
+TYPED_TEST(FKComposite, volumesTileTheDomainAndAUniformBHasNoForce)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const&) {
+        auto const& levels  = composite.levels;
+        double const domain = std::pow(composite.nbrCells * H, dim);
+
+        CompositeFill<dim> fill{levels, Quantity::electric};
+        auto M = composite.make(Quantity::electric, 0.);
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                for (std::size_t c = 0; c < 3; ++c)
+                    addCellVolumes(levels, l, levels[l].local[i],
+                                   Centering<dim>{Quantity::electric, c}, composite.volume(l),
+                                   M.views[l][i][c]);
+        fill.transpose(M.views);
+        std::array<double, 3> total{}, totalB{};
+        double smallest = 1;
+        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+            auto const volume = M.views[l][i][c](s);
+            total[c] += volume / composite.nbrHolders(Quantity::electric, l, c, s);
+            smallest = std::min(smallest, volume / composite.volume(l));
+        });
+        EXPECT_GT(smallest, 0.);
+
+        // transpose of the curl on all the unknowns of B, times their volume, B = 1 1 1
+        auto force      = composite.make(Quantity::electric, 0.);
+        double magnetic = 0;
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                for (std::size_t c = 0; c < 3; ++c)
+                {
+                    Centering<dim> const centering{Quantity::magnetic, c};
+                    auto const same = [](auto const& box) { return box; };
+                    for (auto const& box :
+                         levels.owned(l, levels[l].local[i], centering, levels[l].shifts, same))
+                        forEachPoint(box, [&](auto const& s) {
+                            auto const volume
+                                = magneticVolume(levels, l, c, s, composite.volume(l));
+                            EXPECT_EQ(
+                                volume > 0,
+                                !composite.unknowns(Quantity::magnetic, l, c, {s, s}).empty());
+                            totalB[c] += volume;
+                            magnetic = std::max(magnetic, volume / composite.volume(l));
+                            if (volume == 0.)
+                                return;
+                            // (curl E)_c = d_a E_b - d_b E_a, no derivative out of the grid
+                            for (auto const sign : {1, -1})
+                            {
+                                auto const a = (c + (sign > 0 ? 1 : 2)) % 3;
+                                auto const b = (c + (sign > 0 ? 2 : 1)) % 3;
+                                if (a >= dim)
+                                    continue;
+                                auto up = s;
+                                ++up[a];
+                                auto const w = sign * volume / composite.cell(l);
+                                force.views[l][i][b](up) += w;
+                                force.views[l][i][b](s) -= w;
+                            }
+                        });
+                }
+        for (std::size_t c = 0; c < 3; ++c)
+        {
+            EXPECT_NEAR(sumOverRanks(total[c]) / domain, 1., 1e-13);
+            EXPECT_NEAR(sumOverRanks(totalB[c]) / domain, 1., 1e-13);
+        }
+        if (levels.size() > 1)
+        {
+            EXPECT_EQ(maxOverRanks(magnetic), 1.5);
+        }
+
+        fill.transpose(force.views);
+        double largest = 0;
+        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+            largest
+                = std::max(largest, std::abs(force.views[l][i][c](s)) * H / composite.volume(l));
+        });
+        EXPECT_LT(maxOverRanks(largest), 1e-13);
+    });
+}
+
+
+// after the fill, whatever the fine values: the coarse B on refined cells, border included, is the
+// mean of the fine one, and rebuilding the fine B on the border keeps that mean
+TYPED_TEST(FKComposite, coarseBIsTheMeanOfTheFineB)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const&) {
+        auto B = this->noisy(composite, Quantity::magnetic);
+        CompositeFill<dim> fill{composite.levels, Quantity::magnetic};
+        fill.fill(B.views);
+
+        double difference = 0, compared = 0, frozen = 0;
+        for (std::size_t l = 1; l < composite.levels.size(); ++l)
+            for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                for (std::size_t j = 0; j < composite.levels[l - 1].local.size(); ++j)
+                    for (std::size_t c = 0; c < 3; ++c)
+                    {
+                        Centering<dim> const centering{Quantity::magnetic, c};
+                        auto const common = centering.samplesOf(coarsened(composite.box(l, i)))
+                                            * centering.samplesOf(composite.box(l - 1, j));
+                        if (!common)
+                            continue;
+                        forEachPoint(*common, [&](auto const& s) {
+                            auto const& coarse = B.views[l - 1][j][c];
+                            if (std::isnan(coarse(s)))
+                                return; // deeper than anything reads
+                            Box<dim> fine;
+                            for (std::size_t d = 0; d < dim; ++d)
+                            {
+                                fine.lower[d] = 2 * s[d];
+                                fine.upper[d] = 2 * s[d] + !centering.primal[d];
+                            }
+                            double sum = 0;
+                            forEachPoint(fine, [&](auto const& f) {
+                                auto const value = B.views[l][i][c](f);
+                                sum += value;
+                                frozen
+                                    = std::max(frozen, std::abs(value - composite.noise(l, c, f)));
+                            });
+                            difference
+                                = std::max(difference, std::abs(sum / fine.size() - coarse(s)));
+                            ++compared;
+                        });
+                    }
+        if (composite.levels.size() > 1 and mpi::size() == 1)
+        {
+            EXPECT_GT(compared, 0);
+        }
+        EXPECT_LT(maxOverRanks(difference), 1e-14);
+        if (composite.levels.size() > 1 and dim > 1 and mpi::size() == 1)
+        {
+            EXPECT_GT(frozen, 0.1); // the border was rebuilt
+        }
+    });
+}
+
+
+TYPED_TEST(FKComposite, particlesChangeLevelAndComeBackIdentical)
+{
+    static constexpr auto dim = TestFixture::dim;
+    using Particles           = core::ParticleArray<dim>;
+    using Particle            = core::Particle<dim>;
+
+    this->onEachLayout([&](auto& composite, auto const&) {
+        auto const& levels = composite.levels;
+        std::vector<std::vector<Particles>> arrays(levels.size());
+        std::vector<std::vector<Particles*>> pointers(levels.size());
+        for (std::size_t l = 0; l < levels.size(); ++l)
+        {
+            arrays[l].reserve(levels[l].local.size());
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                pointers[l].push_back(&arrays[l].emplace_back(grown(composite.box(l, i), 10)));
+        }
+
+        // up to one cell out of every patch of every level, and into refined cells. v is the
+        // position, in coarse cells, for the checks
+        std::mt19937_64 gen(3 + mpi::rank());
+        std::uniform_real_distribution<double> uniform;
+        std::array<double, 2> before{}, after{}; // number, charge
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                forEachPoint(grown(composite.box(l, i), 1), [&](auto const& cell) {
+                    // a move of one cell at most, from a cell that is not refined
+                    if (levels.notRefined(l, grown(Box<dim>{cell, cell}, 1)).empty())
+                        return;
+                    Particle p;
+                    p.weight = 0.1 + uniform(gen);
+                    for (std::size_t d = 0; d < dim; ++d)
+                    {
+                        p.iCell[d] = cell[d];
+                        p.delta[d] = uniform(gen);
+                        p.v[d]     = (cell[d] + p.delta[d]) / (1 << l);
+                    }
+                    arrays[l][i].push_back(p);
+                    before[0] += 1;
+                    before[1] += p.weight * composite.volume(l);
+                });
+
+        ParticleTransfer<dim> transfer{levels};
+        transfer(pointers);
+
+        double wrong = 0, away = 0;
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                for (auto const& p : arrays[l][i])
+                {
+                    after[0] += 1;
+                    after[1] += p.weight * composite.volume(l);
+                    Point<dim> const cell{p.iCell};
+                    wrong += !core::isIn(cell, composite.box(l, i));
+                    wrong += levels.notRefined(l, {cell, cell}).empty();
+                    for (std::size_t d = 0; d < dim; ++d)
+                    {
+                        wrong += p.delta[d] < 0 or p.delta[d] >= 1;
+                        auto const moved = (cell[d] + p.delta[d]) / (1 << l) - p.v[d];
+                        // up to a period
+                        auto const n = composite.nbrCells;
+                        away         = std::max(away, std::abs(moved - n * std::round(moved / n)));
+                    }
+                }
+        EXPECT_EQ(sumOverRanks(wrong), 0);
+        EXPECT_LT(maxOverRanks(away), 1e-14);
+        EXPECT_EQ(sumOverRanks(before[0]), sumOverRanks(after[0]));
+        EXPECT_NEAR(sumOverRanks(before[1]) / sumOverRanks(after[1]), 1., 1e-13);
+
+        // nothing to do any more
+        auto const sizes = [&] {
+            std::vector<std::size_t> all;
+            for (auto const& level : arrays)
+                for (auto const& array : level)
+                    all.push_back(array.size());
+            return all;
+        };
+        auto const settled = sizes();
+        transfer(pointers);
+        EXPECT_EQ(sizes(), settled);
+
+        // a particle beyond the patches next to its own
+        if (!arrays[0].empty())
+        {
+            Particle p;
+            for (std::size_t d = 0; d < dim; ++d)
+                p.iCell[d] = composite.box(0, 0).lower[d] - 9;
+            arrays[0][0].push_back(p);
+        }
+        EXPECT_THROW(transfer(pointers), std::runtime_error);
+    });
+}
+
+TYPED_TEST(FKComposite, coarseParticleIsIdenticalAfterAVisitToTheFinerLevel)
+{
+    static constexpr auto dim = TestFixture::dim;
+    std::mt19937_64 gen(3);
+    std::uniform_real_distribution<double> uniform;
+    double roundOff = 0;
+    for (int n = 0; n < 100000; ++n)
+    {
+        core::Particle<dim> p;
+        p.weight = uniform(gen);
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            p.iCell[d] = static_cast<int>(100 * uniform(gen)) - 50;
+            p.delta[d] = uniform(gen) * std::pow(2., -(n % 50));
+            if (n % 2)
+                p.delta[d] = std::nextafter(1. - p.delta[d], 0.);
+            p.v[d] = uniform(gen);
+        }
+        ASSERT_TRUE(toCoarser(toFiner(p)) == p);
+
+        // the other way: the position is rounded
+        auto const q = toFiner(toCoarser(p));
+        ASSERT_EQ(q.iCell, p.iCell);
+        ASSERT_EQ(q.weight, p.weight);
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            ASSERT_LT(q.delta[d], 1.);
+            roundOff = std::max(roundOff, std::abs(q.delta[d] - p.delta[d]));
+        }
+    }
+    EXPECT_LE(roundOff, std::numeric_limits<double>::epsilon());
+}
+
+
+TEST(FKCompositeLevels, refusesWhatItCannotDo)
+{
+    using Levels = CompositeLevels<1>;
+    using Patch  = Levels::Patch;
+    std::vector<Patch> const coarse{{{{0}, {31}}, 0}};
+    EXPECT_THROW((Levels{{coarse, {{{{21}, {40}}, 0}}}, {32}, 0}), std::runtime_error);
+    std::vector<Patch> const fine{{{{20}, {43}}, 0}};
+    EXPECT_NO_THROW((Levels{{coarse, fine, {{{{48}, {79}}, 0}}}, {32}, 0}));
+    EXPECT_THROW((Levels{{coarse, fine, {{{{46}, {79}}, 0}}}, {32}, 0}), std::runtime_error);
+}
+
+
+// The shift of the electrons uses their position half a step back, x - (dt/2) v, on the patch
+// owning x: up to half a cell out of it for a particle that crossed one cell of the level, and a
+// whole one if it came from the coarser level, whose cells are twice as large. Layers of ghosts
+// reached there: 1 by the charge, before the filter adds 3, and 1 or 2 by the displacement, read
+// without filter.
+TEST(FKShiftGhosts, fourAreEnough)
+{
+    using Composite_t = Composite<1>;
+    Composite_t composite{{"", 32, {{{{0}, {31}}}}}};
+    if (composite.levels[0].local.empty())
+        return;
+    auto const layout = composite.gridLayout(0, 0);
+    core::EcsimInterpolator<1, 1> interpolator;
+
+    auto const layersReached = [&](double const cellsCrossed) {
+        std::array<int, 2> layers{}; // by the charge, by the displacement
+        for (int const side : {-1, 1})
+            for (double const inside : {0., 1e-9, 0.3})
+            {
+                // just inside the patch, moving inwards by cellsCrossed in the step
+                double const x = side < 0 ? inside : 32 - inside - 1e-12;
+                double const y = x + side * 0.5 * cellsCrossed;
+                core::Particle<1> particle;
+                particle.weight   = 1.;
+                particle.iCell[0] = static_cast<int>(std::floor(y));
+                particle.delta[0] = y - std::floor(y);
+                interpolator.locate(particle, layout);
+
+                auto charge = composite.make(Quantity::electric, 0.);
+                auto& nodes = charge.fields[0][0][2]; // Ez, on the nodes in 1D
+                interpolator.depositCharge(nodes, particle, 1.);
+                forEachPoint(charge.views[0][0][2].box, [&](auto const& s) {
+                    if (charge.views[0][0][2](s) != 0.)
+                        layers[0] = std::max({layers[0], -s[0], s[0] - 32});
+                });
+
+                for (int ghosts = 4; ghosts >= 0; --ghosts)
+                {
+                    auto E = composite.make(Quantity::electric, nan_);
+                    for (std::size_t c = 0; c < 3; ++c)
+                        forEachPoint(Centering<1>{Quantity::electric, c}.samplesOf(
+                                         grown(composite.box(0, 0), ghosts)),
+                                     [&](auto const& s) { E.views[0][0][c](s) = 1.; });
+                    auto const d = interpolator.template gatherE<Composite_t::GridLayout_t>(
+                        E.fields[0][0].super());
+                    if (!std::isfinite(d[0]))
+                    {
+                        layers[1] = std::max(layers[1], ghosts + 1);
+                        break;
+                    }
+                }
+            }
+        return layers;
+    };
+    EXPECT_EQ(layersReached(1.), (std::array{1, 1}));
+    EXPECT_EQ(layersReached(2.), (std::array{1, 2}));
+    // and more than the filter leaves for a particle that crosses more, refused by the push
+    EXPECT_GT(layersReached(3.)[0], 1);
+    EXPECT_EQ(composite.widths.ghosts, 1 + Composite_t::Filter::maxReach);
+}
+
+
+// schedules, messages and values received for one fill of E and one transpose
+TEST(FKCompositeCost, ofOneOperatorApplication)
+{
+    auto const coarse = tiles(cube<2>(0, 63), 16);
+    auto const middle = tiles(refined(cube<2>(16, 47)), 16);
+    auto const finest = tiles(refined(cube<2>(48, 79)), 16);
+    for (std::vector<Boxes<2>> const& boxes :
+         std::vector<std::vector<Boxes<2>>>{{coarse}, {coarse, middle}, {coarse, middle, finest}})
+    {
+        Composite<2> composite{{"", 64, boxes}};
+        CompositeFill<2> fill{composite.levels, Quantity::electric};
+        auto E = composite.make(Quantity::electric, 0.);
+        fill.fill(E.views);
+        fill.transpose(E.views);
+        double patches = 0;
+        for (auto const& level : boxes)
+            patches += level.size();
+        auto const messages = sumOverRanks(fill.count().messages);
+        auto const values   = sumOverRanks(fill.count().values);
+        EXPECT_EQ(fill.count().schedules, 2 * boxes.size() + 4 * (boxes.size() - 1));
+        if (mpi::rank() == 0)
+            std::cout << "COST levels " << boxes.size() << " patches " << patches << " schedules "
+                      << fill.count().schedules << " messages " << messages << " values " << values
+                      << " per patch " << values / patches << "\n";
+    }
+}
+
+
+// text files: "<i> <j> <component> <level> <value>", i and j in half cells of the level
+TEST(FKCompositeDump, writesTheFills)
+{
+    if (dumpDirectory.empty())
+        GTEST_SKIP() << "no --dump";
+    for (auto const& layout : layouts<2>())
+    {
+        if (layout.levels.size() != 2 or layout.name == "across the domain")
+            continue;
+        Composite<2> composite{layout};
+        auto const open = [&](std::string const& what) {
+            auto name = layout.name;
+            std::ranges::replace(name, ' ', '_');
+            std::ofstream file{dumpDirectory + "/" + name + "." + what + "."
+                               + std::to_string(mpi::rank())};
+            file.precision(17);
+            return file;
+        };
+        auto const write = [](auto& file, auto quantity, auto l, auto c, auto const& s, double v) {
+            Centering<2> const centering{quantity, c};
+            file << 2 * s[0] + !centering.primal[0] << " " << 2 * s[1] + !centering.primal[1] << " "
+                 << c << " " << l << " " << v << "\n";
+        };
+
+        for (auto const quantity : {Quantity::electric, Quantity::magnetic})
+        {
+            std::string const q = quantity == Quantity::electric ? "E" : "B";
+            auto unknowns = open(q + "_unknowns"), filled = open(q + "_filled");
+            auto f = composite.make(quantity, nan_);
+            composite.forEachUnknown(quantity, [&](auto l, auto i, auto c, auto const& s) {
+                f.views[l][i][c](s) = composite.noise(l, c, s);
+                write(unknowns, quantity, l, c, s, f.views[l][i][c](s));
+            });
+            CompositeFill<2> fill{composite.levels, quantity};
+            fill.fill(f.views);
+            composite.forEachRead(quantity, 4, [&](auto l, auto i, auto c, auto const& s) {
+                write(filled, quantity, l, c, s, f.views[l][i][c](s));
+            });
+        }
+
+        // the other code has one array per level: each sample is given by one patch only
+        CompositeFill<2> fill{composite.levels, Quantity::electric};
+        auto deposit = open("J_deposited"), summed = open("J_summed");
+        auto J             = composite.make(Quantity::electric, 0.);
+        auto const& levels = composite.levels;
+        auto constexpr E   = Quantity::electric;
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                for (std::size_t c = 0; c < 3; ++c)
+                {
+                    auto const p = levels[l].local[i];
+                    auto mine    = composite.readBy(E, l, p, c, 4);
+                    for (std::size_t q = 0; q <= p; ++q)
+                        for (auto const& shift : levels[l].shifts)
+                            if (q < p or shift[0] > 0 or (shift[0] == 0 and shift[1] > 0))
+                                for (auto const& other : composite.readBy(E, l, q, c, 4))
+                                    mine = without(mine, core::shift(other, shift));
+                    for (auto const& samples : mine)
+                        forEachPoint(samples, [&](auto const& s) {
+                            J.views[l][i][c](s) = composite.noise(l, c, s);
+                            write(deposit, E, l, c, s, J.views[l][i][c](s));
+                        });
+                }
+        fill.transpose(J.views);
+        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+            write(summed, Quantity::electric, l, c, s, J.views[l][i][c](s));
+        });
+    }
+}
+
+
+int main(int argc, char** argv)
+{
+    ::testing::InitGoogleTest(&argc, argv);
+    for (int i = 1; i < argc; ++i)
+        if (std::string const arg{argv[i]}; arg.starts_with("--dump="))
+            dumpDirectory = arg.substr(7);
+    MPI_Init(&argc, &argv);
+    auto const result = RUN_ALL_TESTS();
+    MPI_Finalize();
+    return result;
+}

@@ -2,10 +2,13 @@
 // - the J ghost fill copies every ghost node from the patch that owns it, corners and edges
 //   included: the filter of the explicit solver reads them all;
 // - the ghost fill of E then the filter of ECsim, and the transposed filter then the border sum of
-//   J, are transposes of each other.
+//   J, are transposes of each other;
+// - the exchanges of amr/fk do the same as the schedules of the messenger on one level, bitwise.
 
 #include "phare_mpi.hpp"
 
+#include "amr/fk/composite_fill.hpp"
+#include "amr/fk/hierarchy_levels.hpp"
 #include "amr/messengers/hybrid_messenger.hpp"
 #include "amr/resources_manager/amr_utils.hpp"
 #include "amr/solvers/level_vector.hpp"
@@ -219,6 +222,89 @@ TEST(FullyKineticGhosts, filteredFillAndFilteredSumAreTransposes)
         EXPECT_GT(sums[1], 0.);
         EXPECT_LT(std::abs(dot(summed, onNodes) - sums[0]) / sums[1], 1e-14) << name;
     }
+}
+
+
+TEST(FullyKineticGhosts, compositeFillIsTheMessengerOnOneLevel)
+{
+    Simulator_t sim;
+    auto& model     = *sim.getFKModel();
+    auto& rm        = *model.resourcesManager;
+    auto& level     = *sim.hierarchy->getPatchLevel(0);
+    auto& messenger = messengerOf(sim);
+
+    auto const levels = amr::fk::compositeLevelsOf<2>(*sim.hierarchy);
+    ASSERT_EQ(levels[0].patches.size(), 4u);
+    amr::fk::CompositeFill<2> fill{levels, amr::fk::Quantity::electric};
+
+    // the same numbers in the field and in a copy, then one goes through each code
+    auto const compare = [&](auto& resource, auto&& set, auto&& byMessenger, auto&& byFill,
+                             bool const withGhosts) {
+        std::mt19937_64 gen(23 + mpi::rank());
+        for (auto& patch : rm.enumerate(level, resource))
+            set(amr::layoutFromPatch<GridLayout>(*patch), resource, gen);
+
+        auto const views = amr::fk::levelViews<GridLayout>(levels, 0, level, rm, resource,
+                                                           amr::fk::Quantity::electric);
+        auto copies      = views;
+        std::vector<std::vector<double>> values;
+        for (auto& patch : copies)
+            for (auto& view : patch)
+            {
+                values.emplace_back(view.data, view.data + view.box.size());
+                view.data = values.back().data();
+            }
+
+        byMessenger();
+        byFill(std::vector<amr::fk::LevelViews<2>>{copies});
+
+        std::size_t compared = 0, different = 0;
+        for (std::size_t i = 0; i < views.size(); ++i)
+            for (std::size_t c = 0; c < 3; ++c)
+            {
+                auto const centering = amr::fk::Centering<2>{amr::fk::Quantity::electric, c};
+                auto const box       = levels[0].patches[levels[0].local[i]].box;
+                amr::fk::forEachPoint(withGhosts ? views[i][c].box : centering.samplesOf(box),
+                                      [&](auto const& s) {
+                                          ++compared;
+                                          different += views[i][c](s) != copies[i][c](s);
+                                      });
+            }
+        EXPECT_GT(compared, 0u);
+        EXPECT_EQ(different, 0u);
+    };
+
+    auto& E = model.state.electromag.E;
+    compare(
+        E,
+        [&](auto const& layout, auto& vecfield, auto&) {
+            for (std::size_t c = 0; c < 3; ++c)
+            {
+                layout.evalOnGhostBox(vecfield[c],
+                                      [&](auto const&... ijk) { vecfield[c](ijk...) = 0.; });
+                // the same on all the copies of a node
+                layout.evalOnBox(vecfield[c], [&](auto const&... ijk) {
+                    auto const node = layout.localToAMR(
+                        core::Point{static_cast<std::uint32_t>(ijk)...}.as_signed());
+                    vecfield[c](ijk...)
+                        = std::sin(1. + c + 3 * (node[0] % 16) + 40 * (node[1] % 16));
+                });
+            }
+        },
+        [&] { messenger.fillElectricGhosts(E, level, 0.); }, [&](auto const& f) { fill.fill(f); },
+        /*withGhosts=*/true);
+
+    auto& J = model.state.J;
+    compare(
+        J,
+        [&](auto const& layout, auto& vecfield, auto& gen) {
+            std::normal_distribution<double> normal;
+            for (auto& field : vecfield)
+                layout.evalOnGhostBox(field,
+                                      [&](auto const&... ijk) { field(ijk...) = normal(gen); });
+        },
+        [&] { messenger.fillCurrentBorders(J, level, 0.); },
+        [&](auto const& f) { fill.transpose(f); }, /*withGhosts=*/false);
 }
 
 
