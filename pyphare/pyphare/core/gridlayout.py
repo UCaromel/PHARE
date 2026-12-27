@@ -228,6 +228,10 @@ def check_hybrid_ghosts_or_interp(context, ghosts_nbr, interp_order):
         )
 
 
+# fully kinetic model: the hybrid layout with wider field ghosts, at any order (hybrid_options.hpp)
+fully_kinetic_field_ghosts = 4
+
+
 def HybridGridLayoutFor(
     box, origin, dl, interp_order, ghosts_nbr=None, is_particle_layout=False
 ):

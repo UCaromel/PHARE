@@ -19,8 +19,11 @@ max_dx_over_debye = 3.0
 max_speed_over_light = 0.3
 net_charge_tolerance = 1e-6
 
+ecsim_filters = ("two_pass", "binomial", "none")
+
 ecsim_defaults = {
     "rotation": "half_step",
+    "filter": "two_pass",
     "tolerance": 1e-8,
     "first_tolerance": 1e-3,
     "restart": 60,
@@ -28,7 +31,7 @@ ecsim_defaults = {
     "shift_passes": 1,
     "shift_iterations": 3,
     "report_every": 0,
-    "poison_ghosts": False,
+    "poison_ghosts": None,
 }
 
 
@@ -49,6 +52,8 @@ def check_ecsim_options(ecsim, model_options, interp_order):
 
     if options["rotation"] not in ("half_step", "start"):
         raise ValueError("Error: ecsim rotation must be 'half_step' or 'start'")
+    if options["filter"] not in ecsim_filters:
+        raise ValueError(f"Error: ecsim filter must be one of {ecsim_filters}")
     for key in ("tolerance", "first_tolerance"):
         if not 0 < options[key] < 1:
             raise ValueError(f"Error: ecsim {key} must be between 0 and 1")
@@ -58,8 +63,11 @@ def check_ecsim_options(ecsim, model_options, interp_order):
         "shift_passes": 0,
         "shift_iterations": 1,
         "report_every": 0,
+        "poison_ghosts": 0,
     }.items():
         value = options[key]
+        if key == "poison_ghosts" and value is None:
+            continue
         if isinstance(value, bool) or not isinstance(value, int) or value < least:
             raise ValueError(f"Error: ecsim {key} must be an integer >= {least}")
     return options

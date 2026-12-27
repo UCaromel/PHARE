@@ -42,8 +42,9 @@ Patch ghosts and level ghosts
 
 Look at patch A's ghost layer: blue where patch B is, orange outside level 1.
 
-* **Size:** 2 cells at interpolation order 1, 4 at orders 2 and 3
-  (``field_ghost_width``, :src:`src/core/models/options/hybrid_options.hpp#L24`);
+* **Size:** 2 cells at interpolation order 1, 4 at orders 2 and 3, always 4 for the
+  fully kinetic model
+  (``field_ghost_width``, :src:`src/core/models/options/hybrid_options.hpp#L25-L26`);
   fields are allocated on the patch box grown by it
   (:src:`src/amr/data/field/field_data_factory.hpp#L27`).
 * **One fill does both:** a ``GhostField`` :term:`schedule` copies from the

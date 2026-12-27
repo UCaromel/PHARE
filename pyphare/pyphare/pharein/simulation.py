@@ -1224,12 +1224,14 @@ class Simulation:
           rotation, any cell size and time step as long as no particle crosses a cell in a step.
           ``True`` takes the defaults, a dictionary changes them: ``rotation`` ("half_step", the
           particles rotate in B at the middle of the step, or "start", in B at its start: one
-          solve only but unstable for a plasma flowing through the grid), ``tolerance`` of the
-          solve, relative, which sets the error on total energy (default 1e-8),
+          solve only but unstable for a plasma flowing through the grid), ``filter`` between the
+          grid and the particles, both ways ("two_pass", compensated, the default; "binomial",
+          damps waves of 8 cells and less more; "none", a plasma flowing through the grid is
+          then heated by grid noise), ``tolerance`` of the solve, relative, which sets the error on total energy (default 1e-8),
           ``first_tolerance`` of the solve that only gives B at the middle of the step, ``restart`` and ``max_iterations`` of
           GMRES, ``shift_passes`` (0: none) and ``shift_iterations`` of the electron shift that
-          restores Gauss's law, ``report_every`` steps (0: never) print costs, ``poison_ghosts``
-          for tests. Every population needs an init ``position_seed`` shared with others of
+          restores Gauss's law, ``report_every`` steps (0: never) print costs and the
+          largest move of a particle in a step, in cells, ``poison_ghosts`` for tests. Every population needs an init ``position_seed`` shared with others of
           opposite charge.
 
     **MHD parameters:**

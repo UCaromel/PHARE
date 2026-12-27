@@ -61,6 +61,10 @@ if(HighFive)
   phare_python3_exec(9       fully_kinetic_2d test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR} 2 1)
   phare_python3_exec(9       ecsim test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 1)
   phare_python3_exec(9       ecsim_2d test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2)
+  # must fail: NaN in a ghost layer the filter reads
+  phare_python3_exec(9       ecsim_ghosts_two_pass test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2 two_pass)
+  phare_python3_exec(9       ecsim_ghosts_binomial test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2 binomial)
+  phare_python3_exec(9       ecsim_ghosts_none test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2 none)
   # current filter: J ghosts at patch corners, Gauss with the filtered charge
   phare_python3_exec(9       fully_kinetic_2d_filter test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR} 2 1 --filter-passes 1)
   # phare_python3_exec(9       tagging     test_tagging.py      ${CMAKE_CURRENT_BINARY_DIR}) # serial or n = 2

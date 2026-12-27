@@ -21,7 +21,9 @@ struct HybridFieldOptions
 
     auto static constexpr dimension            = opts.dimension;
     auto static constexpr interp_order         = opts.interp_order;
-    auto static constexpr field_ghost_width    = std::array{2, 4, 4}[interp_order - 1];
+    // fully kinetic, order 1: 1 for the particles + 3 for the filter of ECsim (EcsimFilter)
+    auto static constexpr field_ghost_width
+        = opts.fully_kinetic ? 4 : std::array{2, 4, 4}[interp_order - 1];
     auto static constexpr particle_ghost_width = std::array{1, 2, 2}[interp_order - 1];
 };
 

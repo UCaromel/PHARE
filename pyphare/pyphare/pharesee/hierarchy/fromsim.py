@@ -41,7 +41,12 @@ def make_layout_for(simulator, patch, qty, dl):
     origin = origin_from(patch)
     if model == "hybrid":
         # check for particle quantity?
-        return gridlayout.HybridGridLayoutFor(box, origin, dl, simulator.interp_order())
+        ghosts_nbr = None
+        if "FullyKineticModel" in simulator.simulation.model_options:
+            ghosts_nbr = [gridlayout.fully_kinetic_field_ghosts] * box.ndim
+        return gridlayout.HybridGridLayoutFor(
+            box, origin, dl, simulator.interp_order(), ghosts_nbr
+        )
     return gridlayout.MHDGridLayoutFor(
         box, origin, dl, simulator.simulation.reconstruction
     )

@@ -8,6 +8,7 @@
 #include "core/data/ndarray/ndarray_vector.hpp"
 #include "core/numerics/krylov/weighted_dot.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <span>
@@ -42,21 +43,41 @@ void forEachField(auto& resource, auto&& fn)
 
 
 /**
- * @brief poisonUnreadGhosts puts NaN in the ghosts beyond the first layer, the only one ECsim reads
- * at order 1. For tests: a value read there shows up everywhere.
+ * @brief GhostPoison puts NaN in the ghosts beyond the layers a solver claims to read. For tests: a
+ * value read there shows up everywhere. `shortfall` layers are taken off every claim: with 1, the
+ * run must fail if the claims are tight. Negative: does nothing.
  */
-template<typename Model>
-void poisonUnreadGhosts(typename Model::level_t& level, Model& model, auto& resource)
+class GhostPoison
 {
-    using GridLayout      = Model::gridlayout_type;
-    auto constexpr unread = GridLayout::nDNbrGhosts(core::QtyCentering::primal)[0] - 1;
-    static_assert(unread > 0);
+public:
+    explicit GhostPoison(int const shortfall)
+        : shortfall_{shortfall}
+    {
+    }
 
-    for (auto& patch : model.resourcesManager->enumerate(level, resource))
-        forEachField(resource, [](auto& field) {
-            field[core::NdArrayMask{0, unread - 1}] = std::numeric_limits<double>::quiet_NaN();
-        });
-}
+    template<typename Model>
+    void operator()(typename Model::level_t& level, Model& model, auto& resource,
+                    int const claimed) const
+    {
+        if (shortfall_ < 0)
+            return;
+
+        using GridLayout        = Model::gridlayout_type;
+        auto constexpr nbrGhost = static_cast<int>(GridLayout::options.field_ghost_width);
+        auto const unread       = nbrGhost - std::max(claimed - shortfall_, 0);
+        if (unread <= 0)
+            return;
+
+        core::NdArrayMask const mask{0, static_cast<std::size_t>(unread - 1)};
+        for (auto& patch : model.resourcesManager->enumerate(level, resource))
+            forEachField(resource, [&](auto& field) {
+                field[mask] = std::numeric_limits<double>::quiet_NaN();
+            });
+    }
+
+private:
+    int shortfall_;
+};
 
 
 /**

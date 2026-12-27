@@ -5,11 +5,14 @@ plasma at rest and flowing through the grid, c dt / dx = 0.5, 2 and 4:
 
 - total energy is constant to the tolerance of the solve, and does not depend on the tolerance of
   the first of the two solves;
-- the run does not change (bitwise on one rank) when the ghosts beyond the first layer hold NaN;
+- with any filter, the run does not change (bitwise on one rank) when the ghosts beyond those the
+  scheme claims to read hold NaN;
 - one patch and several patches agree to the tolerance of the solve;
 - all the copies a node has on different patches are bitwise equal.
 
-Units of electrons: c = omega_pe = m_e = 1. Command line: dimension (1 if omitted).
+Units of electrons: c = omega_pe = m_e = 1. Command line: dimension (1 if omitted), then optionally
+the name of a filter: the only test is then that the run fails if one more layer of ghosts holds
+NaN. It needs its own process, where no simulation can run after an error.
 """
 
 import itertools
@@ -21,6 +24,7 @@ import numpy as np
 import pyphare.pharein as ph
 from pyphare import cpp
 from pyphare.pharesee.hierarchy import hierarchy_from
+from pyphare.simulator import simulator as phare_simulator
 from pyphare.simulator.simulator import Simulator
 from tests.simulator import SimulatorTest, parse_cli_args
 
@@ -28,6 +32,7 @@ ph.NO_GUI()
 
 cli = parse_cli_args()
 ndim = int(cli[0]) if cli else 1
+failing_filter = cli[1] if len(cli) > 1 else None
 
 cells = 32
 tiled = 8  # 4 patches in 1D, 16 in 2D
@@ -152,6 +157,7 @@ class Result:
 fields = [q + c for q in "EB" for c in "xyz"]
 
 
+@unittest.skipIf(failing_filter is not None, "the run that must fail is alone")
 class EcsimTest(SimulatorTest):
     def tearDown(self):
         super().tearDown()
@@ -160,18 +166,22 @@ class EcsimTest(SimulatorTest):
     def test_energy_and_patches(self):
         for light, flow in itertools.product([0.5, 2, 4], [0, 1]):
             with self.subTest(light=light, flow=flow):
-                self._energy_and_patches(light, flow)
+                self._energy_and_patches(light, flow, "two_pass")
+        for filter_ in ("binomial", "none"):
+            with self.subTest(filter=filter_):
+                self._energy_and_patches(2, 1, filter_)
 
-    def _energy_and_patches(self, light, flow):
-        case = f"{light}_{flow}"
-        one = run(f"one_{case}", light, flow, cells, tolerance=1e-12)
-        many = run(f"many_{case}", light, flow, tiled, tolerance=1e-12)
+    def _energy_and_patches(self, light, flow, filter_):
+        case = f"{light}_{flow}_{filter_}"
+        options = {"tolerance": 1e-12, "filter": filter_}
+        one = run(f"one_{case}", light, flow, cells, **options)
+        many = run(f"many_{case}", light, flow, tiled, **options)
         if cpp.mpi_rank() != 0:
             return
 
         for result in one, many:
             drift = result.energy_drift()
-            print(f"{ndim}D c dt/dx {light} flow {flow}: energy drift {drift:.1e}")
+            print(f"{ndim}D {case}: energy drift {drift:.1e}")
             self.assertLess(abs(drift), 1e-11)
 
         shared = 0
@@ -190,11 +200,15 @@ class EcsimTest(SimulatorTest):
             print(f"  {q}: |one patch - many| / max = {difference:.1e}")
             self.assertLess(difference, 1e-9)
 
-    def test_only_the_first_ghost_layer_is_read(self):
-        clean = run("clean", 2, 1, tiled, tolerance=1e-11, shift_passes=2)
-        poisoned = run(
-            "poisoned", 2, 1, tiled, tolerance=1e-11, shift_passes=2, poison_ghosts=True
-        )
+    def test_only_the_claimed_ghosts_are_read(self):
+        for filter_ in ("two_pass", "binomial", "none"):
+            with self.subTest(filter=filter_):
+                self._only_the_claimed_ghosts_are_read(filter_)
+
+    def _only_the_claimed_ghosts_are_read(self, filter_):
+        options = {"tolerance": 1e-11, "shift_passes": 2, "filter": filter_}
+        clean = run("clean", 2, 1, tiled, **options)
+        poisoned = run("poisoned", 2, 1, tiled, poison_ghosts=0, **options)
         if cpp.mpi_rank() != 0:
             return
         for name in fields:
@@ -220,6 +234,15 @@ class EcsimTest(SimulatorTest):
         if cpp.mpi_rank() == 0:
             self.assertLess(loose_first, 1e-11)
             self.assertGreater(loose_second, 1e-9)
+
+
+@unittest.skipIf(failing_filter is None, "needs the name of a filter")
+class EcsimGhostClaimTest(SimulatorTest):
+    def test_one_layer_less_is_not_enough(self):
+        name = f"too_few_ghosts_{failing_filter}"
+        phare_simulator.exit_on_exception = False
+        with self.assertRaisesRegex(Exception, "not finite"):
+            run(name, 2, 1, tiled, filter=failing_filter, poison_ghosts=1)
 
 
 if __name__ == "__main__":

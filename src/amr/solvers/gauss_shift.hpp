@@ -7,6 +7,7 @@
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/errors.hpp"
 #include "core/models/quantities/hybrid_quantities.hpp"
+#include "core/numerics/ecsim/ecsim_filter.hpp"
 #include "core/numerics/ecsim/ecsim_interpolator.hpp"
 #include "core/numerics/krylov/conjugate_gradient.hpp"
 #include "core/numerics/pusher/half_step_leapfrog.hpp"
@@ -34,14 +35,14 @@ namespace PHARE::solver
  * conserve charge on the grid, so that Gauss's law comes back. At t^{n+1}, with rho the charge at
  * x^{n+1} = x^{n+3/2} - (dt/2) v^{n+1}:
  *
- *     r = div E / c^2 - rho                  the residual
+ *     r = div E / c^2 - F rho                the residual, F the filter of the solver
  *     - laplacian(psi) = r - mean(r)
  *     d = grad(psi) / rho_e                  on the E nodes, rho_e the charge of the electrons
  *     x += d gathered at x^{n+1}             for the electrons: every population of charge < 0
  *
  * which changes rho by r at first order. Velocities do not change, nor does the energy. One pass
- * leaves the part of r a particle shape cannot follow, more passes reduce it. The mean of r is the
- * charge of the whole periodic domain, constant: no shift can change it.
+ * leaves the part of r a particle shape and F cannot follow, more passes reduce it. The mean of r
+ * is the charge of the whole periodic domain, constant: no shift can change it.
  *
  * One level, periodic.
  */
@@ -61,10 +62,14 @@ public:
         std::size_t iterations = 0, exchanges = 0, reductions = 0;
     };
 
-    // iterations of the conjugate gradient are per pass. poison: see EcsimOptions
-    GaussShift(std::size_t const passes, std::size_t const iterations, bool const poison)
+    using Filter = core::EcsimFilter<GridLayout>;
+
+    // iterations of the conjugate gradient are per pass
+    GaussShift(std::size_t const passes, std::size_t const iterations, Filter const& filter,
+               GhostPoison const poison)
         : passes_{passes}
         , iterations_{iterations}
+        , filter_{filter}
         , poison_{poison}
     {
     }
@@ -137,7 +142,7 @@ public:
 private:
     using Scalar = core::HybridQuantity::Scalar;
 
-    // of all populations and of the electrons, at x^{n+1}
+    // of all populations, filtered, and of the electrons, at x^{n+1}
     void depositCharge_(level_t& level, FKModel& model, auto& messenger, double const dt,
                         double const time)
     {
@@ -166,13 +171,17 @@ private:
             },
             charge_, electronCharge_);
 
+        if (filter_.active())
+            for (auto& patch : rm.enumerate(level, charge_))
+                filter_.transpose(amr::layoutFromPatch<GridLayout>(*patch), charge_);
+
         TimeSetter{level, model, time}(charge_, electronCharge_);
         messenger.fillNodeBorders(charge_, level, time);
         messenger.fillNodeBorders(electronCharge_, level, time);
         counters_.exchanges += 2;
     }
 
-    // rhs_ = div E / c^2 - rho
+    // rhs_ = div E / c^2 - charge_
     void residual_(level_t& level, FKModel& model)
     {
         auto& rm      = *model.resourcesManager;
@@ -209,8 +218,7 @@ private:
             vectors.toFields(in, psi_);
             messenger.fillNodeGhosts(psi_, level, time);
             ++counters_.exchanges;
-            if (poison_)
-                poisonUnreadGhosts(level, model, psi_);
+            poison_(level, model, psi_, /*claimed=*/1);
 
             std::size_t i = 0;
             for (auto& patch : rm.enumerate(level, psi_))
@@ -270,8 +278,7 @@ private:
         TimeSetter{level, model, time}(displacement_);
         messenger.fillElectricGhosts(displacement_, level, time);
         ++counters_.exchanges;
-        if (poison_)
-            poisonUnreadGhosts(level, model, displacement_);
+        poison_(level, model, displacement_, /*claimed=*/Filter::particleReach);
     }
 
     void moveElectrons_(level_t& level, FKModel& model, auto& messenger, auto const& patchBoxings,
@@ -309,7 +316,8 @@ private:
 
 
     std::size_t passes_, iterations_;
-    bool poison_;
+    Filter filter_;
+    GhostPoison poison_;
 
     Field charge_{"ecsim_charge", Scalar::rho};
     Field electronCharge_{"ecsim_electron_charge", Scalar::rho};

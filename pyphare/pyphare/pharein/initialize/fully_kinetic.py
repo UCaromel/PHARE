@@ -16,7 +16,9 @@ def populateDict(sim):
     if sim.ecsim is not None:
         path, options = "simulation/ecsim/", sim.ecsim
         dp.add_bool(path + "half_step_rotation", options["rotation"] == "half_step")
-        dp.add_bool(path + "poison_ghosts", options["poison_ghosts"])
+        dp.add_string(path + "filter", options["filter"])
+        poison = options["poison_ghosts"]
+        dp.add_int(path + "poison_ghosts", -1 if poison is None else poison)
         for key in ("tolerance", "first_tolerance"):
             dp.add_double(path + key, options[key])
         for key in (

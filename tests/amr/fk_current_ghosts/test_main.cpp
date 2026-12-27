@@ -1,16 +1,26 @@
-// The fully kinetic J ghost fill copies every ghost node from the patch that owns it, corners and
-// edges included: the filter reads them all.
+// Fully kinetic ghosts, over patches and ranks:
+// - the J ghost fill copies every ghost node from the patch that owns it, corners and edges
+//   included: the filter of the explicit solver reads them all;
+// - the ghost fill of E then the filter of ECsim, and the transposed filter then the border sum of
+//   J, are transposes of each other.
 
 #include "phare_mpi.hpp"
 
 #include "amr/messengers/hybrid_messenger.hpp"
 #include "amr/resources_manager/amr_utils.hpp"
+#include "amr/solvers/level_vector.hpp"
 
+#include "core/numerics/ecsim/ecsim_filter.hpp"
+
+#include "tests/core/data/vecfield/test_vecfield_fixtures.hpp"
 #include "tests/simulator/per_test.hpp"
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <random>
+#include <vector>
 
 
 using namespace PHARE;
@@ -65,7 +75,7 @@ void checkGhostsAreCopiedFromTheirOwner(Simulator_t& sim, Resource& resource,
             field, layout.localToAMR(core::Point{static_cast<std::uint32_t>(ijk)...}.as_signed()));
     };
 
-    std::size_t nbrPatches = 0;
+    double nbrPatches = 0;
     for (auto& patch : rm.enumerate(level, resource))
     {
         ++nbrPatches;
@@ -81,7 +91,8 @@ void checkGhostsAreCopiedFromTheirOwner(Simulator_t& sim, Resource& resource,
             ++c;
         }
     }
-    ASSERT_EQ(nbrPatches, 4u);
+    solver::sumOverRanks({&nbrPatches, 1});
+    ASSERT_EQ(nbrPatches, 4.);
 
     fillGhosts(level);
 
@@ -128,6 +139,86 @@ TEST(FullyKineticGhosts, currentGhostsAreCopiedFromTheirOwnerWithCorners)
 
     checkGhostsAreCopiedFromTheirOwner(
         sim, state.J, [&](auto& level) { messenger.fillCurrentGhosts(state.J, level, 0.); });
+}
+
+
+TEST(FullyKineticGhosts, filteredFillAndFilteredSumAreTransposes)
+{
+    Simulator_t sim;
+    auto& model     = *sim.getFKModel();
+    auto& rm        = *model.resourcesManager;
+    auto& level     = *sim.hierarchy->getPatchLevel(0);
+    auto& messenger = messengerOf(sim);
+    auto& E         = model.state.electromag.E;
+    auto& J         = model.state.J;
+
+    int constexpr nbrCells = 16;
+    solver::LevelVector<GridLayout, std::decay_t<decltype(rm)>, std::decay_t<decltype(level)>> const
+        vectors{rm, level};
+    auto dot
+        = vectors.scalarProduct(J, [&](auto& v) { messenger.fillCurrentBorders(v, level, 0.); });
+
+    // noise, the same on all the copies of a node
+    std::mt19937_64 gen{3};
+    std::normal_distribution<double> normal;
+    std::vector<double> noise(3 * nbrCells * nbrCells);
+    for (auto& v : noise)
+        v = normal(gen);
+    auto const nan = std::numeric_limits<double>::quiet_NaN();
+
+    for (std::string const name : {"two_pass", "binomial"})
+    {
+        core::EcsimFilter<GridLayout> const filter{name};
+
+        for (auto& patch : rm.enumerate(level, E))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            for (std::size_t c = 0; c < 3; ++c)
+            {
+                layout.evalOnGhostBox(E[c], [&](auto const&... ijk) { E[c](ijk...) = nan; });
+                layout.evalOnBox(E[c], [&](auto const&... ijk) {
+                    auto const node = layout.localToAMR(
+                        core::Point{static_cast<std::uint32_t>(ijk)...}.as_signed());
+                    auto const i = (node[0] + nbrCells) % nbrCells;
+                    auto const j = (node[1] + nbrCells) % nbrCells;
+                    E[c](ijk...) = noise[(c * nbrCells + i) * nbrCells + j];
+                });
+            }
+        }
+        std::vector<double> onNodes, summed;
+        vectors.toVector(E, onNodes);
+
+        messenger.fillElectricGhosts(E, level, 0.);
+
+        // x: what the particles of a patch deposit, unrelated from one patch to another
+        std::mt19937_64 patchGen{static_cast<std::uint64_t>(17 + mpi::rank())};
+        core::Point<std::uint32_t, 2> const reach{1u, 1u};
+        std::array<double, 2> sums{}; // of x.(F Q y), and of the absolute values
+        for (auto& patch : rm.enumerate(level, E, J))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            core::UsableVecField<2> filtered{"filtered", layout, core::HybridQuantity::Vector::E};
+            filter.apply(layout, E, filtered.super());
+            for (std::size_t c = 0; c < 3; ++c)
+            {
+                layout.evalOnGhostBox(J[c], [&](auto const&... ijk) { J[c](ijk...) = nan; });
+                layout.evalOnBiggerBox(J[c], reach, [&](auto const&... ijk) {
+                    J[c](ijk...)       = normal(patchGen);
+                    auto const product = J[c](ijk...) * filtered[c](ijk...);
+                    sums[0] += product;
+                    sums[1] += std::abs(product);
+                });
+            }
+            filter.transpose(layout, J);
+        }
+        solver::sumOverRanks(sums);
+
+        messenger.fillCurrentBorders(J, level, 0.);
+        vectors.toVector(J, summed);
+
+        EXPECT_GT(sums[1], 0.);
+        EXPECT_LT(std::abs(dot(summed, onNodes) - sums[0]) / sums[1], 1e-14) << name;
+    }
 }
 
 

@@ -151,8 +151,11 @@ class TestFullyKineticChecks(unittest.TestCase):
         options = make_sim(ecsim=True).ecsim
         self.assertEqual(options["rotation"], "half_step")
         self.assertEqual(options["tolerance"], 1e-8)
+        self.assertEqual(options["filter"], "two_pass")
         for wrong in [
             {"rotation": "end"},
+            {"filter": "three_pass"},
+            {"poison_ghosts": True},
             {"tolerance": 0},
             {"shift_iterations": 0},
             {"restart": 1.5},

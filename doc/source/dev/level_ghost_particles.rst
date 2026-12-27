@@ -37,7 +37,7 @@ Where they live
 
 * Width: the particle ghost width, 1 fine cell at interpolation order 1, 2 at
   orders 2 and 3 (``particle_ghost_width``,
-  :src:`src/core/models/options/hybrid_options.hpp#L25`).
+  :src:`src/core/models/options/hybrid_options.hpp#L27`).
 * Filled with SAMRAI's ``PatchLevelBorderFillPattern``: patch box grown by the
   ghost width, minus the whole level (``RefinerType::LevelBorderParticles``,
   :src:`src/amr/messengers/refiner.hpp#L162-L167`).
