@@ -61,6 +61,9 @@ class MaxwellianFluidModel:
     argument per dimension: `f(x)`, `f(x, y)` or `f(x, y, z)`), or a plain
     number for a spatially uniform component (default: `bx=1`, `by=bz=0`).
 
+    **Electric field parameters** (FullyKineticModel only): **ex**, **ey**, **ez**, like the
+    magnetic field, default 0. They must agree with the charge density of the populations.
+
     **Ion populations**:
 
     Every other keyword argument names one ion population; its value is a
@@ -111,7 +114,7 @@ class MaxwellianFluidModel:
         if self.dim == 3:
             return lambda x, y, z: value
 
-    def __init__(self, bx=None, by=None, bz=None, **kwargs):
+    def __init__(self, bx=None, by=None, bz=None, ex=None, ey=None, ez=None, **kwargs):
         if global_vars.sim is None:
             raise RuntimeError("A simulation must be declared before a model")
 
@@ -126,6 +129,17 @@ class MaxwellianFluidModel:
         self.model_dict = {"model": "model", "model_name": "custom"}
 
         self.model_dict.update({"bx": bx, "by": by, "bz": bz})
+        if any(e is not None for e in (ex, ey, ez)):
+            if "FullyKineticModel" not in global_vars.sim.model_options:
+                raise ValueError(
+                    "ex, ey, ez are for FullyKineticModel only: other models compute E"
+                )
+            self.model_dict.update(
+                {
+                    k: self.defaulter(e, 0.0)
+                    for k, e in zip(("ex", "ey", "ez"), (ex, ey, ez))
+                }
+            )
 
         self.populations = list(kwargs.keys())
         for population in self.populations:

@@ -19,6 +19,7 @@ def populateDict(sim):
         dp.add_string(path + "filter", options["filter"])
         poison = options["poison_ghosts"]
         dp.add_int(path + "poison_ghosts", -1 if poison is None else poison)
+        dp.add_bool(path + "composite", options["composite"])
         for key in ("filter_blend", "tolerance", "first_tolerance"):
             dp.add_double(path + key, options[key])
         for key in (
@@ -32,3 +33,10 @@ def populateDict(sim):
 
     _populate_populations(dp, sim)
     _populate_electromagnetic(dp, sim)
+    if "ex" in sim.model.model_dict:
+        for k in "xyz":
+            dp.add_init_function(
+                sim.ndim,
+                f"simulation/electromag/electric/initializer/{k}_component",
+                sim.model.model_dict[f"e{k}"],
+            )

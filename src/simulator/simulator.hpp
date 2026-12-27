@@ -370,9 +370,9 @@ void Simulator<opts>::fk_init(initializer::PHAREDict const& dict)
     using FKModel  = PHARETypes::FK::Model_t;
     using SolverFK = PHARETypes::FK::Solver_t;
 
-    // first version: one level, periodic, no tagging and no restarts
-    if (maxLevelNumber_ != 1)
-        throw std::runtime_error("FullyKineticModel: only one level is supported yet");
+    // periodic, no tagging and no restarts; several levels in vacuum only, with ECsim
+    if (maxLevelNumber_ != 1 and !dict["simulation"].contains("ecsim"))
+        throw std::runtime_error("FullyKineticModel: several levels need ECsim");
     if (dict["simulation"]["AMR"]["refinement"].contains("tagging")
         and dict["simulation"]["AMR"]["refinement"]["tagging"]["method"].template to<std::string>()
                 != "none")

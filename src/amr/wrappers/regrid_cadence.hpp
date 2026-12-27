@@ -97,11 +97,13 @@ class RegridCadenceGridding : public SAMRAI::mesh::GriddingAlgorithmStrategy
 public:
     RegridCadenceGridding(std::shared_ptr<SAMRAI::mesh::GriddingAlgorithm> gridding,
                           std::shared_ptr<SAMRAI::hier::PatchHierarchy> hierarchy,
-                          SAMRAI::mesh::StandardTagAndInitStrategy* tagger, int tagBuffer)
+                          SAMRAI::mesh::StandardTagAndInitStrategy* tagger, int tagBuffer,
+                          bool oneStepForAllLevels = false)
         : gridding_{gridding}
         , hierarchy_{hierarchy}
         , tagger_{tagger}
         , tagBuffer_{tagBuffer}
+        , oneStepForAllLevels_{oneStepForAllLevels}
         , freshRatio_(hierarchy->getMaxNumberOfLevels())
         , finerRebuiltSinceProbe_(hierarchy->getMaxNumberOfLevels(), 1)
         , secondsLostToExcessCells_(hierarchy->getMaxNumberOfLevels(), 0.)
@@ -313,6 +315,8 @@ private:
     NO_DISCARD double substeps_(int const ilvl) const
     {
         double s = 1;
+        if (oneStepForAllLevels_)
+            return s;
         for (int i = 1; i <= ilvl; ++i)
         {
             auto const r = hierarchy_->getRatioToCoarserLevel(i)[0];
@@ -590,6 +594,7 @@ private:
     std::shared_ptr<SAMRAI::hier::PatchHierarchy> hierarchy_;
     SAMRAI::mesh::StandardTagAndInitStrategy* tagger_;
     int const tagBuffer_;
+    bool const oneStepForAllLevels_;
     std::vector<std::optional<double>> freshRatio_; // see setFreshRatio_
     std::vector<char> finerRebuiltSinceProbe_;      // level ilvl+1 rebuilt since ilvl's last probe
     std::vector<double>

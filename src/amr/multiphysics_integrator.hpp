@@ -526,6 +526,9 @@ namespace solver
         double getMaxFinerLevelDt(int const /*finerLevelNumber*/, double const coarseDt,
                                   SAMRAI::hier::IntVector const& ratio) override
         {
+            if (oneStepForAllLevels_())
+                return coarseDt;
+
             // whistler waves require the dt ~ dx^2
             // so dividing the mesh size by ratio means dt
             // needs to be divided by ratio^2.
@@ -640,7 +643,10 @@ namespace solver
             subcycleStartTimes_[iLevel] = currentTime;
             subcycleEndTimes_[iLevel]   = newTime;
 
-            if (firstStep)
+            bool const isFinest    = iLevel == hierarchy->getFinestLevelNumber();
+            bool const hasSubsteps = !oneStepForAllLevels_();
+
+            if (firstStep and hasSubsteps)
             {
                 PHARE_LOG_SCOPE(3, "Multiphys::advanceLevel.firstStep");
                 fromCoarser.firstStep(model, *level, currentTime, subcycleStartTimes_[iLevel - 1],
@@ -660,19 +666,24 @@ namespace solver
                 fromCoarser.lastStep(model, *level);
             }
 
-            if (iLevel == hierarchy->getFinestLevelNumber())
+            if (isFinest)
             {
                 dump_(iLevel);
             }
 
             // If we are on the finest level, we cannot do the accumulation in the
             // standardLevelSynchronization, so we need to do it per substep here
-            if (iLevel != 0 && !hierarchy->finerLevelExists(iLevel))
+            if (hasSubsteps && iLevel != 0 && !hierarchy->finerLevelExists(iLevel))
             {
                 solver.accumulateFluxSum(model, *level, substepWeight_(iLevel));
             }
 
-            load_balancer_manager_->estimate(*level, model);
+            if (hasSubsteps)
+                load_balancer_manager_->estimate(*level, model);
+            else if (isFinest) // the levels were all advanced by this call
+                for (int ilvl = 0; ilvl <= iLevel; ++ilvl)
+                    load_balancer_manager_->estimate(*hierarchy->getPatchLevel(ilvl),
+                                                     getModel_(ilvl));
 
             if (!isAdaptive_)
                 return levelDts_.at(iLevel);
@@ -696,6 +707,9 @@ namespace solver
                                      std::vector<double> const& /*oldTimes*/) override
         {
             PHARE_LOG_SCOPE(1, "Multiphys::standardLevelSynchronization");
+
+            if (oneStepForAllLevels_()) // the solver has done it, see ISolver::advancesAllLevels
+                return;
 
             // TODO use messengers to sync with coarser
             for (auto ilvl = finestLevel; ilvl > coarsestLevel; --ilvl)
@@ -735,11 +749,12 @@ namespace solver
 
 
 
-        void
-        synchronizeNewLevels(std::shared_ptr<SAMRAI::hier::PatchHierarchy> const& /*hierarchy*/,
-                             int const /*coarsestLevel*/, int const /*finestLevel*/,
-                             double const /*syncTime*/, bool const /*initialTime*/) override
+        void synchronizeNewLevels(std::shared_ptr<SAMRAI::hier::PatchHierarchy> const& hierarchy,
+                                  int const /*coarsestLevel*/, int const /*finestLevel*/,
+                                  double const syncTime, bool const /*initialTime*/) override
         {
+            if (oneStepForAllLevels_())
+                getSolver_(0).onNewLevels(*hierarchy, getModel_(0), syncTime);
         }
 
 
@@ -753,7 +768,16 @@ namespace solver
         {
         }
 
-        bool usingRefinedTimestepping() const override { return true; }
+        /**
+         * @brief Read once by SAMRAI's TimeRefinementIntegrator, at its construction: the solvers
+         * must be registered before.
+         *
+         * false: one time step for all levels. SAMRAI then calls advanceLevel for level 0, 1, ...
+         * with the same times (firstStep always true, lastStep always false), then
+         * standardLevelSynchronization, then regrids from level 0 every regrid_interval steps,
+         * given by PHARE's Integrator, and calls synchronizeNewLevels.
+         */
+        bool usingRefinedTimestepping() const override { return !oneStepForAllLevels_(); }
 
 
         void setLoadBalancerManager(std::unique_ptr<amr::LoadBalancerManager<dimension>> lbm)
@@ -799,6 +823,14 @@ namespace solver
         int const level0DtShrinkMax_;    //!< limit on the level 0 dt decrease during the run
         amr::TagFilter tagFilter_;       //!< drops isolated tags (tagging "denoise")
         double firstLevel0Dt_ = std::numeric_limits<double>::quiet_NaN(); //!< first L0 stable dt
+
+
+        bool oneStepForAllLevels_() const
+        {
+            return !solvers_.empty() and std::ranges::all_of(solvers_, [](auto const& solver) {
+                return solver->advancesAllLevels();
+            });
+        }
 
 
         /**

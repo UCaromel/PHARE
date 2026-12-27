@@ -21,6 +21,10 @@ struct FillWidths
     // coarse samples filled inside the refined region, from its border: read by the coarse
     // particles, all outside: 1 + 3 too, and more if they are deposited further than their cell
     int strip = 4;
+
+    // for `strip`: the whole refined region, for what reads the coarse level alone (diagnostics,
+    // tagging)
+    static constexpr int everywhere = 1 << 20;
 };
 
 
@@ -127,6 +131,17 @@ public:
         }
     }
 
+
+    // the coarse samples under finer levels only, from the fine ones. B: what is on the border of a
+    // fine level is not touched
+    void average(Views const& f)
+    {
+        for (std::size_t l = levels_.size(); l-- > 1;)
+            up_(l, f);
+    }
+
+
+    int ghosts() const { return widths_.ghosts; }
 
     // of all calls so far, on this rank
     ExchangeCount const& count() const { return count_; }

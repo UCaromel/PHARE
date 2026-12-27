@@ -8,7 +8,9 @@ plasma at rest and flowing through the grid, c dt / dx = 0.5, 2 and 4:
 - with any filter, the run does not change (bitwise on one rank) when the ghosts beyond those the
   scheme claims to read hold NaN;
 - one patch and several patches agree to the tolerance of the solve;
-- all the copies a node has on different patches are bitwise equal.
+- all the copies a node has on different patches are bitwise equal;
+- the solve over all levels (composite=True), here with a single one, gives the same as the solve on
+  one level.
 
 Units of electrons: c = omega_pe = m_e = 1. Command line: dimension (1 if omitted), then optionally
 the name of a filter: the only test is then that the run fails if one more layer of ghosts holds
@@ -176,28 +178,37 @@ class EcsimTest(SimulatorTest):
         options = {"tolerance": 1e-12, "filter": filter_}
         one = run(f"one_{case}", light, flow, cells, **options)
         many = run(f"many_{case}", light, flow, tiled, **options)
+        composite = run(
+            f"composite_{case}", light, flow, tiled, composite=True, **options
+        )
         if cpp.mpi_rank() != 0:
             return
 
-        for result in one, many:
+        for result in one, many, composite:
             drift = result.energy_drift()
             print(f"{ndim}D {case}: energy drift {drift:.1e}")
             self.assertLess(abs(drift), 1e-11)
 
-        shared = 0
-        for name in fields:
-            copies = [
-                v for v in many.nodes(name, many.times[-1]).values() if len(v) > 1
-            ]
-            shared += len(copies)
-            for values in copies:
-                self.assertTrue(all(v == values[0] for v in values), name)
-        self.assertGreater(shared, 0)
+        for result in many, composite:
+            shared = 0
+            for name in fields:
+                copies = [
+                    v
+                    for v in result.nodes(name, result.times[-1]).values()
+                    if len(v) > 1
+                ]
+                shared += len(copies)
+                for values in copies:
+                    self.assertTrue(all(v == values[0] for v in values), name)
+            self.assertGreater(shared, 0)
 
-        for q in "EB":
-            a, b = (np.array([r.field(q + c) for c in "xyz"]) for r in (one, many))
+        for other, (q, a) in itertools.product(
+            (one, composite),
+            [(q, np.array([many.field(q + c) for c in "xyz"])) for q in "EB"],
+        ):
+            b = np.array([other.field(q + c) for c in "xyz"])
             difference = np.abs(a - b).max() / np.abs(a).max()
-            print(f"  {q}: |one patch - many| / max = {difference:.1e}")
+            print(f"  {q}: |{other.name} - many| / max = {difference:.1e}")
             self.assertLess(difference, 1e-9)
 
     def test_only_the_claimed_ghosts_are_read(self):

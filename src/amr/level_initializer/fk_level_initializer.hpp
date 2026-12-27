@@ -4,6 +4,9 @@
 #include "core/numerics/ampere/ampere_maxwell.hpp"
 #include "core/numerics/pusher/half_step_leapfrog.hpp"
 
+#include "amr/fk/composite_levels.hpp"
+#include "amr/fk/composite_operator.hpp"
+#include "amr/fk/hierarchy_levels.hpp"
 #include "amr/messengers/messenger.hpp"
 #include "amr/messengers/hybrid_messenger.hpp"
 #include "amr/resources_manager/amr_utils.hpp"
@@ -29,7 +32,11 @@ namespace PHARE::solver
  * loaded. It is zero if the species are loaded at the same positions (init "position_seed" of the
  * populations).
  *
- * SolverEcsim needs the same particles, but E and B at the same time: E stays E^0 = 0.
+ * SolverEcsim needs the same particles, but E and B at the same time: E stays E^0.
+ *
+ * With ECsim there may be finer levels, without particles for now. Their B comes from the coarser
+ * level, without divergence and with the same flux through each coarse face; their E^0 is the
+ * user's. The solver then makes all the levels agree, once they all exist (onNewLevels).
  */
 template<typename FKModel>
 class FKLevelInitializer : public LevelInitializer<typename FKModel::amr_types>
@@ -60,8 +67,10 @@ public:
     {
         PHARE_LOG_SCOPE(1, "FKLevelInitializer::initialize");
 
-        if (isRegridding or levelNumber != 0)
-            throw std::runtime_error("FKLevelInitializer: only the root level is supported");
+        if (isRegridding)
+            throw std::runtime_error("FKLevelInitializer: regrids are not supported yet");
+        if (levelNumber != 0 and explicit_)
+            throw std::runtime_error("FKLevelInitializer: several levels need ECsim");
 
         auto& fkModel     = static_cast<FKModel&>(model);
         auto& fkMessenger = dynamic_cast<Messenger&>(messenger);
@@ -71,11 +80,26 @@ public:
         auto& B           = fkModel.state.electromag.B;
         auto& J           = fkModel.state.J;
 
+        if (levelNumber != 0)
+        {
+            auto& level = *hierarchy->getPatchLevel(levelNumber);
+            for (auto& patch : rm.enumerate(level, ions))
+                core::resetMoments(ions);
+            fkMessenger.initLevel(hierarchy, model, level, initDataTime);
+            fkModel.initializeElectric(level);
+            for (auto const quantity : {amr::fk::Quantity::electric, amr::fk::Quantity::magnetic})
+                copyFromOwners_(*hierarchy, levelNumber, fkModel, quantity);
+            TimeSetter{level, fkModel, initDataTime}(fkModel.state.electromag);
+            return;
+        }
+
         typename SolverFK<FKModel, amr_types>::Boxings_t boxings;
         auto& level              = boxings.setup_level(*hierarchy, levelNumber);
         auto const& patchBoxings = boxings[levelNumber].patches;
 
         fkModel.initialize(level);
+        if (fkModel.hasInitialElectric())
+            copyFromOwners_(*hierarchy, levelNumber, fkModel, amr::fk::Quantity::electric);
         fkMessenger.fillRootGhosts(fkModel, level, initDataTime);
 
         // overlapping patches were each filled over their whole domain,
@@ -109,6 +133,21 @@ public:
         fkMessenger.fillElectricGhosts(E, level, timeOfE);
 
         fkMessenger.prepareStep(fkModel, level, initDataTime);
+    }
+
+private:
+    // the same bits on all the patches holding a sample
+    static void copyFromOwners_(auto const& hierarchy, int const levelNumber, FKModel& model,
+                                amr::fk::Quantity const quantity)
+    {
+        auto const levels = amr::fk::compositeLevelsOf<dimension>(hierarchy);
+        auto& em          = model.state.electromag;
+        auto const l      = static_cast<std::size_t>(levelNumber);
+        amr::fk::copyFromOwners(
+            levels, l, quantity,
+            amr::fk::levelViews<GridLayoutT>(
+                levels, l, *hierarchy.getPatchLevel(levelNumber), *model.resourcesManager,
+                quantity == amr::fk::Quantity::electric ? em.E : em.B, quantity));
     }
 };
 

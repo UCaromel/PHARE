@@ -1234,7 +1234,9 @@ class Simulation:
           ``first_tolerance`` of the solve that only gives B at the middle of the step, ``restart`` and ``max_iterations`` of
           GMRES, ``shift_passes`` (0: none) and ``shift_iterations`` of the electron shift that
           restores Gauss's law, ``report_every`` steps (0: never) print costs and the
-          largest move of a particle in a step, in cells, ``poison_ghosts`` for tests. Every population needs an init ``position_seed`` shared with others of
+          largest move of a particle in a step, in cells, ``poison_ghosts`` and ``composite``
+          for tests. Several levels (`refinement="boxes"`) are advanced together with one time
+          step, in vacuum only for now; more than two need ``nesting_buffer=4``. Every population needs an init ``position_seed`` shared with others of
           opposite charge.
 
     **MHD parameters:**

@@ -5,6 +5,7 @@
 #include "core/def.hpp"
 #include "core/models/fully_kinetic_state.hpp"
 #include "core/boundary/boundary_manager.hpp"
+#include "core/data/vecfield/vecfield_initializer.hpp"
 #include "core/data/ions/particle_initializers/particle_initializer_factory.hpp"
 
 #include "initializer/data_provider.hpp"
@@ -16,6 +17,7 @@
 #include "amr/resources_manager/resources_manager.hpp"
 
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -76,6 +78,8 @@ public:
         , externalFieldManager{model_name, dict}
         , resourcesManager{_resourcesManager}
     {
+        if (dict["electromag"]["electric"].contains("initializer"))
+            Einit_.emplace(dict["electromag"]["electric"]["initializer"]);
         if (externalFieldManager.isEnabled())
             throw std::runtime_error("FullyKineticModel: external fields are not supported");
         // periodic only: no particle boundary conditions yet, and the Esirkepov segment would
@@ -99,8 +103,8 @@ public:
 
     /**
      * @brief initialize loads the particles of all species and the magnetic field, at t=0.
-     * The electric field starts at zero. The level initializer then moves E half a step back and
-     * the particles half a step ahead (solver_fk.hpp).
+     * The electric field starts at zero, or as given by the user. The level initializer then moves
+     * E half a step back and the particles half a step ahead (solver_fk.hpp).
      */
     void initialize(level_t& level) override
     {
@@ -117,9 +121,23 @@ public:
             }
 
             state.electromag.initialize(layout);
-            state.electromag.E.zero();
         }
+        initializeElectric(level);
     }
+
+
+    // E^0. The user is responsible for Gauss's law
+    void initializeElectric(level_t& level)
+    {
+        for (auto& patch : resourcesManager->enumerate(level, state.electromag))
+            if (Einit_)
+                Einit_->initialize(state.electromag.E,
+                                   amr::layoutFromPatch<gridlayout_type>(*patch));
+            else
+                state.electromag.E.zero();
+    }
+
+    NO_DISCARD bool hasInitialElectric() const { return Einit_.has_value(); }
 
 
     void initializeExternalField(level_t& level, double time) override
@@ -184,6 +202,9 @@ public:
     //-------------------------------------------------------------------------
 
     std::unordered_map<std::string, std::shared_ptr<core::NdArrayVector<dimension, int>>> tags;
+
+private:
+    std::optional<core::VecFieldInitializer<dimension>> Einit_;
 };
 
 

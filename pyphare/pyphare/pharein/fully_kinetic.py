@@ -33,6 +33,7 @@ ecsim_defaults = {
     "shift_iterations": 3,
     "report_every": 0,
     "poison_ghosts": None,
+    "composite": False,
 }
 
 
@@ -73,7 +74,13 @@ def check_ecsim_options(ecsim, model_options, interp_order):
             continue
         if isinstance(value, bool) or not isinstance(value, int) or value < least:
             raise ValueError(f"Error: ecsim {key} must be an integer >= {least}")
+    if not isinstance(options["composite"], bool):
+        raise ValueError("Error: ecsim composite must be True or False")
     return options
+
+
+# coarse cells between a refined patch and the border of the coarser level (CompositeLevels)
+refined_nesting = 4
 
 
 def check_fully_kinetic_simulation(**kwargs):
@@ -92,8 +99,18 @@ def check_fully_kinetic_simulation(**kwargs):
             f"Error: FullyKineticModel light CFL c dt sqrt(sum 1/dx^2) = {light:.3f} >= 1"
         )
 
-    if kwargs["refinement"] == "tagging" or kwargs["max_nbr_levels"] != 1:
-        raise ValueError("Error: FullyKineticModel supports one level only for now")
+    if kwargs["refinement"] == "tagging":
+        raise ValueError("Error: FullyKineticModel does not support tagging yet")
+    if kwargs["max_nbr_levels"] != 1 and kwargs["ecsim"] is None:
+        raise ValueError("Error: FullyKineticModel needs ecsim to have several levels")
+    if (
+        kwargs["max_nbr_levels"] > 2
+        and np.min(kwargs["nesting_buffer"]) < refined_nesting
+    ):
+        raise ValueError(
+            f"Error: FullyKineticModel needs nesting_buffer={refined_nesting} with more than"
+            " two levels"
+        )
 
     if kwargs["restart_options"] is not None:
         raise ValueError("Error: FullyKineticModel does not support restarts yet")
@@ -158,6 +175,14 @@ def check_fully_kinetic(sim):
     vth = {
         name: {k: sample(pop[f"vth{k}"]) for k in "xyz"} for name, pop in pops.items()
     }
+
+    if all(np.all(n == 0) for n in density.values()):
+        return  # vacuum
+    if sim.max_nbr_levels > 1:
+        raise ValueError(
+            "Error: FullyKineticModel has no particles yet with several levels, densities must be"
+            " zero"
+        )
 
     # E starts at zero, so the Gauss residual div E - c^2 rho stays at -c^2 rho(t=0): a charge
     # density present at t=0 is invisible to the fields, a frozen neutralizing background.

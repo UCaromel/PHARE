@@ -121,11 +121,33 @@ class TestFullyKineticChecks(unittest.TestCase):
             )
 
     def test_refinement_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "one level only"):
+        with self.assertRaisesRegex(ValueError, "tagging"):
             make_sim(refinement="tagging", max_nbr_levels=2)
         global_vars.sim = None
-        with self.assertRaisesRegex(ValueError, "one level only"):
+        with self.assertRaisesRegex(ValueError, "needs ecsim"):
             make_sim(refinement_boxes={"L0": {"B0": [(10,), (20,)]}})
+
+    def test_ecsim_has_several_levels_in_vacuum_only(self):
+        boxes = {"L0": {"B0": [(10,), (29,)]}}
+        sim = make_sim(refinement_boxes=boxes, ecsim=True)
+        make_model()
+        with self.assertRaisesRegex(ValueError, "no particles yet"):
+            check_fully_kinetic(sim)
+        global_vars.sim = None
+        sim = make_sim(refinement_boxes=boxes, ecsim=True)
+        MaxwellianFluidModel(protons=pop(1, 1.0, 0.0, 0.01), ey=uniform(1.0))
+        check_fully_kinetic(sim)
+
+    def test_three_levels_need_nesting(self):
+        boxes = {"L0": {"B0": [(10,), (29,)]}, "L1": {"B0": [(30,), (49,)]}}
+        with self.assertRaisesRegex(ValueError, "nesting_buffer=4"):
+            make_sim(refinement_boxes=boxes, ecsim=True)
+        make_sim(
+            refinement_boxes=boxes,
+            ecsim=True,
+            nesting_buffer=4,
+            smallest_patch_size=8,
+        )
 
     def test_current_filter_is_off_by_default(self):
         self.assertEqual(make_sim().current_filter_passes, 0)

@@ -13,6 +13,10 @@
 #include "core/numerics/krylov/gmres.hpp"
 #include "core/numerics/pusher/half_step_leapfrog.hpp"
 
+#include "amr/fk/composite_levels.hpp"
+#include "amr/fk/composite_operator.hpp"
+#include "amr/fk/composite_step.hpp"
+#include "amr/fk/hierarchy_levels.hpp"
 #include "amr/messengers/hybrid_messenger.hpp"
 #include "amr/messengers/hybrid_messenger_info.hpp"
 #include "amr/physical_models/physical_model.hpp"
@@ -26,6 +30,7 @@
 
 #include "initializer/data_provider.hpp"
 
+#include <SAMRAI/geom/CartesianGridGeometry.h>
 #include <SAMRAI/hier/Patch.h>
 #include <SAMRAI/hier/PatchLevel.h>
 
@@ -61,6 +66,7 @@ struct EcsimOptions
         , poisonGhosts{dict["poison_ghosts"].template to<int>()}
         , filter{dict["filter"].template to<std::string>()}
         , filterBlend{dict["filter_blend"].template to<double>()}
+        , composite{dict["composite"].template to<bool>()}
     {
     }
 
@@ -73,6 +79,7 @@ struct EcsimOptions
     int poisonGhosts;        // tests: see GhostPoison
     std::string filter;      // see EcsimFilter
     double filterBlend;
+    bool composite; // tests: the solve over all levels with one level too
 
 private:
     static std::size_t size_(PHARE::initializer::PHAREDict const& dict, std::string const& key)
@@ -111,7 +118,11 @@ private:
  * Nodes shared by patches: the border sums add in the same order on every patch, and the solver
  * works on all the copies with the same numbers, so they stay bitwise equal.
  *
- * One level only, order 1.
+ * Order 1 only.
+ *
+ * Several levels are advanced together, with one time step, by the call of advanceLevel for the
+ * finest one. The equation of E is then solved over all of them at once: CompositeStep does 1.
+ * to 4. No particles yet: see checkNoParticles_.
  */
 template<typename FKModel, typename AMR_Types>
 class SolverEcsim : public ISolver<AMR_Types>
@@ -228,6 +239,19 @@ public:
     {
         boxings_.clear();
         patches_.reset();
+        composite_.reset();
+    }
+
+    bool advancesAllLevels() const override { return true; }
+
+    // E and B were given to each level on its own: average them on the coarse samples that finer
+    // levels cover, fill the borders and the ghosts of these
+    void onNewLevels(hierarchy_t const& hierarchy, IPhysicalModel_t& model,
+                     double const /*time*/) override
+    {
+        auto& fkModel = dynamic_cast<FKModel&>(model);
+        setupComposite_(hierarchy, fkModel);
+        composite_->step.complete(composite_->fields);
     }
 
 
@@ -263,6 +287,27 @@ private:
         core::WeightedDot dot;
     };
 
+    // what the step over all levels needs, for a given hierarchy
+    struct Composite
+    {
+        using Step = amr::fk::CompositeStep<dimension>;
+
+        Composite(amr::fk::CompositeLevels<dimension> levels_, Step::Fields fields_,
+                  std::array<double, dimension> const& meshSize, Step::Operator::Work const& work,
+                  Step::Fields const& half)
+            : levels{std::move(levels_)}
+            , fields{std::move(fields_)}
+            , step{levels, typename Step::Operator{levels, meshSize, work}, half, sumOverRanks}
+        {
+        }
+        Composite(Composite const&) = delete; // step refers to levels
+
+        std::vector<std::weak_ptr<level_t>> hierarchy;
+        amr::fk::CompositeLevels<dimension> const levels;
+        Step::Fields fields; // of the model
+        Step step;
+    };
+
 
     auto& massOf_(patch_t const& patch)
     {
@@ -271,6 +316,20 @@ private:
 
     void setupPatches_(std::shared_ptr<level_t> const& level, FKModel& model, Messenger& messenger,
                        double const time);
+
+    void setupComposite_(hierarchy_t const& hierarchy, FKModel& model);
+
+    void checkNoParticles_(hierarchy_t const& hierarchy, FKModel& model);
+
+    // 1. to 4.
+    void advanceFields_(level_t& level, FKModel& model, Messenger& messenger, double const dt,
+                        double const currentTime, double const newTime);
+    void advanceFieldsOfAllLevels_(hierarchy_t const& hierarchy, FKModel& model, double const dt,
+                                   double const newTime);
+
+    // Jhat in J and the mass matrix of each patch, with F on what the particles give and read
+    void depositOnPatches_(level_t& level, FKModel& model, VecField& B, VecField& J,
+                           double const dt);
 
     void deposit_(level_t& level, FKModel& model, Messenger& messenger, VecField& B,
                   double const dt, double const time);
@@ -305,7 +364,7 @@ private:
         counters_.seconds[part] += std::chrono::duration<double>(Clock::now() - start).count();
     }
 
-    void report_();
+    void report_(double const c2);
 
 
     EcsimOptions options_;
@@ -322,6 +381,7 @@ private:
     GaussShift<FKModel> shift_;
     Boxings_t boxings_;
     std::optional<PatchData> patches_;
+    std::unique_ptr<Composite> composite_;
 
     Vector oldE_, eHalf_, source_, rhs_; // source_: the right hand side without Jhat
     Counters counters_;
@@ -350,12 +410,97 @@ void SolverEcsim<FKModel, AMR_Types>::setupPatches_(std::shared_ptr<level_t> con
 }
 
 
-// Jhat in the model J, and the mass matrix of each patch, without F
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::setupComposite_(hierarchy_t const& hierarchy, FKModel& model)
+{
+    auto const nbrLevels = static_cast<std::size_t>(hierarchy.getNumberOfLevels());
+    auto const isCurrent = [&] {
+        if (!composite_ or composite_->hierarchy.size() != nbrLevels)
+            return false;
+        for (std::size_t l = 0; l < nbrLevels; ++l)
+            if (composite_->hierarchy[l].lock() != hierarchy.getPatchLevel(static_cast<int>(l)))
+                return false;
+        return true;
+    };
+    // MPI collective: SAMRAI replaces a level on all ranks at once
+    if (isCurrent())
+        return;
+
+    using Step     = amr::fk::CompositeStep<dimension>;
+    using Quantity = amr::fk::Quantity;
+
+    composite_.reset();
+    auto levels        = amr::fk::compositeLevelsOf<dimension>(hierarchy);
+    auto const viewsOf = [&](auto& resource, Quantity const quantity) {
+        typename Step::Views views;
+        for (std::size_t l = 0; l < nbrLevels; ++l)
+            views.push_back(amr::fk::levelViews<GridLayout>(
+                levels, l, *hierarchy.getPatchLevel(static_cast<int>(l)), *model.resourcesManager,
+                resource, quantity));
+        return views;
+    };
+    // Coarse samples too deep under a finer level for any particle are never filled, but the mass
+    // matrices multiply them by 0: they must be finite
+    for (std::size_t l = 0; l < nbrLevels; ++l)
+        for (auto& patch :
+             model.resourcesManager->enumerate(*hierarchy.getPatchLevel(static_cast<int>(l)),
+                                               electromagHalf_, krylovE_, massE_, filtered_))
+            for (auto* field : {&electromagHalf_.E, &electromagHalf_.B, &krylovE_, &massE_,
+                                &filtered_.E, &filtered_.B})
+                field->zero();
+
+    auto const fieldsOf = [&](Electromag& em) {
+        return typename Step::Fields{viewsOf(em.E, Quantity::electric),
+                                     viewsOf(em.B, Quantity::magnetic)};
+    };
+    typename Step::Fields const fields = fieldsOf(model.state.electromag);
+    typename Step::Fields const half   = fieldsOf(electromagHalf_);
+    typename Step::Operator::Work const work{viewsOf(krylovE_, Quantity::electric),
+                                             viewsOf(massE_, Quantity::electric)};
+
+    std::array<double, dimension> meshSize;
+    auto const geometry = std::dynamic_pointer_cast<SAMRAI::geom::CartesianGridGeometry>(
+        hierarchy.getGridGeometry());
+    std::copy_n(geometry->getDx(), dimension, meshSize.begin());
+
+    composite_ = std::make_unique<Composite>(std::move(levels), fields, meshSize, work, half);
+    for (std::size_t l = 0; l < nbrLevels; ++l)
+        composite_->hierarchy.push_back(hierarchy.getPatchLevel(static_cast<int>(l)));
+}
+
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::checkNoParticles_(hierarchy_t const& hierarchy,
+                                                        FKModel& model)
+{
+    bool any = false;
+    for (int l = 0; l < hierarchy.getNumberOfLevels(); ++l)
+        for (auto& patch :
+             model.resourcesManager->enumerate(*hierarchy.getPatchLevel(l), model.state.ions))
+            for (auto& pop : model.state.ions)
+                any = any or pop.domainParticles().size() > 0;
+    if (maxOverRanks(any) > 0.)
+        throw std::runtime_error("SolverEcsim: no particles yet with several levels");
+}
+
+
 template<typename FKModel, typename AMR_Types>
 void SolverEcsim<FKModel, AMR_Types>::deposit_(level_t& level, FKModel& model, Messenger& messenger,
                                                VecField& B, double const dt, double const time)
 {
-    auto& J     = model.state.J;
+    auto& J = model.state.J;
+    depositOnPatches_(level, model, B, J, dt);
+
+    TimeSetter{level, model, time}(J);
+    messenger.fillCurrentBorders(J, level, time);
+    ++counters_.exchanges;
+}
+
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::depositOnPatches_(level_t& level, FKModel& model, VecField& B,
+                                                        VecField& J, double const dt)
+{
     auto& seenB = seenByParticles_(B, filtered_.B, level, model);
     for (auto& patch : model.resourcesManager->enumerate(level, J))
     {
@@ -372,10 +517,6 @@ void SolverEcsim<FKModel, AMR_Types>::deposit_(level_t& level, FKModel& model, M
         },
         seenB, J);
     filterDeposit_(J, level, model);
-
-    TimeSetter{level, model, time}(J);
-    messenger.fillCurrentBorders(J, level, time);
-    ++counters_.exchanges;
 }
 
 
@@ -552,28 +693,15 @@ void SolverEcsim<FKModel, AMR_Types>::push_(patch_t const& patch, auto& pop, Ele
 
 
 template<typename FKModel, typename AMR_Types>
-void SolverEcsim<FKModel, AMR_Types>::advanceLevel(hierarchy_t const& hierarchy,
-                                                   int const levelNumber,
-                                                   IPhysicalModel_t& level_model,
-                                                   IMessenger& fromCoarserMessenger,
-                                                   double const currentTime, double const newTime)
+void SolverEcsim<FKModel, AMR_Types>::advanceFields_(level_t& level, FKModel& model,
+                                                     Messenger& messenger, double const dt,
+                                                     double const currentTime, double const newTime)
 {
-    PHARE_LOG_SCOPE(1, "SolverEcsim::advanceLevel");
-
-    if (levelNumber != 0)
-        throw std::runtime_error("SolverEcsim: refinement is not supported");
-
-    auto& model         = dynamic_cast<FKModel&>(level_model);
-    auto& messenger     = dynamic_cast<Messenger&>(fromCoarserMessenger);
-    auto& level         = boxings_.setup_level(hierarchy, levelNumber);
-    auto const& boxes   = boxings_[levelNumber].patches;
     auto& rm            = *model.resourcesManager;
     auto& E             = model.state.electromag.E;
     auto& B             = model.state.electromag.B;
-    auto const dt       = newTime - currentTime;
     auto const halfTime = 0.5 * (currentTime + newTime);
 
-    setupPatches_(hierarchy.getPatchLevel(levelNumber), model, messenger, currentTime);
     poison_(level, model, B, filter_.ghosts());
 
     LevelVector<GridLayout, std::decay_t<decltype(rm)>, level_t> const vectors{rm, level};
@@ -632,37 +760,112 @@ void SolverEcsim<FKModel, AMR_Types>::advanceLevel(hierarchy_t const& hierarchy,
             oldE_[i] = 2. * eHalf_[i] - oldE_[i];
         setE_(E, oldE_, level, model, messenger, newTime, /*read=*/1);
     });
+}
 
-    // 5. particles
-    timed_(push, [&] {
-        // filtered_.B is up to date since the last deposit
-        seenByParticles_(electromagHalf_.E, filtered_.E, level, model);
-        auto& seen   = filter_.active() ? filtered_ : electromagHalf_;
-        auto const c = std::sqrt(model.c2());
-        moveFKParticles(
-            level, model, messenger, boxes, newTime,
-            [&](auto const& patch, auto& pop) { push_(patch, pop, seen, c, dt); }, seen);
-        ++counters_.exchanges;
+
+// ghosts and borders are filled by CompositeStep, not by the messenger
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::advanceFieldsOfAllLevels_(hierarchy_t const& hierarchy,
+                                                                FKModel& model, double const dt,
+                                                                double const newTime)
+{
+    setupComposite_(hierarchy, model);
+
+    // particles are on level 0 only, when it is alone
+    auto& level = *hierarchy.getPatchLevel(0);
+    amr::fk::Plasma plasma;
+    if (hierarchy.getNumberOfLevels() == 1)
+        plasma = {[&] {
+                      timed_(deposit, [&] {
+                          depositOnPatches_(level, model, electromagHalf_.B, massE_, dt);
+                      });
+                  },
+                  [&] {
+                      auto& seenE = seenByParticles_(krylovE_, filtered_.E, level, model);
+                      for (auto& patch : model.resourcesManager->enumerate(level, seenE, massE_))
+                          massOf_(*patch).apply(seenE, massE_);
+                      filterDeposit_(massE_, level, model);
+                  }};
+    else
+        checkNoParticles_(hierarchy, model);
+
+    timed_(solve, [&] { // with the deposits, also counted on their own
+        auto const iterations
+            = composite_->step(composite_->fields,
+                               {dt, model.c2(), options_.tolerance, options_.firstTolerance,
+                                options_.rotateInHalfStepB},
+                               plasma, gmres_);
+        counters_.firstIterations += iterations.first;
+        counters_.iterations += iterations.second;
     });
 
-    // 6. Gauss's law
-    timed_(shift, [&] { shift_(level, model, messenger, boxes, dt, newTime); });
+    for (int l = 0; l < hierarchy.getNumberOfLevels(); ++l)
+        TimeSetter{*hierarchy.getPatchLevel(l), model, newTime}(model.state.electromag);
+}
 
-    timed_(moments, [&] { computeFKMoments(level, model, messenger, dt, newTime); });
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::advanceLevel(hierarchy_t const& hierarchy,
+                                                   int const levelNumber,
+                                                   IPhysicalModel_t& level_model,
+                                                   IMessenger& fromCoarserMessenger,
+                                                   double const currentTime, double const newTime)
+{
+    PHARE_LOG_SCOPE(1, "SolverEcsim::advanceLevel");
+
+    // the call for the finest level advances all of them
+    if (levelNumber != hierarchy.getFinestLevelNumber())
+        return;
+
+    auto& model   = dynamic_cast<FKModel&>(level_model);
+    auto const dt = newTime - currentTime;
+
+    if (levelNumber > 0)
+        advanceFieldsOfAllLevels_(hierarchy, model, dt, newTime);
+    else
+    {
+        auto& messenger   = dynamic_cast<Messenger&>(fromCoarserMessenger);
+        auto& level       = boxings_.setup_level(hierarchy, levelNumber);
+        auto const& boxes = boxings_[levelNumber].patches;
+
+        setupPatches_(hierarchy.getPatchLevel(levelNumber), model, messenger, currentTime);
+        if (options_.composite)
+            advanceFieldsOfAllLevels_(hierarchy, model, dt, newTime);
+        else
+            advanceFields_(level, model, messenger, dt, currentTime, newTime);
+
+        // 5. particles
+        timed_(push, [&] {
+            // filtered_.B is up to date since the last deposit
+            seenByParticles_(electromagHalf_.E, filtered_.E, level, model);
+            auto& seen   = filter_.active() ? filtered_ : electromagHalf_;
+            auto const c = std::sqrt(model.c2());
+            moveFKParticles(
+                level, model, messenger, boxes, newTime,
+                [&](auto const& patch, auto& pop) { push_(patch, pop, seen, c, dt); }, seen);
+            ++counters_.exchanges;
+        });
+
+        // 6. Gauss's law
+        timed_(shift, [&] { shift_(level, model, messenger, boxes, dt, newTime); });
+
+        timed_(moments, [&] { computeFKMoments(level, model, messenger, dt, newTime); });
+    }
 
     ++counters_.steps;
     if (options_.reportEvery and counters_.steps % options_.reportEvery == 0)
-        report_();
+        report_(model.c2());
 }
 
 
 // totals since the start of the run, times of the slowest rank. largest_move: since the last report
 template<typename FKModel, typename AMR_Types>
-void SolverEcsim<FKModel, AMR_Types>::report_()
+void SolverEcsim<FKModel, AMR_Types>::report_(double const c2)
 {
     std::size_t massBytes = 0;
-    for (auto const& [_, mass] : patches_->mass)
-        massBytes += mass.bytes();
+    if (patches_)
+        for (auto const& [_, mass] : patches_->mass)
+            massBytes += mass.bytes();
     std::array<double, 2> bytes{static_cast<double>(massBytes),
                                 static_cast<double>(gmres_.bytes())};
     sumOverRanks(bytes);
@@ -673,21 +876,42 @@ void SolverEcsim<FKModel, AMR_Types>::report_()
     auto const largestMove = maxOverRanks(counters_.largestMove);
     counters_.largestMove  = 0.;
 
+    // over the volume of a cell of level 0
+    std::array<double, 2> energies{0., 0.};
+    if (composite_)
+    {
+        energies = composite_->step.energies(composite_->fields);
+        sumOverRanks(energies);
+    }
+
     if (mpi::rank() != 0)
         return;
 
     auto const& shift = shift_.counters();
+    // the counts of CompositeStep start again when the levels change
+    auto const compositeExchanges = composite_ ? composite_->step.solveCount().schedules
+                                                     + composite_->step.stepCount().schedules
+                                               : 0;
     std::cout << "ECSIM {\"steps\": " << counters_.steps
               << ", \"first_iterations\": " << counters_.firstIterations
               << ", \"iterations\": " << counters_.iterations
-              << ", \"exchanges\": " << counters_.exchanges
-              << ", \"reductions\": " << patches_->dot.reductions()
+              << ", \"exchanges\": " << counters_.exchanges + compositeExchanges
+              << ", \"reductions\": "
+              << (composite_ ? composite_->step.reductions() : patches_->dot.reductions())
               << ", \"shift_iterations\": " << shift.iterations
               << ", \"shift_exchanges\": " << shift.exchanges
               << ", \"shift_reductions\": " << shift.reductions << ", \"mass_bytes\": " << bytes[0]
               << ", \"krylov_bytes\": " << bytes[1] << ", \"largest_move\": " << largestMove;
     for (std::size_t p = 0; p < nbrParts; ++p)
         std::cout << ", \"" << partNames[p] << "_s\": " << seconds[p];
+    if (composite_)
+    {
+        auto const precision = std::cout.precision(17);
+        std::cout << ", \"solve_exchanges\": " << composite_->step.solveCount().schedules
+                  << ", \"electric_energy\": " << energies[0] / c2
+                  << ", \"magnetic_energy\": " << energies[1];
+        std::cout.precision(precision);
+    }
     std::cout << "}" << std::endl;
 }
 

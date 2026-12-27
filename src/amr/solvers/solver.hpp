@@ -141,6 +141,24 @@ namespace solver
         virtual void onRegrid() {} // do what you need to do on regrid
 
 
+        /**
+         * @brief true if the solver advances all the levels of the hierarchy together, with one
+         * time step. The MultiPhysicsIntegrator then calls advanceLevel for every level with the
+         * same times, coarsest first: the call for the finest level is the one that does the step,
+         * and it leaves the levels synchronized. There is no substep, flux sum nor reflux.
+         */
+        NO_DISCARD virtual bool advancesAllLevels() const { return false; }
+
+        /**
+         * @brief for solvers that advance all the levels: called when levels were created, once the
+         * whole hierarchy exists
+         */
+        virtual void onNewLevels(hierarchy_t const& /*hierarchy*/, IPhysicalModel_t& /*model*/,
+                                 double const /*time*/)
+        {
+        }
+
+
         virtual ~ISolver() = default;
 
 

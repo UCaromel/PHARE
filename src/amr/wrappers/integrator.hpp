@@ -228,6 +228,13 @@ Integrator<_dimension>::Integrator(
     // returns (MultiPhysicsIntegrator::advanceLevel) upwards as well as downwards.
     db->putDouble("grow_dt", 1e3);
 
+    // One time step for all levels: SAMRAI offers a regrid every regrid_interval steps, its default
+    // being 1. Same cadence here as for the level 0 of the other models, where SAMRAI sets it
+    // itself from the refinement ratio, and warns if it is given.
+    bool const oneStepForAllLevels = !timeRefLevelStrategy->usingRefinedTimestepping();
+    if (oneStepForAllLevels)
+        db->putInteger("regrid_interval", 2);
+
     // On a restart, SAMRAI takes end_time, grow_dt, max_integrator_steps and tag_buffer from the
     // restart file and ignores the values above, unless read_on_restart is set.
     db->putBool("read_on_restart", true);
@@ -240,7 +247,7 @@ Integrator<_dimension>::Integrator(
         and cppdict::get_value(dict, "simulation/AMR/regrid", std::string{"always"}) == "auto")
         griddingStrategy = std::make_shared<RegridCadenceGridding>(
             gridding, hierarchy, tagAndInitStrategy.get(),
-            dict["simulation"]["AMR"]["tag_buffer"].template to<int>());
+            dict["simulation"]["AMR"]["tag_buffer"].template to<int>(), oneStepForAllLevels);
 
     timeRefIntegrator_ = std::make_shared<SAMRAI::algs::TimeRefinementIntegrator>(
         "TimeRefinementIntegrator", db, hierarchy, timeRefLevelStrategy, griddingStrategy);

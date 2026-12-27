@@ -1,8 +1,9 @@
 // The fields and particles of several levels seen as one grid (src/amr/fk): fills from the
-// unknowns, their transposes, volumes, transfer of particles. No solve, no SAMRAI hierarchy: the
-// patches are given by hand, spread over the ranks. The same tests run on every layout below.
+// unknowns, their transposes, volumes, transfer of particles, implicit step of the fields. No
+// SAMRAI hierarchy: the patches are given by hand, spread over the ranks. The same tests run on
+// every layout below.
 //
-// test-fk-composite --dump=<dir> writes the 2D fills for a comparison with other codes.
+// test-fk-composite --dump=<dir> writes the 2D fills and steps for a comparison with other codes.
 
 #include "phare_core.hpp"
 #include "phare_mpi.hpp"
@@ -11,10 +12,14 @@
 #include "core/data/particles/particle_array.hpp"
 #include "core/numerics/ecsim/ecsim_filter.hpp"
 #include "core/numerics/ecsim/ecsim_interpolator.hpp"
+#include "core/numerics/ecsim/mass_matrix.hpp"
+#include "core/numerics/krylov/gmres.hpp"
 #include "mpi/mpi_utils.hpp"
 
 #include "amr/fk/composite_fill.hpp"
 #include "amr/fk/composite_levels.hpp"
+#include "amr/fk/composite_operator.hpp"
+#include "amr/fk/composite_step.hpp"
 #include "amr/fk/composite_volumes.hpp"
 #include "amr/fk/particle_transfer.hpp"
 
@@ -30,6 +35,7 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -1101,6 +1107,526 @@ TEST(FKCompositeCost, ofOneOperatorApplication)
                       << fill.count().schedules << " messages " << messages << " values " << values
                       << " per patch " << values / patches << "\n";
     }
+}
+
+
+// ---- the implicit step of the fields ----
+
+// all the samples of the levels, on every rank: {level, component, sample} -> value. Periodic
+// images are one sample. Fails if the patches do not agree to the last bit
+template<std::size_t dim>
+class Samples
+{
+public:
+    using Key = std::pair<std::pair<std::size_t, std::size_t>, std::array<int, dim>>;
+
+    Samples(Composite<dim> const& composite, Quantity const quantity,
+            std::vector<LevelViews<dim>> const& views)
+        : nbrCells_{composite.nbrCells}
+    {
+        std::vector<double> mine;
+        forEachArray(composite.levels, quantity, [&](auto l, auto i, auto c) {
+            forEachPoint(Centering<dim>{quantity, c}.samplesOf(composite.box(l, i)),
+                         [&](auto const& s) {
+                             mine.push_back(static_cast<double>(l));
+                             mine.push_back(static_cast<double>(c));
+                             for (std::size_t d = 0; d < dim; ++d)
+                                 mine.push_back(s[d]);
+                             mine.push_back(views[l][i][c](s));
+                         });
+        });
+        int size = static_cast<int>(mine.size());
+        std::vector<int> sizes(mpi::size()), offsets(mpi::size(), 0);
+        MPI_Allgather(&size, 1, MPI_INT, sizes.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        for (std::size_t r = 1; r < sizes.size(); ++r)
+            offsets[r] = offsets[r - 1] + sizes[r - 1];
+        std::vector<double> all(offsets.back() + sizes.back());
+        MPI_Allgatherv(mine.data(), size, MPI_DOUBLE, all.data(), sizes.data(), offsets.data(),
+                       MPI_DOUBLE, MPI_COMM_WORLD);
+
+        for (std::size_t n = 0; n < all.size(); n += dim + 3)
+        {
+            Point<dim> s;
+            for (std::size_t d = 0; d < dim; ++d)
+                s[d] = static_cast<int>(all[n + 2 + d]);
+            auto const [it, isNew] = values.emplace(
+                key(static_cast<std::size_t>(all[n]), static_cast<std::size_t>(all[n + 1]), s),
+                all[n + 2 + dim]);
+            shared += !isNew;
+            different += it->second != all[n + 2 + dim];
+        }
+    }
+
+    Key key(std::size_t const l, std::size_t const c, Point<dim> const& s) const
+    {
+        std::array<int, dim> node;
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            int const n = nbrCells_ << l;
+            node[d]     = (s[d] % n + n) % n;
+        }
+        return {{l, c}, node};
+    }
+    double operator()(std::size_t const l, std::size_t const c, Point<dim> const& s) const
+    {
+        return values.at(key(l, c, s));
+    }
+
+    double max() const
+    {
+        double m = 0;
+        for (auto const& [_, value] : values)
+            m = std::max(m, std::abs(value));
+        return m;
+    }
+
+    std::map<Key, double> values;
+    std::size_t shared = 0, different = 0;
+
+private:
+    int nbrCells_;
+};
+
+
+// the fields of a composite grid, and their step
+template<std::size_t dim>
+class Vacuum
+{
+public:
+    using Step   = CompositeStep<dim>;
+    using Fields = Composite<dim>::Fields;
+
+    static constexpr double c2 = 4.;
+
+    explicit Vacuum(Composite<dim> const& composite_, auto&& volumeOf)
+        : composite{composite_}
+        , E{make_(Quantity::electric)}
+        , B{make_(Quantity::magnetic)}
+        , halfE{make_(Quantity::electric)}
+        , halfB{make_(Quantity::magnetic)}
+        , workE{make_(Quantity::electric)}
+        , workJ{make_(Quantity::electric)}
+        , step{composite.levels,
+               typename Step::Operator{composite.levels,
+                                       core::ConstArray<double, dim>(H),
+                                       {workE.views, workJ.views},
+                                       volumeOf},
+               {halfE.views, halfB.views},
+               [](std::span<double> values) {
+                   MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()),
+                                 MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+               }}
+    {
+    }
+    explicit Vacuum(Composite<dim> const& composite_)
+        : Vacuum{composite_, magneticVolume<dim>}
+    {
+    }
+
+    Step::Fields fields() const { return {E.views, B.views}; }
+
+    // values only where the step reads them: a sample it needs and does not fill gives a NaN
+    void setNoise(double const uniformB = 0.)
+    {
+        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+            E.views[l][i][c](s) = composite.noise(l, c, s);
+        });
+        setB(uniformB);
+    }
+
+    // on the faces that are advanced: all those of a level that no finer one covers
+    void setB(double const value)
+    {
+        forEachArray(composite.levels, Quantity::magnetic, [&](auto l, auto i, auto c) {
+            forEachPoint(Centering<dim>{Quantity::magnetic, c}.samplesOf(composite.box(l, i)),
+                         [&](auto const& s) {
+                             if (magneticVolume(composite.levels, l, c, s, 1.) > 0.)
+                                 B.views[l][i][c](s) = value;
+                         });
+        });
+    }
+
+    // light crosses `cells` of the finest cells
+    double dt(double const cells) const
+    {
+        return cells * composite.cell(composite.levels.size() - 1) / std::sqrt(c2);
+    }
+
+    auto advance(double const cells, double const tolerance = 1e-13, Plasma const& plasma = {})
+    {
+        return step(fields(), {dt(cells), c2, tolerance, tolerance}, plasma, gmres);
+    }
+
+    // times c^2
+    double energy() const
+    {
+        auto const e = step.energies(fields());
+        return sumOverRanks(e[0]) + c2 * sumOverRanks(e[1]);
+    }
+
+
+    Composite<dim> const& composite;
+    Fields E, B, halfE, halfB, workE, workJ;
+    core::Gmres gmres{200, 2000};
+    Step step;
+
+private:
+    Fields make_(Quantity const quantity) const { return composite.make(quantity, nan_); }
+};
+
+
+// max of |coarse B - mean of the fine ones| over the faces of refined cells, border included, and
+// of |div B| times the cell, over the cells of all levels
+template<std::size_t dim>
+std::array<double, 2> coarseMeanAndDivB(Composite<dim> const& composite, Samples<dim> const& B)
+{
+    std::array<double, 2> worst{0., 0.};
+    auto const& levels = composite.levels;
+    for (std::size_t l = 0; l < levels.size(); ++l)
+        for (auto const& patch : levels[l].patches)
+            forEachPoint(patch.box, [&](auto const& cell) {
+                double div = 0;
+                for (std::size_t d = 0; d < dim; ++d)
+                {
+                    auto next = cell;
+                    ++next[d];
+                    div += B(l, d, next) - B(l, d, cell);
+                }
+                worst[1] = std::max(worst[1], std::abs(div));
+
+                if (!levels.notRefined(l, Box<dim>{cell, cell}).empty())
+                    return;
+                for (std::size_t c = 0; c < 3; ++c)
+                {
+                    Centering<dim> const centering{Quantity::magnetic, c};
+                    forEachPoint(centering.samplesOf(Box<dim>{cell, cell}), [&](auto const& face) {
+                        Box<dim> fine;
+                        for (std::size_t d = 0; d < dim; ++d)
+                        {
+                            fine.lower[d] = 2 * face[d];
+                            fine.upper[d] = 2 * face[d] + !centering.primal[d];
+                        }
+                        double mean = 0;
+                        forEachPoint(fine, [&](auto const& s) { mean += B(l + 1, c, s); });
+                        mean /= static_cast<double>(fine.size());
+                        worst[0] = std::max(worst[0], std::abs(B(l, c, face) - mean));
+                    });
+                }
+            });
+    return worst;
+}
+
+
+TYPED_TEST(FKComposite, vacuumStepConservesEnergy)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        for (double const cells : {0.5, 2., 4.})
+        {
+            Vacuum<dim> vacuum{composite};
+            vacuum.setNoise();
+            vacuum.step.complete(vacuum.fields());
+            auto const energy0 = vacuum.energy();
+            double drift = 0, mean = 0, divB = 0;
+            std::size_t iterations = 0, different = 0;
+            int const nbrSteps = dim == 3 ? 4 : 20;
+            for (int n = 0; n < nbrSteps; ++n)
+            {
+                iterations += vacuum.advance(cells).second;
+                drift = std::max(drift, std::abs(vacuum.energy() / energy0 - 1.));
+                Samples<dim> const E{composite, Quantity::electric, vacuum.E.views},
+                    B{composite, Quantity::magnetic, vacuum.B.views};
+                auto const errors = coarseMeanAndDivB(composite, B);
+                mean              = std::max(mean, errors[0] / B.max());
+                divB              = std::max(divB, errors[1] / B.max());
+                different += E.different + B.different;
+                EXPECT_GT(E.shared, 0u);
+                EXPECT_TRUE(std::isfinite(E.max()));
+            }
+            EXPECT_LT(drift, 1e-12);
+            EXPECT_LT(mean, 1e-15);
+            EXPECT_LT(divB, 1e-13);
+            EXPECT_EQ(different, 0u);
+            if (mpi::rank() == 0)
+                std::cout << "STEP " << dim << "D " << name << ": c dt / h " << cells << " energy "
+                          << drift << " mean " << mean << " divB " << divB << " iterations "
+                          << double(iterations) / nbrSteps << "\n";
+        }
+    });
+}
+
+
+// A uniform B exerts no force, at the corners of the refined region included. With the area of a
+// fine face for the normal B on the border, instead of 3/2, it does: this area is not seen by the
+// energy, nor by any other test of the step
+TYPED_TEST(FKComposite, uniformBStaysAloneOnlyWithTheRightVolumes)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        auto const largestE = [&](auto&& volumeOf) {
+            Vacuum<dim> vacuum{composite, volumeOf};
+            vacuum.setNoise(1.);
+            composite.forEachUnknown(
+                Quantity::electric,
+                [&](auto l, auto i, auto c, auto const& s) { vacuum.E.views[l][i][c](s) = 0.; });
+            vacuum.step.complete(vacuum.fields());
+            auto const energy0 = vacuum.energy();
+            for (int n = 0; n < 5; ++n)
+                vacuum.advance(2.);
+            EXPECT_LT(std::abs(vacuum.energy() / energy0 - 1.), 1e-12);
+            return Samples<dim>{composite, Quantity::electric, vacuum.E.views}.max();
+        };
+        EXPECT_LT(largestE(magneticVolume<dim>), 1e-13);
+        if (dim == 1 or composite.levels.size() == 1)
+            return; // no corner
+        auto const wrong = largestE(
+            [](auto const& levels, auto l, auto c, auto const& s, double const cellVolume) {
+                return magneticVolume(levels, l, c, s, cellVolume) > 0. ? cellVolume : 0.;
+            });
+        EXPECT_GT(wrong, 1e-2);
+        if (mpi::rank() == 0)
+            std::cout << dim << "D " << name << ": E from a uniform B = 1, wrong area " << wrong
+                      << "\n";
+    });
+}
+
+
+// Particles that do not move, each in a cell its level does not refine, but with a velocity: their
+// Jhat and mass matrix go through the filter and the fills as those of a plasma. The work of the
+// current is what the fields lose
+TYPED_TEST(FKComposite, fieldsLoseTheWorkOfAFrozenPlasma)
+{
+    static constexpr auto dim = TestFixture::dim;
+    using Composite_t         = Composite<dim>;
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        double const beta = 0.3, charge = -1.;
+        double energyWithZeros = 0;
+        for (double const unread : {0., 1e3})
+        {
+            typename Composite_t::Filter const filter{"two_pass", 0.05};
+            using MassMatrix_t = core::MassMatrix<typename Composite_t::GridLayout_t>;
+
+            std::vector<std::vector<MassMatrix_t>> mass;
+            std::vector<std::vector<std::vector<core::Particle<dim>>>> particles;
+            for (std::size_t l = 0; l < composite.levels.size(); ++l)
+            {
+                mass.emplace_back();
+                particles.emplace_back();
+                for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                {
+                    mass[l].emplace_back(composite.gridLayout(l, i));
+                    auto& ofPatch = particles[l].emplace_back();
+                    std::mt19937_64 gen(100 * l + composite.levels[l].local[i]);
+                    std::uniform_real_distribution<double> uniform;
+                    std::normal_distribution<double> normal;
+                    for (auto const& cells : composite.levels.notRefined(l, composite.box(l, i)))
+                        forEachPoint(cells, [&](auto const& cell) {
+                            for (int n = 0; n < 3; ++n)
+                            {
+                                auto& particle  = ofPatch.emplace_back();
+                                particle.weight = -1. / 3; // times the charge: positive matrix
+                                for (std::size_t d = 0; d < dim; ++d)
+                                {
+                                    particle.iCell[d] = cell[d];
+                                    particle.delta[d] = uniform(gen);
+                                }
+                                for (auto& v : particle.v)
+                                    v = 0.3 * normal(gen);
+                            }
+                        });
+                }
+            }
+
+            Vacuum<dim> vacuum{composite};
+            vacuum.setNoise(0.5);
+            vacuum.step.complete(vacuum.fields());
+            // coarse samples too deep under a finer level for any particle are not filled, but a
+            // mass matrix multiplies them by 0: they must be finite, whatever their value
+            for (auto* fields : {&vacuum.workE, &vacuum.halfE, &vacuum.halfB})
+                for (auto& level : fields->views)
+                    for (auto& patch : level)
+                        for (auto& view : patch)
+                            std::fill_n(view.data, view.box.size(), unread);
+
+            auto Jhat      = composite.make(Quantity::electric, 0.);
+            auto forArrays = [&](auto&& fn) {
+                for (std::size_t l = 0; l < composite.levels.size(); ++l)
+                    for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                        fn(l, i, composite.gridLayout(l, i));
+            };
+            Plasma const plasma{
+                [&] {
+                    auto FB = composite.filtered(Quantity::magnetic, vacuum.halfB, filter);
+                    forArrays([&](auto l, auto i, auto const& layout) {
+                        auto& J = vacuum.workJ.fields[l][i].super();
+                        for (std::size_t c = 0; c < 3; ++c)
+                            std::fill_n(J[c].data(), J[c].size(), 0.);
+                        mass[l][i].zero();
+                        mass[l][i].accumulate(particles[l][i], layout, FB.fields[l][i].super(), J,
+                                              charge, beta);
+                        filter.transpose(layout, J);
+                        for (std::size_t c = 0; c < 3; ++c)
+                            std::copy_n(J[c].data(), J[c].size(), Jhat.views[l][i][c].data);
+                    });
+                },
+                [&] {
+                    auto FE = composite.filtered(Quantity::electric, vacuum.workE, filter);
+                    forArrays([&](auto l, auto i, auto const& layout) {
+                        auto& J = vacuum.workJ.fields[l][i].super();
+                        mass[l][i].apply(FE.fields[l][i].super(), J);
+                        filter.transpose(layout, J);
+                    });
+                }};
+
+            double const cells = 2.;
+            std::size_t first = 0, second = 0;
+            double error = 0, lost = 0;
+            for (int n = 0; n < 4; ++n)
+            {
+                auto const before     = vacuum.energy();
+                auto const iterations = vacuum.advance(cells, 1e-13, plasma);
+                first += iterations.first;
+                second += iterations.second;
+
+                // E' . (Jhat + response of E'), on what each patch holds
+                for (std::size_t l = 0; l < composite.levels.size(); ++l)
+                    for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                        for (std::size_t c = 0; c < 3; ++c)
+                            std::copy_n(vacuum.halfE.views[l][i][c].data,
+                                        vacuum.halfE.views[l][i][c].box.size(),
+                                        vacuum.workE.views[l][i][c].data);
+                plasma.response();
+                double work = 0;
+                forEachArray(composite.levels, Quantity::electric, [&](auto l, auto i, auto c) {
+                    forEachPoint(vacuum.workJ.views[l][i][c].box, [&](auto const& s) {
+                        auto const J = vacuum.workJ.views[l][i][c](s) + Jhat.views[l][i][c](s);
+                        if (J != 0.) // elsewhere E may have no value
+                            work += J * vacuum.halfE.views[l][i][c](s) / (1 << (dim * l));
+                    });
+                });
+                work           = vacuum.c2 * vacuum.dt(cells) * sumOverRanks(work);
+                auto const now = vacuum.energy();
+                error          = std::max(error, std::abs(now - before + work) / before);
+                lost += std::abs(work) / before;
+            }
+            EXPECT_LT(error, 1e-12);
+            EXPECT_GT(lost, 1e-4);
+            auto const energy = vacuum.energy();
+            if (unread == 0.)
+                energyWithZeros = energy;
+            else if (mpi::size() == 1)
+            {
+                EXPECT_EQ(energy, energyWithZeros);
+            }
+            if (mpi::rank() == 0)
+                std::cout << "PLASMA " << dim << "D " << name << ": energy balance " << error
+                          << ", lost " << lost << ", iterations " << first / 4. << " "
+                          << second / 4. << "\n";
+        }
+    });
+}
+
+
+// about as many iterations as a uniform grid with the finest cells, for a field with all the waves
+// of the grid. A smooth field needs fewer on a uniform grid, not here: its border makes short waves
+TEST(FKCompositeCost, iterationsOfAUniformFineGrid)
+{
+    auto const coarse  = tiles(cube<2>(0, 31), 8);
+    auto const middle  = tiles(refined(cube<2>(8, 23)), 16);
+    auto const finest  = tiles(refined(refined(cube<2>(12, 19))), 16);
+    auto const uniform = [](int const nbrCells) {
+        return std::vector<Boxes<2>>{tiles(cube<2>(0, nbrCells - 1), 16)};
+    };
+
+    auto const mean = [&](std::vector<Boxes<2>> const& boxes, int const nbrCells,
+                          double const cells, bool const isPulse, std::size_t const restart) {
+        Composite<2> composite{{"", nbrCells, boxes}};
+        Vacuum<2> vacuum{composite};
+        vacuum.gmres = core::Gmres{restart, 2000};
+        vacuum.setNoise();
+        if (isPulse)
+            composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c,
+                                                             auto const& s) {
+                double r2 = 0;
+                for (std::size_t d = 0; d < 2; ++d)
+                    r2 += std::pow(
+                        composite.position({Quantity::electric, c}, l, s, d) / nbrCells - 0.4, 2);
+                vacuum.E.views[l][i][c](s) = std::exp(-r2 * 200);
+            });
+        vacuum.step.complete(vacuum.fields());
+        double iterations = 0;
+        for (int n = 0; n < 5; ++n)
+            iterations += vacuum.advance(cells).second / 5.;
+        return iterations;
+    };
+    for (double const cells : {0.5, 2., 4.})
+        for (std::size_t const restart : {60, 200})
+        {
+            std::array<double, 2> noise{}; // on the uniform grids
+            for (bool const isPulse : {false, true})
+            {
+                auto const of = [&](std::vector<Boxes<2>> const& boxes, int const nbrCells) {
+                    return mean(boxes, nbrCells, cells, isPulse, restart);
+                };
+                std::array const one{of(uniform(64), 64), of(uniform(128), 128)};
+                std::array const composite{of({coarse, middle}, 32),
+                                           of({coarse, middle, finest}, 32)};
+                if (!isPulse)
+                    noise = one;
+                for (std::size_t n = 0; n < 2; ++n)
+                {
+                    EXPECT_LT(composite[n], noise[n] + 4);
+                    if (mpi::rank() == 0)
+                        std::cout << "ITERATIONS restart " << restart
+                                  << (isPulse ? " pulse" : " noise") << " c dt / h " << cells
+                                  << ": uniform " << one[n] << ", " << n + 2 << " levels "
+                                  << composite[n] << "\n";
+                }
+            }
+        }
+}
+
+
+// text files as below: the unknowns before, and all the samples after 10 steps
+TEST(FKCompositeDump, writesTheSteps)
+{
+    if (dumpDirectory.empty())
+        GTEST_SKIP() << "no --dump";
+    for (auto const& layout : layouts<2>())
+        for (double const cells : {0.5, 2., 4.})
+        {
+            Composite<2> composite{layout};
+            Vacuum<2> vacuum{composite};
+            vacuum.setNoise();
+            auto const write = [&](std::string const& when) {
+                Samples<2> const E{composite, Quantity::electric, vacuum.E.views},
+                    B{composite, Quantity::magnetic, vacuum.B.views};
+                if (mpi::rank() != 0)
+                    return;
+                auto name = layout.name;
+                std::ranges::replace(name, ' ', '_');
+                std::ofstream file{dumpDirectory + "/step." + name + "."
+                                   + std::to_string(static_cast<int>(10 * cells)) + "." + when + "."
+                                   + std::to_string(mpi::size())};
+                file.precision(17);
+                for (auto const& [quantity, samples] :
+                     {std::pair{Quantity::electric, &E}, std::pair{Quantity::magnetic, &B}})
+                    for (auto const& [key, value] : samples->values)
+                    {
+                        auto const& [l, c] = key.first;
+                        Centering<2> const centering{quantity, c};
+                        file << (quantity == Quantity::magnetic) << " "
+                             << 2 * key.second[0] + !centering.primal[0] << " "
+                             << 2 * key.second[1] + !centering.primal[1] << " " << c << " " << l
+                             << " " << value << "\n";
+                    }
+            };
+            vacuum.step.complete(vacuum.fields());
+            write("before");
+            for (int n = 0; n < 10; ++n)
+                vacuum.advance(cells);
+            write("after");
+        }
 }
 
 
