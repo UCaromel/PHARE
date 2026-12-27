@@ -135,7 +135,11 @@ std::vector<Layout<dim>> layouts()
                 {"three levels",
                  32,
                  {coarse, fineOf<1>({{{{6, 16}}}, {{{16, 26}}}}),
-                  fineOf<1>({{{{16, 30}}}, {{{30, 34}}}})}}};
+                  fineOf<1>({{{{16, 30}}}, {{{30, 34}}}})}},
+                // 4 cells of the middle level on each side of the finest one, the fewest allowed
+                {"three levels, thin middle",
+                 32,
+                 {coarse, tiles(refined(cube<1>(8, 23)), 8), tiles(refined(cube<1>(20, 43)), 16)}}};
     }
     else if constexpr (dim == 2)
     {
@@ -161,7 +165,19 @@ std::vector<Layout<dim>> layouts()
             {"three levels",
              32,
              {coarse, tiles(refined(cube<2>(5, 24)), 10),
-              fineOf<2>({{{{14, 24}, {14, 40}}}, {{{24, 40}, {14, 26}}}})}}};
+              fineOf<2>({{{{14, 24}, {14, 40}}}, {{{24, 40}, {14, 26}}}})}},
+            // 4 cells of the middle level around the finest one, the fewest allowed
+            {"three levels, thin middle",
+             32,
+             {coarse, tiles(refined(cube<2>(8, 23)), 8), tiles(refined(cube<2>(20, 43)), 16)}},
+            {"three levels, finest in a corner",
+             32,
+             {coarse, tiles(refined(cube<2>(8, 23)), 16), tiles(refined(cube<2>(20, 31)), 12)}},
+            // thin on both sides of the L, and at its inner corner
+            {"three levels, thin L",
+             32,
+             {coarse, fineOf<2>({{{{6, 16}, {6, 26}}}, {{{16, 26}, {6, 16}}}}),
+              fineOf<2>({{{{16, 28}, {16, 48}}}, {{{28, 48}, {16, 28}}}})}}};
     }
     else
     {
@@ -171,7 +187,10 @@ std::vector<Layout<dim>> layouts()
                  16,
                  {coarse, fineOf<3>({{{{4, 8}, {4, 8}, {4, 12}}},
                                      {{{8, 12}, {4, 8}, {4, 8}}},
-                                     {{{4, 8}, {8, 12}, {4, 8}}}})}}};
+                                     {{{4, 8}, {8, 12}, {4, 8}}}})}},
+                {"three levels, thin middle",
+                 16,
+                 {coarse, tiles(refined(cube<3>(4, 11)), 8), {refined(cube<3>(12, 19))}}}};
     }
 }
 
@@ -1656,7 +1675,8 @@ TYPED_TEST(FKComposite, particlesCrossBordersOnTheExactOrbit)
             for (std::size_t l = 1; l < levels.size(); ++l)
                 transfer(plasma.pointers);
 
-            std::vector<int> levelOf(nbrParticles, -1);
+            // of the way from level 0 to the finest one and back: 1, 2, 3 at each end reached
+            std::vector<int> levelOf(nbrParticles, -1), ends(nbrParticles, 0);
             double worstX = 0, worstV = 0, wrong = 0, changes = 0, diagonal = 0;
             for (int step = 0; step <= nbrSteps; ++step)
             {
@@ -1699,6 +1719,8 @@ TYPED_TEST(FKComposite, particlesCrossBordersOnTheExactOrbit)
                         ++changes;
                         diagonal += directions[id] > 1;
                     }
+                    int const next = ends[id] == 1 ? static_cast<int>(levels.size()) - 1 : 0;
+                    ends[id] += ends[id] < 3 and newLevel[id] == next;
                 }
                 levelOf = newLevel;
 
@@ -1736,12 +1758,18 @@ TYPED_TEST(FKComposite, particlesCrossBordersOnTheExactOrbit)
                     EXPECT_GT(diagonal, 0);
                 }
             }
+            auto const through = std::ranges::count(ends, 3);
+            if (levels.size() == 3 and cellsPerStep > 0.5)
+            {
+                EXPECT_GT(through, 0);
+            }
             worstX = maxOverRanks(worstX);
             worstV = maxOverRanks(worstV);
             if (mpi::rank() == 0)
                 std::cout << "ORBIT " << dim << "D " << name << ", " << cellsPerStep
                           << " cell per step: x " << worstX << " v " << worstV << ", " << changes
-                          << " changes of level, " << diagonal << " over an edge or a corner\n";
+                          << " changes of level, " << diagonal << " over an edge or a corner, "
+                          << through << " particles to the finest level and back\n";
         }
     });
 }
@@ -1895,6 +1923,84 @@ TYPED_TEST(FKComposite, gaussSolveRemovesTheResidual)
         if (mpi::rank() == 0)
             std::cout << "GAUSS " << dim << "D " << name << ": " << iterations << " iterations\n";
     });
+}
+
+
+// a residual with a value of its own on each node: its rms over the domain, and over the faces and
+// corners of each border
+TEST(FKCompositeGauss, residualOnTheBorders)
+{
+    struct Expected
+    {
+        std::string layout;
+        std::vector<double> nodes; // for each border: all, at corners
+    };
+    std::vector<Expected> const expected{{"one box", {48, 4}},
+                                         {"L", {60, 6}},
+                                         {"boxes touching at a corner", {71, 6}},
+                                         {"three levels, thin middle", {64, 4, 96, 4}},
+                                         {"three levels, finest in a corner", {64, 4, 48, 4}},
+                                         {"three levels, thin L", {80, 6, 128, 6}}};
+    std::size_t found = 0;
+    for (auto const& layout : layouts<2>())
+        for (auto const& [name, nodes] : expected)
+        {
+            if (name != layout.name)
+                continue;
+            ++found;
+            SCOPED_TRACE(name);
+            Composite<2> composite{layout};
+            GaussArrays<2> arrays{composite};
+            auto E = composite.make(Quantity::electric, 0.);
+            composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto s) {
+                E.views[l][i][c](s) = composite.noise(l, c, s);
+            });
+            setAll(arrays.charge.views, 0.);
+            std::vector<double> residual;
+            arrays.gauss.residual(E.views, 1., residual);
+
+            // copies of a node share it, so that it counts once
+            std::vector<double> sums(2 * (1 + nodes.size()), 0.);
+            std::size_t n = 0;
+            composite.forEachUnknown(Quantity::node, [&](auto l, auto, auto c, auto const& s) {
+                auto const share = 1. / composite.nbrHolders(Quantity::node, l, c, s);
+                auto const r2    = share * residual[n] * residual[n];
+                ++n;
+                int refinedCells = 0;
+                for (int const x : {-1, 0})
+                    for (int const y : {-1, 0})
+                    {
+                        Point<2> const cell{s[0] + x, s[1] + y};
+                        refinedCells += composite.levels.notRefined(l, {cell, cell}).empty();
+                    }
+                auto const add = [&](std::size_t const place) {
+                    sums[2 * place] += r2;
+                    sums[2 * place + 1] += share;
+                };
+                add(0);
+                if (refinedCells > 0)
+                    add(1 + 2 * l);
+                if (refinedCells == 1 or refinedCells == 3)
+                    add(2 + 2 * l);
+            });
+            ASSERT_EQ(n, residual.size());
+
+            setAll(arrays.charge.views, 0.);
+            auto const places = arrays.gauss.squaredResiduals(E.views, 1.);
+            ASSERT_EQ(places.size(), 1 + nodes.size());
+            for (std::size_t place = 0; place < places.size(); ++place)
+            {
+                auto const sum = sumOverRanks(places[place].sum);
+                EXPECT_NEAR(sum / sumOverRanks(sums[2 * place]), 1., 1e-12);
+                EXPECT_NEAR(sumOverRanks(places[place].nodes), sumOverRanks(sums[2 * place + 1]),
+                            1e-9);
+                if (place > 0)
+                {
+                    EXPECT_NEAR(sumOverRanks(places[place].nodes), nodes[place - 1], 1e-9);
+                }
+            }
+        }
+    EXPECT_EQ(found, expected.size());
 }
 
 

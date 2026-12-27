@@ -1234,7 +1234,9 @@ class Simulation:
           ``first_tolerance`` of the solve that only gives B at the middle of the step, ``restart`` and ``max_iterations`` of
           GMRES, ``shift_passes`` (0: none) and ``shift_iterations`` of the electron shift that
           restores Gauss's law, ``report_every`` steps (0: never) print costs and the
-          largest move of a particle in a step, in cells, ``poison_ghosts`` and ``composite``
+          largest move of a particle in a step, in cells, and with several levels the energies
+          and the rms of the residual of Gauss's law, on all the nodes then on the faces and on
+          the corners of each level border, ``poison_ghosts`` and ``composite``
           for tests. Several levels (`refinement="boxes"`) are advanced together with one time
           step; more than two need ``nesting_buffer=4``. The particles are loaded on level 0,
           then each belongs to the finest level where it is, whole: none is split, so a fine

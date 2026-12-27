@@ -438,7 +438,7 @@ private:
         counters_.seconds[part] += std::chrono::duration<double>(Clock::now() - start).count();
     }
 
-    void report_(hierarchy_t const& hierarchy, FKModel& model);
+    void report_(hierarchy_t const& hierarchy, FKModel& model, double const dt);
 
 
     double dt_;
@@ -1010,13 +1010,14 @@ void SolverEcsim<FKModel, AMR_Types>::advanceLevel(hierarchy_t const& hierarchy,
 
     ++counters_.steps;
     if (options_.reportEvery and counters_.steps % options_.reportEvery == 0)
-        report_(hierarchy, model);
+        report_(hierarchy, model, dt);
 }
 
 
 // totals since the start of the run, times of the slowest rank. largest_move: since the last report
 template<typename FKModel, typename AMR_Types>
-void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKModel& model)
+void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKModel& model,
+                                              double const dt)
 {
     auto const c2         = model.c2();
     std::size_t massBytes = 0;
@@ -1042,8 +1043,17 @@ void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKMo
     std::array<double, 2> energies{0., 0.};
     double kinetic = 0.;
     std::vector<double> nbrParticles; // by level
+    std::vector<double> gauss;        // rms: all nodes, then faces and corners of each border
     if (composite_)
     {
+        forEachLevel_(hierarchy, [&](auto& level) { shift_.depositOnPatches(level, model, dt); });
+        for (auto residual : composite_->gauss.squaredResiduals(composite_->fields.E, c2))
+        {
+            std::array<double, 2> sums{residual.sum, residual.nodes};
+            sumOverRanks(sums);
+            gauss.push_back(typename Composite::Gauss::SquaredResidual{sums[0], sums[1]}.rms());
+        }
+
         energies = composite_->step.energies(composite_->fields);
         sumOverRanks(energies);
         forEachLevel_(hierarchy, [&](auto& level) {
@@ -1099,6 +1109,9 @@ void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKMo
                   << ", \"particle_transfers\": " << counters_.transfers << ", \"particles\": [";
         for (std::size_t l = 0; l < nbrParticles.size(); ++l)
             std::cout << (l ? ", " : "") << nbrParticles[l];
+        std::cout << "], \"gauss_residual\": [";
+        for (std::size_t i = 0; i < gauss.size(); ++i)
+            std::cout << (i ? ", " : "") << gauss[i];
         std::cout << "]";
         std::cout.precision(precision);
     }

@@ -60,10 +60,12 @@ public:
         , dot_{nodes_.weights(), std::move(reduce)}
         , maxOverRanks_{std::move(maxOverRanks)}
         , ones_(nodes_.size(), 1.)
+        , nbrBorders_{levels.size() - 1}
     {
         setAll(arrays_.psi, 0.);
         domainVolume_ = dot_(ones_, ones_);
         findEdges_(levels, meshSize);
+        findBorderNodes_(levels);
     }
 
 
@@ -115,6 +117,39 @@ public:
         }
         electricFill_.fill(arrays_.displacement);
         return report.iterations;
+    }
+
+
+    // over the nodes of this rank, to add over the ranks: a node of n patches counts 1/n in each
+    struct SquaredResidual
+    {
+        double sum = 0., nodes = 0.;
+        double rms() const { return nodes > 0. ? std::sqrt(sum / nodes) : 0.; }
+    };
+    static constexpr std::size_t nbrPlaces = 2; // on a border: all its nodes, those at its corners
+
+    /** of r - mean(r), from the charges deposited: on all the nodes, then on each place of the
+     * border of level 1, of level 2... Overwrites `charge` */
+    std::vector<SquaredResidual> squaredResiduals(Views const& E, double const c2)
+    {
+        residual(E, c2, rhs_);
+        auto const mean = dot_(rhs_, ones_) / domainVolume_;
+
+        std::vector<SquaredResidual> all(1 + nbrPlaces * nbrBorders_);
+        auto const add = [&](std::size_t const place, std::size_t const n) {
+            auto const share = nodes_.weights()[n] / nodes_.volumes()[n];
+            all[place].sum += share * (rhs_[n] - mean) * (rhs_[n] - mean);
+            all[place].nodes += share;
+        };
+        for (std::size_t n = 0; n < rhs_.size(); ++n)
+            add(0, n);
+        for (auto const& [n, border, isCorner] : borderNodes_)
+        {
+            add(1 + nbrPlaces * border, n);
+            if (isCorner)
+                add(2 + nbrPlaces * border, n);
+        }
+        return all;
     }
 
 
@@ -171,6 +206,29 @@ private:
         });
     }
 
+    struct BorderNode
+    {
+        std::size_t n, border; // entry in the vectors, coarser of the two levels
+        bool isCorner;
+    };
+
+    // the nodes of a border are unknowns of the coarser level, with refined cells around: half of
+    // them on a face (or where two boxes touch at a corner), more or less at a corner or a 3D edge
+    void findBorderNodes_(CompositeLevels<dim> const& levels)
+    {
+        Centering<dim> const centering{Quantity::node, 0};
+        auto constexpr nbrAround = std::size_t{1} << dim;
+        std::size_t n            = 0;
+        nodes_.forEachSample([&](auto const l, auto, auto, auto const& sample) {
+            std::size_t notRefined = 0;
+            for (auto const& cells : levels.notRefined(l, centering.cellsOf({sample, sample})))
+                notRefined += cells.size();
+            if (notRefined < nbrAround)
+                borderNodes_.push_back({n, l, 2 * notRefined != nbrAround});
+            ++n;
+        });
+    }
+
     double gradientOfPsi_(Edge const& edge) const
     {
         auto const* const psi = arrays_.psi[edge.level][edge.patch][0].data + edge.node;
@@ -219,6 +277,8 @@ private:
     Vector ones_, rhs_, psi_;
     double domainVolume_ = 0.;
     std::vector<Edge> edges_;
+    std::size_t nbrBorders_;
+    std::vector<BorderNode> borderNodes_;
 };
 
 } // namespace PHARE::amr::fk
