@@ -754,7 +754,13 @@ void updaterDepositsEveryParticleOnce()
             });
             for (auto const& before : pop.particles.level_ghost_particles)
             {
-                // half a step may take it out of the ghost box: never into the domain then
+                // dropped before the fields are read if half a step takes it out of the ghost box
+                auto midCell = before.iCell;
+                for (std::size_t d = 0; d < dim; ++d)
+                    midCell[d] += static_cast<int>(
+                        std::floor(before.delta[d] + .5 * maxMove * before.v[d]));
+                if (!isIn(Point{midCell}, boxing.ghostBox))
+                    continue;
                 if (auto const p = push(before); owned(p.iCell))
                 {
                     s.interpolator.depositOn(p, targets, s.layout);
