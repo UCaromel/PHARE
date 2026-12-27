@@ -4,6 +4,7 @@
 #include "phare_mpi.hpp" // IWYU pragma: keep
 
 #include "amr/messengers/messenger_info.hpp"
+#include "amr/tagging/forbidden_tags.hpp"
 #include "core/numerics/boundary_condition/particle_boundary_condition.hpp"
 #include "core/numerics/ion_updater/boundary_crossings.hpp"
 
@@ -111,6 +112,13 @@ namespace amr
         virtual void onHierarchyChanged(hierarchy_ptr const& hierarchy, int const levelNumber) = 0;
 
         virtual void removeLevel(int const levelNumber) = 0;
+
+        //! see IMessenger::forbiddenBoxes
+        NO_DISCARD virtual ForbiddenBoxes forbiddenBoxes(hierarchy_t const& /*hierarchy*/,
+                                                         int const /*levelNumber*/) const
+        {
+            return {};
+        }
 
         virtual void regrid(hierarchy_ptr const& hierarchy, int const levelNumber,
                             level_ptr const& oldLevel, IPhysicalModel& model,

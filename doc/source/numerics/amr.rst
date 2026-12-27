@@ -494,6 +494,15 @@ stencil reach. When this reach exceeds the number of ghost cells of the
 fields, the corresponding outermost layers of cells of each patch are not
 tagged. Debug builds print a warning at startup when this happens.
 
+In a run with both models, the first hybrid level must stay a few cells away
+from the physical faces and from an ``inner_boundary``, which are boundary
+conditions of the MHD model: the run stops if it does not. Tags that would bring
+it closer are removed on the last MHD level, whatever the criterion. With the
+``"tile"`` clustering a tag refines the tiles of 8 cells within ``tag_buffer`` of
+it, so a tile is refined entirely or, if one of its cells is too close, not at
+all. The ``"berger"`` clustering may refine cells that no tag asks for: only the
+tags and their buffer are checked, and the run can still stop.
+
 Löhner's criterion
 ~~~~~~~~~~~~~~~~~~
 

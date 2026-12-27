@@ -14,6 +14,7 @@
 #include "amr/tagging/planet_tags.hpp"
 #include "amr/tagging/tagger.hpp"
 #include "amr/tagging/tag_filter.hpp"
+#include "amr/tagging/forbidden_tags.hpp"
 
 #include "core/logger.hpp"
 #include "core/models/planet.hpp"
@@ -551,6 +552,19 @@ namespace solver
             if (planet_ and planet_->hasInterior())
                 amr::tagPlanetAndMargin(*planet_, *level, tag_index,
                                         amr::marginAroundPlanet(*hierarchy, levelNumber));
+
+            if (levelNumber + 1 < nbrOfLevels_)
+                if (auto forbidden = getMessengerWithCoarser_(levelNumber + 1)
+                                         .forbiddenBoxes(*hierarchy, levelNumber + 1))
+                {
+                    bool const tiles
+                        = dict_["AMR"]["clustering"].template to<std::string>() == "tile";
+                    amr::removeForbiddenTags(
+                        amr::BoxesMadeByTags<dimension>{
+                            *hierarchy, *level, dict_["AMR"]["tag_buffer"].template to<int>(),
+                            tiles ? amr::clusteringTileSize : 1, std::move(forbidden)},
+                        *level, tag_index);
+                }
         }
 
 

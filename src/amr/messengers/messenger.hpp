@@ -10,6 +10,7 @@
 #include <SAMRAI/hier/PatchHierarchy.h>
 
 #include "messenger_info.hpp"
+#include "amr/tagging/forbidden_tags.hpp"
 
 
 namespace PHARE
@@ -134,6 +135,18 @@ namespace amr
          * removed. Its schedules hold that level, and the coarser levels they read, alive.
          */
         virtual void removeLevel(int const levelNumber) = 0;
+
+        /**
+         * @brief forbiddenBoxes tells the boxes that levelNumber, a level this messenger fills
+         * from the next coarser one, must not have: making a level with one of them stops the
+         * run. Empty if the level may be anywhere. The level need not exist. The answer is the
+         * same on every rank.
+         */
+        NO_DISCARD virtual ForbiddenBoxes forbiddenBoxes(hierarchy_t const& /*hierarchy*/,
+                                                         int const /*levelNumber*/) const
+        {
+            return {};
+        }
 
 
 

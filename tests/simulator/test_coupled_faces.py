@@ -4,8 +4,8 @@
 # - a uniform wind entering at the lower x face and leaving at the open upper one goes through
 #   level 1 unchanged within the noise of the particles, y periodic or open;
 # - level 1 may be 3 cells of level 0 away from a face, not 2 (4 and 3 with a second hybrid level
-#   at interpolation order 2): the messenger stops the run, on boxes that pharein did not see
-#   and when a tagged level moves towards a face;
+#   at interpolation order 2): the messenger stops the run, on boxes that pharein did not see;
+#   a tagged level never comes that close, nor to a body, whatever is tagged;
 # - in the field of a dipole, with faces in every direction, a plasma at rest between open faces
 #   stays at rest, and a run with a wind entering at the lower x face stays finite;
 # - the MHD level may hold a body, 3 cells of level 0 or more away from level 1.
@@ -220,8 +220,8 @@ class CoupledFacesTest(unittest.TestCase):
             "comes to 3 cells of level 0 from the xlower face.*at least 4 cells",
         )
 
-    def test_a_level_that_moves_to_a_face_is_refused(self):
-        self.assertRefused("run_moving_level()", "from the xupper face.*at least 3 cells")
+    def test_a_level_that_moves_to_a_face_stops_before_it(self):
+        self.assertRuns("run_moving_level()")
 
     def test_a_level_made_too_close_to_a_body_is_refused(self):
         self.assertRuns("run_next_to_a_body(11.6)")

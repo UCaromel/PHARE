@@ -256,13 +256,13 @@ namespace amr
     }
 
 
-    // the physical domain at the resolution of `level`, unbounded along periodic directions
+    // the physical domain at `ratio` times the resolution of level 0, unbounded along periodic
+    // directions
     template<std::size_t dimension>
     NO_DISCARD auto physicalDomainClipFor(SAMRAI::hier::PatchHierarchy const& hierarchy,
-                                          SAMRAI::hier::PatchLevel const& level)
+                                          SAMRAI::hier::IntVector const& ratio)
     {
         auto const& geometry = *hierarchy.getGridGeometry();
-        auto const ratio     = level.getRatioToLevelZero();
         auto domain          = geometry.getPhysicalDomain().getBoundingBox();
         domain.refine(ratio);
         auto clip = phare_box_from<dimension>(domain);
@@ -276,6 +276,14 @@ namespace amr
                 clip.upper[d] = std::numeric_limits<int>::max() / 2;
             }
         return clip;
+    }
+
+
+    template<std::size_t dimension>
+    NO_DISCARD auto physicalDomainClipFor(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                          SAMRAI::hier::PatchLevel const& level)
+    {
+        return physicalDomainClipFor<dimension>(hierarchy, level.getRatioToLevelZero());
     }
 
 

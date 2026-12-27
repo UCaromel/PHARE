@@ -36,6 +36,7 @@
 #include "amr/load_balancing/load_balancer_details.hpp"
 #include "amr/load_balancing/coarsest_rebalance_check.hpp"
 #include "amr/wrappers/regrid_cadence.hpp"
+#include "amr/tagging/forbidden_tags.hpp"
 
 
 namespace PHARE::amr
@@ -197,8 +198,12 @@ Integrator<_dimension>::Integrator(
         }
 
         if (clustering_type == "tile")
+        {
+            auto tileDB = std::make_shared<SAMRAI::tbox::MemoryDatabase>("Tiledb");
+            tileDB->putIntegerVector("tile_size", std::vector<int>(dimension, clusteringTileSize));
             return std::make_shared<SAMRAI::mesh::TileClustering>(
-                SAMRAI::tbox::Dimension{dimension});
+                SAMRAI::tbox::Dimension{dimension}, tileDB);
+        }
 
         throw std::runtime_error(std::string{"Unknown clustering type "} + clustering_type);
     }();

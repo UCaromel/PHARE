@@ -473,8 +473,7 @@ namespace amr
         void registerLevel(hierarchy_ptr const& hierarchy, int const levelNumber) override
         {
             assertFirstLevel_(levelNumber);
-            throwIfNearPhysicalFace_(*hierarchy, levelNumber);
-            throwIfNearBody_(*hierarchy, levelNumber);
+            throwIfInMHDOnlyZones_(*hierarchy, levelNumber);
             hierarchy_ = hierarchy;
             interLevelBuiltOn_.reset();
             removeInterLevelSchedules_(levelNumber);
@@ -482,6 +481,25 @@ namespace amr
             sameLevelBuiltOn_ = levelsOf_(hierarchy, levelNumber, levelNumber);
             // the schedules from the MHD level are built by onHierarchyChanged, once the
             // hierarchy has settled
+        }
+
+
+        // near the physical faces and the body; none if there is neither
+        NO_DISCARD ForbiddenBoxes forbiddenBoxes(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                                 int const levelNumber) const override
+        {
+            assertFirstLevel_(levelNumber);
+            auto const period = hierarchy.getGridGeometry()->getPeriodicShift(
+                SAMRAI::hier::IntVector::getOne(hierarchy.getDim()));
+            bool anyFace = false;
+            for (int d = 0; d < static_cast<int>(dimension); ++d)
+                anyFace = anyFace or period[d] == 0;
+            if (!anyFace and !mhdInnerBoundary_)
+                return {};
+
+            return [zones = mhdOnlyZones_(hierarchy, levelNumber)](auto const& box) {
+                return zones.closeFace(box).has_value() or zones.closeToBody(box);
+            };
         }
 
 
@@ -702,7 +720,7 @@ namespace amr
         }
 
 
-        // nothing to apply: no hybrid level comes near a physical face (throwIfNearPhysicalFace_)
+        // nothing to apply: no hybrid level comes near a physical face (throwIfInMHDOnlyZones_)
         void applyParticleBoundaryConditions(IonsT& /*ions*/, level_t& /*level*/,
                                              double const /*time*/,
                                              core::ParticleBoundaryStage const /*stage*/) override
@@ -1108,81 +1126,121 @@ namespace amr
 
 
         /**
-         * @brief The physical faces have a boundary condition on the MHD levels only: throws if the
-         * first hybrid level, just made, regridded or restarted, is so close to one that a fill of
-         * a hybrid level would need values beyond it. Finer hybrid levels are nested in this one.
-         * Every rank sees the boxes of all of them, so all throw or none does.
+         * @brief Where a level of the first hybrid level's resolution comes too close to what only
+         * the MHD levels can touch: the physical faces and the body, which are boundary conditions
+         * of the MHD model. A cell this level reads, itself or for its ghosts, must not be beyond a
+         * face, nor partly in the body.
          */
-        void throwIfNearPhysicalFace_(SAMRAI::hier::PatchHierarchy const& hierarchy,
-                                      int const levelNumber) const
+        class MHDOnlyZones
         {
-            auto const& level    = *hierarchy.getPatchLevel(levelNumber);
-            auto const ratio     = level.getRatioToCoarserLevel();
-            auto const domain    = physicalDomainClipFor<dimension>(hierarchy, level);
-            int const cellsAsked = cellsFromPhysicalFaces_(hierarchy);
+            using Body       = MHDModel::inner_boundary_manager_type::geometry_type;
+            using point_type = core::Point<double, dimension>;
 
-            for (auto const& box : level.getBoxLevel()->getGlobalizedVersion().getGlobalBoxes())
+        public:
+            struct Face
             {
-                if (box.isPeriodicImage())
-                    continue;
-                for (int d = 0; d < static_cast<int>(dimension); ++d)
+                std::size_t direction;
+                bool upper;
+                int cells; //!< of the last MHD level, between it and the box
+            };
+
+            MHDOnlyZones(SAMRAI::hier::PatchHierarchy const& hierarchy, int const levelNumber,
+                         int const cellsAsked, Body const* const body)
+                : cellsAsked_{cellsAsked}
+                , ratioToCoarser_{hierarchy.getRatioToCoarserLevel(levelNumber)}
+                , body_{body}
+            {
+                auto const ratio = hierarchy.getPatchLevel(levelNumber - 1)->getRatioToLevelZero()
+                                   * ratioToCoarser_;
+                domain_ = physicalDomainClipFor<dimension>(hierarchy, ratio);
+
+                auto const& grid = dynamic_cast<SAMRAI::geom::CartesianGridGeometry const&>(
+                    *hierarchy.getGridGeometry());
+                for (std::size_t d = 0; d < dimension; ++d)
                 {
-                    int const toLower = (box.lower(d) - domain.lower[d]) / ratio(d);
-                    int const toUpper = (domain.upper[d] - box.upper(d)) / ratio(d);
-                    if (std::min(toLower, toUpper) >= cellsAsked)
-                        continue;
-                    throw std::runtime_error(
-                        "MHD-hybrid coupling: level " + std::to_string(levelNumber)
-                        + ", the first hybrid level, comes to "
-                        + std::to_string(std::min(toLower, toUpper)) + " cells of level "
-                        + std::to_string(levelNumber - 1) + " from the " + std::string{"xyz"[d]}
-                        + (toLower < toUpper ? "lower" : "upper")
-                        + " face, which only the MHD levels can touch: it must stay at least "
-                        + std::to_string(cellsAsked) + " cells away");
+                    origin_[d]   = grid.getXLower()[d];
+                    meshSize_[d] = grid.getDx()[d] / ratio(static_cast<int>(d));
                 }
             }
+
+            //! the first face `box` is too close to
+            std::optional<Face> closeFace(SAMRAI::hier::Box const& box) const
+            {
+                for (std::size_t i = 0; i < dimension; ++i)
+                {
+                    auto const d      = static_cast<int>(i);
+                    int const toLower = (box.lower(d) - domain_.lower[i]) / ratioToCoarser_(d);
+                    int const toUpper = (domain_.upper[i] - box.upper(d)) / ratioToCoarser_(d);
+                    if (std::min(toLower, toUpper) < cellsAsked_)
+                        return Face{i, toUpper <= toLower, std::min(toLower, toUpper)};
+                }
+                return std::nullopt;
+            }
+
+            bool closeToBody(SAMRAI::hier::Box const& box) const
+            {
+                if (!body_)
+                    return false;
+                point_type lower, upper;
+                for (std::size_t i = 0; i < dimension; ++i)
+                {
+                    auto const d     = static_cast<int>(i);
+                    int const margin = cellsAsked_ * ratioToCoarser_(d);
+                    lower[i]         = origin_[i] + meshSize_[i] * (box.lower(d) - margin);
+                    upper[i]         = origin_[i] + meshSize_[i] * (box.upper(d) + 1 + margin);
+                }
+                return body_->signedDistanceToBox(lower, upper) <= 0.;
+            }
+
+        private:
+            int cellsAsked_;
+            SAMRAI::hier::IntVector ratioToCoarser_;
+            Body const* body_;
+            core::Box<int, dimension> domain_;
+            point_type origin_, meshSize_;
+        };
+
+        MHDOnlyZones mhdOnlyZones_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                   int const levelNumber) const
+        {
+            return {hierarchy, levelNumber, cellsFromPhysicalFaces_(hierarchy),
+                    mhdInnerBoundary_ ? &mhdInnerBoundary_->getGeometry() : nullptr};
         }
 
-        /**
-         * @brief The body is a boundary condition of the MHD levels only: throws if a cell the
-         * first hybrid level reads, itself or for its ghosts, is not entirely out of it. Same
-         * distance as for a physical face, and same on every rank.
-         */
-        void throwIfNearBody_(SAMRAI::hier::PatchHierarchy const& hierarchy,
-                              int const levelNumber) const
-        {
-            if (!mhdInnerBoundary_)
-                return;
 
-            using point_type  = core::Point<double, dimension>;
-            auto const& body  = mhdInnerBoundary_->getGeometry();
-            auto const& level = *hierarchy.getPatchLevel(levelNumber);
-            auto const& grid  = dynamic_cast<SAMRAI::geom::CartesianGridGeometry const&>(
-                *hierarchy.getGridGeometry());
-            auto const ratio  = level.getRatioToLevelZero();
-            auto const margin = cellsFromPhysicalFaces_(hierarchy)
-                                * static_cast<int>(refinementRatio);
+        /**
+         * @brief Throws if the first hybrid level, just made, regridded or restarted, is in the
+         * MHDOnlyZones. Finer hybrid levels are nested in this one. Every rank sees the boxes of
+         * all of them, so all throw or none does.
+         */
+        void throwIfInMHDOnlyZones_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                    int const levelNumber) const
+        {
+            auto const zones     = mhdOnlyZones_(hierarchy, levelNumber);
+            auto const& level    = *hierarchy.getPatchLevel(levelNumber);
+            auto const number    = std::to_string(levelNumber);
+            auto const mhdNumber = std::to_string(levelNumber - 1);
+            auto const asked     = std::to_string(cellsFromPhysicalFaces_(hierarchy));
 
             for (auto const& box : level.getBoxLevel()->getGlobalizedVersion().getGlobalBoxes())
             {
                 if (box.isPeriodicImage())
                     continue;
-                point_type lower, upper;
-                for (int d = 0; d < static_cast<int>(dimension); ++d)
-                {
-                    double const dl = grid.getDx()[d] / ratio(d);
-                    lower[d]        = grid.getXLower()[d] + dl * (box.lower(d) - margin);
-                    upper[d]        = grid.getXLower()[d] + dl * (box.upper(d) + 1 + margin);
-                }
-                double const distance = body.signedDistanceToBox(lower, upper);
-                if (distance <= 0.)
+                if (auto const face = zones.closeFace(box))
                     throw std::runtime_error(
-                        "MHD-hybrid coupling: level " + std::to_string(levelNumber)
+                        "MHD-hybrid coupling: level " + number
+                        + ", the first hybrid level, comes to " + std::to_string(face->cells)
+                        + " cells of level " + mhdNumber + " from the "
+                        + std::string{"xyz"[face->direction]} + (face->upper ? "upper" : "lower")
+                        + " face, which only the MHD levels can touch: it must stay at least "
+                        + asked + " cells away");
+                if (zones.closeToBody(box))
+                    throw std::runtime_error(
+                        "MHD-hybrid coupling: level " + number
                         + ", the first hybrid level, comes too close to the inner boundary "
-                        + body.name() + ", which only the MHD levels can touch: the "
-                        + std::to_string(margin / static_cast<int>(refinementRatio))
-                        + " cells of level " + std::to_string(levelNumber - 1)
-                        + " around it must be out of the body");
+                        + mhdInnerBoundary_->getGeometry().name()
+                        + ", which only the MHD levels can touch: the " + asked + " cells of level "
+                        + mhdNumber + " around it must be out of the body");
             }
         }
 

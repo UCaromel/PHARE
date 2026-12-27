@@ -130,6 +130,12 @@ namespace amr
          */
         void removeLevel(int const levelNumber) override { strat_->removeLevel(levelNumber); }
 
+        NO_DISCARD ForbiddenBoxes forbiddenBoxes(hierarchy_t const& hierarchy,
+                                                 int const levelNumber) const override
+        {
+            return strat_->forbiddenBoxes(hierarchy, levelNumber);
+        }
+
 
 
         /**
