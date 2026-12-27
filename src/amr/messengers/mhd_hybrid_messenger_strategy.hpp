@@ -552,7 +552,9 @@ namespace amr
 
             spawn_->domainFillsAreRegrids(false);
             {
-                SpawnTarget target{*spawn_, SpawnSet::domain, mhdStateIndex_, initDataTime, ions};
+                SpawnTarget target{*spawn_,        SpawnSet::domain,
+                                   mhdStateIndex_, initDataTime,
+                                   ions,           periodicCellsFor<dimension>(*hierarchy, level)};
                 shadowInitRefiners_.fillTransient(hierarchy, levelPh, initDataTime);
             }
             copyShadowB_(level, hybridModel.state.electromag.B, /*onlyNaN=*/false);
@@ -599,7 +601,9 @@ namespace amr
 
             spawn_->domainFillsAreRegrids(true);
             {
-                SpawnTarget target{*spawn_, SpawnSet::domain, mhdStateIndex_, initDataTime, ions};
+                SpawnTarget target{*spawn_,        SpawnSet::domain,
+                                   mhdStateIndex_, initDataTime,
+                                   ions,           periodicCellsFor<dimension>(*hierarchy, *level)};
                 shadowInitRefiners_.regrid(hierarchy, levelNumber, oldLevel, initDataTime);
             }
             copyShadowB_(*level, B, /*onlyNaN=*/false);
@@ -1056,12 +1060,13 @@ namespace amr
         {
             SpawnTarget(
                 SpawnStrategy& spawn, SpawnSet const set, std::uint64_t const stateIndex,
-                double const time, IonsT& ions,
+                double const time, IonsT& ions, PeriodicCells<dimension> const& periodicCells,
                 std::map<SAMRAI::hier::GlobalId, core::LevelGhostCells<dimension>> levelGhostCells
                 = {})
                 : spawn_{spawn}
             {
-                spawn_.setTarget(set, stateIndex, time, &ions, std::move(levelGhostCells));
+                spawn_.setTarget(set, stateIndex, time, &ions, periodicCells,
+                                 std::move(levelGhostCells));
             }
             ~SpawnTarget() { spawn_.clearTarget(); }
 
@@ -1480,7 +1485,13 @@ namespace amr
                         .clear();
 
             prepareShadowGhostFill_(level, model.state.electromag.B);
-            SpawnTarget target{*spawn_, set, mhdStateIndex_, time, ions, levelGhostCells_(level)};
+            SpawnTarget target{*spawn_,
+                               set,
+                               mhdStateIndex_,
+                               time,
+                               ions,
+                               periodicCellsFor<dimension>(levelHierarchy_(level), level),
+                               levelGhostCells_(level)};
             if (transient)
                 shadowGhostRefiners_.fillTransient(hierarchy, hierarchy->getPatchLevel(ln), time);
             else
@@ -1770,10 +1781,11 @@ namespace amr
                 auto& m = messenger_;
                 if (!m.hierarchy_)
                     throw std::runtime_error("MHD-hybrid messenger: no hierarchy registered");
-                auto const clip = physicalDomainClipFor<dimension>(
-                    *m.hierarchy_, *m.hierarchy_->getPatchLevel(m.firstLevel_));
-                m.spawn_->setRecursionFrameTarget(m.mhdStateIndex_, time, m.firstLevel_,
-                                                  destinationLevel, clip);
+                auto const& level = *m.hierarchy_->getPatchLevel(m.firstLevel_);
+                auto const clip   = physicalDomainClipFor<dimension>(*m.hierarchy_, level);
+                m.spawn_->setRecursionFrameTarget(
+                    m.mhdStateIndex_, time, m.firstLevel_, destinationLevel, clip,
+                    periodicCellsFor<dimension>(*m.hierarchy_, level));
             }
 
             void endFill() override { messenger_.spawn_->clearTarget(); }

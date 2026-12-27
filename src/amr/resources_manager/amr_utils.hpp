@@ -279,6 +279,46 @@ namespace amr
     }
 
 
+    // the cells of a level that are one same cell, one or more periods apart
+    template<std::size_t dimension>
+    struct PeriodicCells
+    {
+        core::Point<int, dimension> lower{};  // of the physical domain
+        core::Point<int, dimension> period{}; // in cells, 0 along non periodic directions
+
+        // the image of `cell` inside the physical domain, along the periodic directions
+        NO_DISCARD auto inDomain(std::array<int, dimension> cell) const
+        {
+            for (std::size_t d = 0; d < dimension; ++d)
+                if (period[d] != 0)
+                {
+                    int const offset = (cell[d] - lower[d]) % period[d];
+                    cell[d]          = lower[d] + (offset < 0 ? offset + period[d] : offset);
+                }
+            return cell;
+        }
+    };
+
+    template<std::size_t dimension>
+    NO_DISCARD auto periodicCellsFor(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                     SAMRAI::hier::PatchLevel const& level)
+    {
+        auto const& geometry = *hierarchy.getGridGeometry();
+        auto const ratio     = level.getRatioToLevelZero();
+        auto domain          = geometry.getPhysicalDomain().getBoundingBox();
+        domain.refine(ratio);
+        auto const period = geometry.getPeriodicShift(ratio);
+
+        PeriodicCells<dimension> cells;
+        for (std::size_t d = 0; d < dimension; ++d)
+        {
+            cells.lower[d]  = domain.lower(d);
+            cells.period[d] = period[d];
+        }
+        return cells;
+    }
+
+
     // the level ghost cells of `patch` (core::LevelGhostCells), the ones the ion updater uses
     // when domainClip is empty
     template<typename GridLayoutT>
