@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -203,6 +205,40 @@ TEST(ConjugateGradient, solvesAPeriodicLaplacian)
     EXPECT_LT(maxDifference(x, expected), 1e-11);
 
     EXPECT_EQ(conjugateGradient(apply, dot, b, x, 1e-13, 3).iterations, 3u);
+}
+
+
+TEST(ConjugateGradient, stopsQuietlyInTheKernelAndThrowsOnValuesNotFinite)
+{
+    std::size_t constexpr n = 16;
+    auto const laplacian    = [&](auto const& in, auto& out) {
+        for (std::size_t i = 0; i < n; ++i)
+            out[i] = 2 * in[i] - in[(i + 1) % n] - in[(i + n - 1) % n];
+    };
+    WeightedDot dot{Vector(n, 1.)};
+    Vector x;
+
+    // what a uniform charge leaves once its mean is removed: round-off, the same everywhere
+    auto const report = conjugateGradient(laplacian, dot, Vector(n, 1e-17), x, 1e-13, 10);
+    EXPECT_FALSE(report.converged);
+    EXPECT_EQ(report.iterations, 1u);
+    EXPECT_EQ(x, Vector(n, 0.));
+
+    auto const nan = std::numeric_limits<double>::quiet_NaN();
+    auto const inf = std::numeric_limits<double>::infinity();
+    auto const b   = randomVector(n, 7);
+    for (auto const bad : {nan, inf, -inf})
+    {
+        auto const broken = [&](auto const& in, auto& out) {
+            laplacian(in, out);
+            out[3] = bad;
+        };
+        EXPECT_THROW(conjugateGradient(broken, dot, b, x, 1e-13, 10), std::runtime_error);
+
+        auto wrong = b;
+        wrong[5]   = bad;
+        EXPECT_THROW(conjugateGradient(laplacian, dot, wrong, x, 1e-13, 10), std::runtime_error);
+    }
 }
 
 

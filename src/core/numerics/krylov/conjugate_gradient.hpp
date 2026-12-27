@@ -16,7 +16,8 @@ namespace PHARE::core
  * @brief conjugateGradient solves A x = b from x = 0, A symmetric and positive on the space of b:
  * for a periodic Laplacian, b must have a zero mean. Stops at the tolerance, relative to |b|, or
  * after maxIterations, or when only the kernel of A is left, which is not an error: a few
- * iterations may be all the caller wants. Two reductions per iteration.
+ * iterations may be all the caller wants. Throws when b or A p is not finite. Two reductions per
+ * iteration.
  */
 inline KrylovReport conjugateGradient(auto&& apply, WeightedDot& dot, std::vector<double> const& b,
                                       std::vector<double>& x, double const tolerance,
@@ -41,7 +42,9 @@ inline KrylovReport conjugateGradient(auto&& apply, WeightedDot& dot, std::vecto
         ++report.iterations;
 
         auto const pAp = dot(p, Ap);
-        if (!(pAp > 0.)) // b was round-off, in the kernel of A
+        if (!std::isfinite(pAp))
+            throw std::runtime_error("conjugateGradient: the operator gave a value not finite");
+        if (pAp <= 0.) // b was round-off, in the kernel of A
             break;
         auto const alpha = rr / pAp;
         axpy(alpha, p, x);
