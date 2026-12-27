@@ -3,6 +3,7 @@
 // to the summation order. The predictor (BorisPusher::pushEachDepositCell) against
 // push + deposit of a copy of each particle. The corrector that deposits while it pushes
 // (BorisPusher::moveInPlaceDepositCell) against moveInPlace + deposit, then in the ion updater.
+// The E and B read of the push kernels, whatever the backend, against the interpolator's.
 
 #include "core/data/particles/particle_array.hpp"
 #include "core/numerics/ion_updater/ion_updater.hpp"
@@ -342,6 +343,128 @@ TEST(CellPredictor, matchesPerParticlePushAndDeposit3D)
     allPredictorCases<3, 1>();
     allPredictorCases<3, 2>();
     allPredictorCases<3, 3>();
+}
+
+// largest difference between two pushed particles, in position (cells) and in velocity
+template<std::size_t dim>
+double pushDiff(Particle<dim> const& a, Particle<dim> const& b)
+{
+    double diff = 0;
+    for (std::size_t d = 0; d < dim; ++d)
+        diff = std::max(diff, std::abs((a.iCell[d] - b.iCell[d]) + (a.delta[d] - b.delta[d])));
+    for (std::size_t c = 0; c < 3; ++c)
+        diff = std::max(diff, std::abs(a.v[c] - b.v[c]));
+    return diff;
+}
+
+// The kernels read E and B themselves: with random fields and this acceleration coefficient, a
+// kernel that reads other nodes or uses other weights than the interpolator gives velocities off by
+// order 1.
+constexpr double strongFields = .5;
+
+template<std::size_t dim, std::size_t interp, typename Backend>
+void blocksReadTheFieldsAsTheInterpolator(ArrayLayout const arrayLayout)
+{
+    SCOPED_TRACE("dim " + std::to_string(dim) + " interp " + std::to_string(interp) + " layout "
+                 + std::to_string(static_cast<int>(arrayLayout)));
+    PredictorSetup<dim, interp> s{
+        {.name = "field read", .maxMove = .5, .ppc = 21, .layout = arrayLayout}};
+
+    std::vector<Particle<dim>> expected;
+    s.particles.forEachLiveParticle([&](auto particle) {
+        s.pusher.push(particle, s.em, s.interpolator, s.layout, strongFields);
+        expected.push_back(particle);
+    });
+
+    std::size_t i = 0;
+    double diff   = 0;
+    s.pusher.template pushEach_<Backend>(
+        s.particles, s.em, s.interpolator, s.layout, strongFields,
+        [&](auto const& pushed) { diff = std::max(diff, pushDiff(pushed, expected.at(i++))); });
+    EXPECT_EQ(i, expected.size());
+    EXPECT_LE(diff, 1e-13);
+}
+
+// move() pushes the level ghost particles: here from every cell of the ghost box, so that the
+// stencils reach the last ghost nodes
+template<std::size_t dim, std::size_t interp>
+void ghostParticlesReadTheFieldsAsTheInterpolator()
+{
+    SCOPED_TRACE("dim " + std::to_string(dim) + " interp " + std::to_string(interp));
+    using Setup          = PredictorSetup<dim, interp>;
+    using Range          = IndexRange<typename Setup::Particles>;
+    constexpr int ghosts = Setup::GridLayout_t::options.particle_ghost_width;
+    double const maxMove = .1;
+    Setup s{{.name = "ghosts", .maxMove = maxMove, .ppc = 0}};
+
+    auto const ghostBox = grow(s.layout.AMRBox(), ghosts);
+    typename Setup::Particles particles{grow(ghostBox, particleMapMargin(ghosts))};
+    std::uniform_real_distribution<double> unit(0., 1.);
+    // in the cell at mid step, where the fields are read, in both halves of the cell
+    std::uniform_real_distribution<double> inside(maxMove, 1. - maxMove);
+    for (std::size_t i = 0; i < 20 * ghostBox.size(); ++i)
+    {
+        Particle<dim> p;
+        p.weight = 1.;
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            std::uniform_int_distribution<int> cell(ghostBox.lower[d], ghostBox.upper[d]);
+            p.iCell[d] = cell(s.gen);
+            p.delta[d] = inside(s.gen);
+        }
+        for (auto& v : p.v)
+            v = 2. * unit(s.gen) - 1.;
+        particles.push_back(p);
+    }
+
+    double const charge = strongFields / s.pusher.accelerationCoef(1., 1.);
+    std::vector<Particle<dim>> expected;
+    for (auto particle : particles)
+    {
+        s.pusher.push(particle, s.em, s.interpolator, s.layout, strongFields);
+        expected.push_back(particle);
+    }
+
+    typename Setup::Pusher_t::Super::ParticleSelector const all = [](Range& r) { return r; };
+    Range range{particles, 0, particles.size()};
+    s.pusher.move(range, range, s.em, charge, 1., s.interpolator, s.layout, all, all);
+
+    double diff = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        diff = std::max(diff, pushDiff(particles[i], expected[i]));
+    EXPECT_LE(diff, 1e-13);
+}
+
+template<std::size_t dim, std::size_t interp>
+void kernelsReadTheFieldsAsTheInterpolator()
+{
+    // hyb::Backend is hyb::AutoVec without xsimd
+    blocksReadTheFieldsAsTheInterpolator<dim, interp, hyb::AutoVec>(ArrayLayout::unsorted);
+    blocksReadTheFieldsAsTheInterpolator<dim, interp, hyb::Backend>(ArrayLayout::unsorted);
+    blocksReadTheFieldsAsTheInterpolator<dim, interp, hyb::Backend>(ArrayLayout::rows);
+    blocksReadTheFieldsAsTheInterpolator<dim, interp, hyb::Backend>(ArrayLayout::bags);
+    ghostParticlesReadTheFieldsAsTheInterpolator<dim, interp>();
+}
+
+TEST(FieldRead, kernelsReadTheFieldsAsTheInterpolator1D)
+{
+    kernelsReadTheFieldsAsTheInterpolator<1, 1>();
+    kernelsReadTheFieldsAsTheInterpolator<1, 2>();
+    kernelsReadTheFieldsAsTheInterpolator<1, 3>();
+}
+
+TEST(FieldRead, kernelsReadTheFieldsAsTheInterpolator2D)
+{
+    kernelsReadTheFieldsAsTheInterpolator<2, 1>();
+    kernelsReadTheFieldsAsTheInterpolator<2, 2>();
+    kernelsReadTheFieldsAsTheInterpolator<2, 3>();
+}
+
+TEST(FieldRead, kernelsReadTheFieldsAsTheInterpolator3D)
+{
+    kernelsReadTheFieldsAsTheInterpolator<3, 1>();
+    kernelsReadTheFieldsAsTheInterpolator<3, 2>();
+    kernelsReadTheFieldsAsTheInterpolator<3, 3>();
 }
 
 template<std::size_t dim, std::size_t interp>
