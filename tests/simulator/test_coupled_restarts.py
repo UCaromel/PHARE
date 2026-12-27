@@ -25,6 +25,7 @@
 import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import h5py
 import numpy as np
@@ -269,6 +270,28 @@ class CoupledRestartTest(unittest.TestCase):
             tagging_deck, "external_field", 2, nbr_steps=8, restart_step=4, tags_from=6,
             external_field=cu.dipoles,
         )
+
+    def test_electron_temperature(self):
+        """Te of Simulation: the restarted run goes on alike, and a restart with another Te, or
+        without it, is refused when the file is read"""
+        name = "electrons"
+        self.check(boxes_deck, name, 2, Te=cu.Te)
+        self.assertRestartRefused(name, {})
+        with mock.patch.object(cu, "Te", 2 * cu.Te):  # that of the ElectronModel too
+            self.assertRestartRefused(name, {"Te": cu.Te})
+
+        self.check(boxes_deck, "no_electrons", 2)
+        self.assertRestartRefused("no_electrons", {"Te": cu.Te})
+
+    def assertRestartRefused(self, name, electrons):
+        restart = {
+            "dir": os.path.join(out_root, name, "restarts"),
+            "mode": "overwrite",
+            "restart_time": time_step * 3,
+        }
+        with self.assertRaises(ValueError) as refused:
+            self.run_leg(boxes_deck, name, "refused", 3, 6, restart, **electrons)
+        self.assertRegex(str(refused.exception.__cause__), "incompatible")
 
     def test_population_without_seed(self):
         """Without a seed the particles made at the border of the hybrid level, at every

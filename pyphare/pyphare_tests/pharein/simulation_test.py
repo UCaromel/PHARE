@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 from unittest import mock
 
@@ -1068,6 +1070,37 @@ class TestCoupledSimulation(unittest.TestCase):
             refinement_boxes=boxes, max_mhd_level=3, model_options=["MHDModel"]
         )
         self.assertFalse(mhd_only.is_restartable_compared_to(wrote))
+
+    def test_restart_keeps_the_electron_temperature(self):
+        """the MHD energy in a restart file holds the electron energy of its Te"""
+        from pyphare.pharein.simulation import deserialize, serialize
+
+        def file_of(**kwargs):  # what a restart file gives back
+            return deserialize(serialize(self.simulation(hall=True, **kwargs)))
+
+        def accepted(file, **kwargs):
+            sim = self.simulation(hall=True, **kwargs)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                restartable = sim.is_restartable_compared_to(file)
+            if not restartable:
+                self.assertIn("Te current(", out.getvalue())
+            return restartable
+
+        on, off = file_of(Te=0.2), file_of()
+        self.assertEqual((on.Te, off.Te), (0.2, 0.0))
+        self.assertTrue(accepted(on, Te=0.2))
+        self.assertTrue(accepted(off))
+        self.assertTrue(accepted(off, Te=0.0))
+        self.assertFalse(accepted(on, Te=0.3))
+        self.assertFalse(accepted(on))
+        self.assertFalse(accepted(off, Te=0.2))
+
+        # written before the parameter existed: no electron energy in it
+        older = file_of()
+        del vars(older)["Te"]
+        self.assertTrue(accepted(older))
+        self.assertFalse(accepted(older, Te=0.2))
 
     def test_diagnostics_format(self):
         self.simulation(diag_options={"format": "phareh5", "options": {"dir": "."}})

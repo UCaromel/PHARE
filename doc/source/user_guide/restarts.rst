@@ -148,8 +148,10 @@ How it works
   the particles and fields saved at that time and goes on from there. Keep the model and electron
   blocks in the script: it is the same simulation, continued.
 * **Check at start.** The new script must describe the same grid as the one
-  that wrote the restart: ``cells``, ``dl`` and ``max_nbr_levels`` are compared,
-  and PHARE stops if one differs. Nothing else is compared: keep every other
+  that wrote the restart: ``cells``, ``dl`` and ``max_nbr_levels`` are compared, and
+  so are the models, ``max_mhd_level`` and, with the MHD model, the electron temperature
+  ``Te`` of ``Simulation``: PHARE stops if one differs. A file written before ``Te``
+  existed counts as ``Te=0``. Nothing else is compared: keep every other
   setting identical too (model, populations, ``interp_order``, scheme options,
   ``time_step``); only ``final_time`` (or ``time_step_nbr``), the diagnostics
   and the restart options should change.

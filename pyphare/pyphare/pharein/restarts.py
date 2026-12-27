@@ -212,9 +212,25 @@ def is_restartable_compared_to(curr_sim, prev_sim):
         ],
     )
 
+    # The total energy of the MHD model holds the electron energy Te n ln n: with another Te
+    # the same data would be another ion pressure. A file without Te was written before the
+    # option existed, so without electron energy: it is one of Te = 0.
+    curr_Te = vars(curr_sim).get("Te", 0.0)
+    prev_Te = vars(prev_sim).get("Te", 0.0)
+    if "MHDModel" in phare_utilities.listify(curr_sim.model_options or []) and (
+        curr_Te != prev_Te
+    ):
+        failed.append(("Te", curr_Te, prev_Te, operator.ne))
+
     if failed:
         print("ERROR: Simulation not restartable - variable mismatch")
         for key, curr, prev, op in failed:
             print(f"{key} current({curr}) {op.__name__} previous({prev})")
+        if any(key == "Te" for key, *_ in failed):
+            recorded = "" if "Te" in vars(prev_sim) else " (not recorded: older file)"
+            print(
+                "the MHD energy of a restart file holds the electron energy of the Te it was"
+                f" written with{recorded}: restart with Simulation(Te={prev_Te})"
+            )
 
     return not failed
