@@ -73,6 +73,13 @@ private:
     VecFieldT Bold_{this->name() + "_Bold", core::HybridQuantity::Vector::B};
     VecFieldT fluxSumE_{this->name() + "_fluxSumE", core::HybridQuantity::Vector::E};
 
+    // the electron pressure term in the time average of E and in its sum. Registered and allocated
+    // only below MHD levels that carry the electrons apart (algo/fv_method/electron_temperature):
+    // they receive E without it (MHDHybridMessengerStrategy)
+    VecFieldT pressureAvg_{this->name() + "_pressureAvg", core::HybridQuantity::Vector::E};
+    VecFieldT pressureSum_{this->name() + "_pressureSum", core::HybridQuantity::Vector::E};
+    bool const keepsPressureTerm_;
+
     // ion push without the resistive part of E (core/numerics/ion_friction),
     // registered and allocated only when something is resistive (pushesWithCorrectedE_)
     Electromag electromagIons_{"EMIons"};
@@ -119,6 +126,7 @@ public:
 
     explicit SolverPPC(PHARE::initializer::PHAREDict const& dict)
         : ISolver<AMR_Types>{"PPC"}
+        , keepsPressureTerm_{cppdict::get_value(dict, "fv_method/electron_temperature", 0.) > 0}
         , ohm_info{core::OhmInfo::FROM(dict["ohm"])}
         , maskLayers_{core::MaskLayers<dimension>::FROM(dict)}
         , ionUpdater_{dict["ion_updater"]}
@@ -194,6 +202,13 @@ private:
 
     void average_(level_t& level, HybridModel& model, Messenger& fromCoarser,
                   double const currentTime, double const newTime);
+
+
+    // the pressure term of E at the start of the step: what the last Ohm's law of the previous step
+    // wrote, or on a new patch what the messenger refined with E
+    void keepPressureTermAtStart_(level_t& level, HybridModel& model);
+    // with that of the second predictor: the term of the E the corrector's Faraday applies
+    void averagePressureTerm_(level_t& level, HybridModel& model);
 
 
     // the ions are pushed with E minus its resistive parts, which are no force on them: the
@@ -364,6 +379,11 @@ void SolverPPC<HybridModel, AMR_Types>::registerResources(IPhysicalModel_t& mode
 
     hmodel.resourcesManager->registerResources(Bold_);
     hmodel.resourcesManager->registerResources(fluxSumE_);
+    if (keepsPressureTerm_)
+    {
+        hmodel.resourcesManager->registerResources(pressureAvg_);
+        hmodel.resourcesManager->registerResources(pressureSum_);
+    }
 
     // registered under the same conditions as they are allocated
     if (pushesWithCorrectedE_(hmodel))
@@ -394,6 +414,11 @@ void SolverPPC<HybridModel, AMR_Types>::allocate(IPhysicalModel_t& model, patch_
 
     hmodel.resourcesManager->allocate(Bold_, patch, allocateTime);
     hmodel.resourcesManager->allocate(fluxSumE_, patch, allocateTime);
+    if (keepsPressureTerm_)
+    {
+        hmodel.resourcesManager->allocate(pressureAvg_, patch, allocateTime);
+        hmodel.resourcesManager->allocate(pressureSum_, patch, allocateTime);
+    }
 
     // as registerResources
     if (pushesWithCorrectedE_(hmodel))
@@ -422,6 +447,11 @@ void SolverPPC<HybridModel, AMR_Types>::fillMessengerInfo(
     hybridInfo.ghostMagnetic.emplace_back(Bpred.name());
     hybridInfo.refluxElectric  = Eavg.name();
     hybridInfo.fluxSumElectric = fluxSumE_.name();
+    if (keepsPressureTerm_)
+    {
+        hybridInfo.refluxPressureTerm  = pressureAvg_.name();
+        hybridInfo.fluxSumPressureTerm = pressureSum_.name();
+    }
 }
 
 
@@ -457,6 +487,10 @@ void SolverPPC<HybridModel, AMR_Types>::accumulateFluxSum(IPhysicalModel_t& mode
 
     for (auto& patch : rm.enumerate(level, fluxSumE_, Eavg))
         core::operate<core::PlusEqualsProduct>(fluxSumE_, Eavg, coef);
+
+    if (keepsPressureTerm_)
+        for (auto& patch : rm.enumerate(level, pressureSum_, pressureAvg_))
+            core::operate<core::PlusEqualsProduct>(pressureSum_, pressureAvg_, coef);
 }
 
 
@@ -473,6 +507,13 @@ void SolverPPC<HybridModel, AMR_Types>::resetFluxSum(IPhysicalModel_t& model, le
         auto _             = hybridModel.resourcesManager->setOnPatch(*patch, fluxSumE_);
 
         fluxSumE_.zero();
+
+        if (keepsPressureTerm_)
+        {
+            auto const pressureOnPatch
+                = hybridModel.resourcesManager->setOnPatch(*patch, pressureSum_);
+            pressureSum_.zero();
+        }
     }
 }
 
@@ -566,6 +607,8 @@ void SolverPPC<HybridModel, AMR_Types>::advanceLevel(hierarchy_t const& hierarch
     auto& fromCoarser = dynamic_cast<HybridMessenger&>(fromCoarserMessenger);
     auto& level       = setup_level(hierarchy, levelNumber, model);
 
+    keepPressureTermAtStart_(level, model);
+
     predictor1_(level, model, fromCoarser, currentTime, newTime);
 
     average_(level, model, fromCoarser, currentTime, newTime);
@@ -574,6 +617,7 @@ void SolverPPC<HybridModel, AMR_Types>::advanceLevel(hierarchy_t const& hierarch
 
     predictor2_(level, model, fromCoarser, currentTime, newTime);
 
+    averagePressureTerm_(level, model);
 
     average_(level, model, fromCoarser, currentTime, newTime);
 
@@ -760,6 +804,28 @@ void SolverPPC<HybridModel, AMR_Types>::average_(level_t& level, HybridModel& mo
 
     PHARE_LOG_SCOPE(1, "SolverPPC::average::schedules");
     fromCoarser.fillElectricGhosts(electromagAvg_.E, level, (currentTime + newTime) / 2.);
+}
+
+
+template<typename HybridModel, typename AMR_Types>
+void SolverPPC<HybridModel, AMR_Types>::keepPressureTermAtStart_(level_t& level, HybridModel& model)
+{
+    if (!keepsPressureTerm_)
+        return;
+    auto& electrons = model.state.electrons;
+    for (auto& patch : model.resourcesManager->enumerate(level, electrons, pressureAvg_))
+        pressureAvg_.copyData(electrons.pressureTerm());
+}
+
+
+template<typename HybridModel, typename AMR_Types>
+void SolverPPC<HybridModel, AMR_Types>::averagePressureTerm_(level_t& level, HybridModel& model)
+{
+    if (!keepsPressureTerm_)
+        return;
+    auto& electrons = model.state.electrons;
+    for (auto& patch : model.resourcesManager->enumerate(level, electrons, pressureAvg_))
+        PHARE::core::average(pressureAvg_, electrons.pressureTerm(), pressureAvg_);
 }
 
 

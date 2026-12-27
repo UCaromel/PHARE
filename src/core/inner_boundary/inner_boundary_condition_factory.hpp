@@ -85,7 +85,7 @@ public:
                        std::vector<scalar_qty> const& scalarQuantities,
                        std::vector<vector_qty> const& vectorQuantities,
                        scalar_bc_map_type& scalarBCs, vector_bc_map_type& vectorBCs, double gamma,
-                       FixedStateValues const& fixedState,
+                       double te, FixedStateValues const& fixedState,
                        ElectricFieldCondition electricField = ElectricFieldCondition::Zero,
                        ParallelVelocity parallelVelocity    = ParallelVelocity::ZeroGradient)
     {
@@ -97,15 +97,15 @@ public:
         {
             case InnerBoundaryConditionType::FixedState:
                 registerFixedState_(scalarQuantities, vectorQuantities, scalarBCs, vectorBCs, gamma,
-                                    fixedState);
+                                    te, fixedState);
                 break;
             case InnerBoundaryConditionType::FixedDensity:
                 registerFixedDensity_(scalarQuantities, vectorQuantities, scalarBCs, vectorBCs,
-                                      gamma, fixedState);
+                                      gamma, te, fixedState);
                 break;
             case InnerBoundaryConditionType::FieldAligned:
                 registerFieldAligned_(scalarQuantities, vectorQuantities, scalarBCs, vectorBCs,
-                                      gamma, fixedState, parallelVelocity);
+                                      gamma, te, fixedState, parallelVelocity);
                 break;
             default: throw std::runtime_error("InnerBoundaryConditionFactory: unknown type");
         }
@@ -138,10 +138,10 @@ private:
     static void registerFieldAligned_(std::vector<scalar_qty> const& scalars,
                                       std::vector<vector_qty> const& vectors,
                                       scalar_bc_map_type& scalarBCs, vector_bc_map_type& vectorBCs,
-                                      double gamma, FixedStateValues const& fixedState,
+                                      double gamma, double te, FixedStateValues const& fixedState,
                                       ParallelVelocity parallelVelocity)
     {
-        registerFixedState_(scalars, vectors, scalarBCs, vectorBCs, gamma, fixedState);
+        registerFixedState_(scalars, vectors, scalarBCs, vectorBCs, gamma, te, fixedState);
         for (auto const qty : vectors)
             if (qty == PhysicalQuantityT::Vector::rhoV)
                 vectorBCs[qty] = std::make_unique<FieldAlignedMomentumInnerBoundaryCondition<
@@ -151,25 +151,25 @@ private:
     static void registerFixedDensity_(std::vector<scalar_qty> const& scalars,
                                       std::vector<vector_qty> const& vectors,
                                       scalar_bc_map_type& scalarBCs, vector_bc_map_type& vectorBCs,
-                                      double gamma, FixedStateValues const& fixedState)
+                                      double gamma, double te, FixedStateValues const& fixedState)
     {
-        registerFixedState_(scalars, vectors, scalarBCs, vectorBCs, gamma, fixedState);
+        registerFixedState_(scalars, vectors, scalarBCs, vectorBCs, gamma, te, fixedState);
         for (auto const qty : scalars)
             if (qty == PhysicalQuantityT::Scalar::Etot1)
                 scalarBCs[qty] = std::make_unique<TotalEnergyFromPressure<FieldT>>(
-                    std::make_unique<Neumann<FieldT>>(), gamma);
+                    std::make_unique<Neumann<FieldT>>(), gamma, te);
     }
 
     static void registerFixedState_(std::vector<scalar_qty> const& scalars,
                                     std::vector<vector_qty> const& vectors,
                                     scalar_bc_map_type& scalarBCs, vector_bc_map_type& vectorBCs,
-                                    double gamma, FixedStateValues const& fixedState)
+                                    double gamma, double te, FixedStateValues const& fixedState)
     {
         for (auto const qty : scalars)
         {
             if (qty == PhysicalQuantityT::Scalar::Etot1)
                 scalarBCs[qty] = std::make_unique<TotalEnergyFromPressure<FieldT>>(
-                    std::make_unique<Dirichlet<FieldT>>(fixedState.pressure, constant), gamma);
+                    std::make_unique<Dirichlet<FieldT>>(fixedState.pressure, constant), gamma, te);
             else if (qty == PhysicalQuantityT::Scalar::rho)
                 scalarBCs[qty] = std::make_unique<Dirichlet<FieldT>>(fixedState.density, constant);
             else

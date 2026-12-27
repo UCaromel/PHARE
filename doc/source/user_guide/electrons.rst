@@ -196,7 +196,9 @@ Options
      - required
    * - ``Te``
      - electron temperature, uniform and constant (pressure = ``Te`` times
-       density)
+       density). With both models, the MHD levels carry the electrons in their
+       total pressure, or as isothermal electrons too when ``Simulation`` is given
+       the same ``Te``: ``p`` of the MHD state is then the ion pressure
      - 0.1
    * - ``density_floor``
      - :math:`n_f`, density used by Ohm's law below that value (see above);

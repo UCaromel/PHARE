@@ -2,7 +2,8 @@
 #
 # MHD on level 0, hybrid on level 1 over a fixed box: a uniform state, every velocity and field
 # component nonzero, so that the particles of level 1 are a uniform drifting Maxwellian. Two
-# populations of different mass and charge. test_mhd_hybrid_fluxes.cpp repeats these values.
+# populations of different mass and charge. The electrons are in the pressure of the MHD level
+# (Te = 0, p = 1.2), or apart in its energy (Te = 0.2, p = 1.0 that of the ions). test_mhd_hybrid_fluxes.cpp repeats these values.
 
 import pyphare.pharein as ph
 from pyphare.core.box import Box2D
@@ -25,6 +26,7 @@ ph.Simulation(
     gamma=PARTICLE_ADIABATIC_INDEX,
     hall=True,
     coupled_boundary_flux="moments",
+    Te=@MHD_TE@,
 )
 
 ph.MHDModel(
@@ -35,7 +37,7 @@ ph.MHDModel(
     bx=lambda x, y: 0.6 + 0 * x,
     by=lambda x, y: 0.4 + 0 * x,
     bz=lambda x, y: -0.5 + 0 * x,
-    p=lambda x, y: 1.2 + 0 * x,
+    p=lambda x, y: @PRESSURE@ + 0 * x,
     protons={
         "mass": 1.0,
         "charge": 1.0,

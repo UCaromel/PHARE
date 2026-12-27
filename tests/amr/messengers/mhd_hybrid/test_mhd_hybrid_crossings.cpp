@@ -24,7 +24,7 @@
  * composite mass, that of the cells of level 0 level 1 does not cover plus that of the particles
  * of level 1, does not change over the steps beyond round-off; with the moments it does (printed).
  *
- * PHARE_TEST_FLUXES (job_crossings_drift.py, a uniform drifting Maxwellian on level 1): the
+ * PHARE_TEST_FLUXES (job_crossings_drift.py.in, a uniform drifting Maxwellian on level 1): the
  * crossing fluxes of mass, momentum and energy of each coarse face of the border of level 1 and
  * each MHD step are those of the drifting Maxwellian (rho u, rho u u + Pi I, (rho u^2 / 2 + 5/2
  * Pi) u) within the particle noise, no bias beyond 4 sigma, for both velocities a crossing can
@@ -178,7 +178,7 @@ TEST(MHDHybridCrossings, TheCompositeMassIsConservedWithTheCrossingFluxes)
 
 #else // PHARE_TEST_FLUXES
 
-// the state of job_crossings_drift.py
+// the state of job_crossings_drift.py.in
 double const rho0 = 1.0;
 std::array<double, 3> const V0{0.3, -0.2, 0.25};
 std::array<double, 3> const B0{0.6, 0.4, -0.5};
@@ -188,6 +188,11 @@ std::array<double, 2> const fraction{0.8, 0.2}, mass{1., 4.}, charge{1., 4.};
 double const n0  = rho0 / (fraction[0] * mass[0] + fraction[1] * mass[1]);
 double const ne0 = n0 * (fraction[0] * charge[0] + fraction[1] * charge[1]);
 double const Pi0 = P0 - ne0 * Te;
+
+#ifndef PHARE_TEST_MHD_TE
+#define PHARE_TEST_MHD_TE 0. // the electrons are in the pressure of the MHD level
+#endif
+double const mhdTe = PHARE_TEST_MHD_TE;
 
 int const nbrSteps = 12;
 
@@ -209,9 +214,9 @@ std::array<double, 5> ionFlux(std::size_t const d)
 // the MHD flux function of the code on the uniform state, what the hand-back should give
 std::array<double, 5> mhdFlux(std::size_t const d, double const gamma)
 {
-    PHARE::core::MHDEquations equations{gamma};
+    PHARE::core::MHDEquations equations{gamma, mhdTe};
     PHARE::core::PerIndex<double> const state{
-        rho0, {V0[0], V0[1], V0[2]}, {B0[0], B0[1], B0[2]}, P0};
+        rho0, {V0[0], V0[1], V0[2]}, {B0[0], B0[1], B0[2]}, mhdTe > 0 ? Pi0 : P0};
     auto const f = d == 0 ? equations.template compute<PHARE::core::Direction::X>(state)
                           : equations.template compute<PHARE::core::Direction::Y>(state);
     return {f.rho, f.V(0), f.V(1), f.V(2), f.P};

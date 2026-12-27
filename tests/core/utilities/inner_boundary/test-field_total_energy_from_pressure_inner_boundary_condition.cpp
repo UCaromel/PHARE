@@ -15,6 +15,7 @@
 #include "tests/core/utilities/inner_boundary/plane_inner_boundary.hpp"
 
 #include <cstdint>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -119,13 +120,13 @@ struct Fixture
                 field(i, j) = value;
     }
 
-    auto makeBC()
+    auto makeBC(double const te = 0.)
     {
         auto pressureBC = std::make_unique<
             FieldNeumannInnerBoundaryCondition<ScalarField, GridLayout, MhdState>>();
         return FieldTotalEnergyFromPressureInnerBoundaryCondition<ScalarField, GridLayout,
                                                                   MhdState>{std::move(pressureBC),
-                                                                            gamma};
+                                                                            gamma, te};
     }
 
     auto makeConstantDirichletBC(double p_bc)
@@ -134,15 +135,15 @@ struct Fixture
         auto pressureBC = std::make_unique<Dirichlet>(p_bc, Dirichlet::ExtrapolationType::Constant);
         return FieldTotalEnergyFromPressureInnerBoundaryCondition<ScalarField, GridLayout,
                                                                   MhdState>{std::move(pressureBC),
-                                                                            gamma};
+                                                                            gamma, 0.};
     }
 };
 
 double totalEnergy(double rho, double vx, double vy, double vz, double bx, double by, double bz,
-                   double P)
+                   double P, double te = 0.)
 {
     return P / (gamma - 1.0) + 0.5 * rho * (vx * vx + vy * vy + vz * vz)
-           + 0.5 * (bx * bx + by * by + bz * bz);
+           + 0.5 * (bx * bx + by * by + bz * bz) + te * rho * std::log(rho);
 }
 
 } // namespace
@@ -217,6 +218,59 @@ TEST(FieldTotalEnergyFromPressureInner, ghostEnergyUsesGhostMomentumAndNeumannPr
     double const etot_expected = totalEnergy(rho_g, vx_g, vy_g, vz_g, bx, by, bz, P0);
 
     auto bc = fix.makeBC();
+    bc.apply(st.Etot1, layout, fix.buffers.tags, InnerBCContext<MhdState>{st, st, 0.0});
+
+    bool foundInPatch = false;
+    for (auto const& g : fix.buffers.tags.getGhostDataFromCentering(kCellC))
+    {
+        if (!g.mirrorIsInterpolable)
+            continue;
+        foundInPatch = true;
+        EXPECT_NEAR(st.Etot1(g.index), etot_expected, 1e-10)
+            << "ghost (" << g.index[0] << "," << g.index[1] << ")";
+        EXPECT_GT(std::abs(st.Etot1(g.index) - etot_i), 1e-3)
+            << "ghost energy should differ from mirrored interior energy";
+    }
+    EXPECT_TRUE(foundInPatch) << "at least one in-patch ghost must exist";
+}
+
+TEST(FieldTotalEnergyFromPressureInner, ghostEnergyHasTheIsothermalElectronsOfTheGhostDensity)
+{
+    // the ion pressure is the one mirrored: the electron energy follows the density of the ghost
+    double const te = 0.3;
+    Fixture fix;
+    auto& st     = fix.state;
+    auto& layout = fix.layout;
+
+    constexpr double rho_i = 2.0, vx_i = 0.5, vy_i = 0.0, vz_i = 0.0;
+    constexpr double bx = 0.4, by = 0.0, bz = 0.0, P0 = 1.0;
+    double const etot_i = totalEnergy(rho_i, vx_i, vy_i, vz_i, bx, by, bz, P0, te);
+
+    constexpr double rho_g = 3.0, vx_g = -0.2, vy_g = 0.6, vz_g = 0.0;
+
+    Fixture::fillAll(st.rho, rho_i);
+    Fixture::fillAll(st.P, P0);
+    Fixture::fillAll(st.Etot1, etot_i);
+    Fixture::fillAll(st.rhoV[0], rho_i * vx_i);
+    Fixture::fillAll(st.rhoV[1], rho_i * vy_i);
+    Fixture::fillAll(st.rhoV[2], rho_i * vz_i);
+    Fixture::fillAll(st.B1[0], bx);
+    Fixture::fillAll(st.B1[1], by);
+    Fixture::fillAll(st.B1[2], bz);
+
+    for (auto const& g : fix.buffers.tags.getGhostDataFromCentering(kCellC))
+    {
+        if (!g.mirrorIsInterpolable)
+            continue;
+        st.rho(g.index)     = rho_g;
+        st.rhoV[0](g.index) = rho_g * vx_g;
+        st.rhoV[1](g.index) = rho_g * vy_g;
+        st.rhoV[2](g.index) = rho_g * vz_g;
+    }
+
+    double const etot_expected = totalEnergy(rho_g, vx_g, vy_g, vz_g, bx, by, bz, P0, te);
+
+    auto bc = fix.makeBC(te);
     bc.apply(st.Etot1, layout, fix.buffers.tags, InnerBCContext<MhdState>{st, st, 0.0});
 
     bool foundInPatch = false;

@@ -76,6 +76,9 @@ private:
  * children of positive values positive, Pi > 0 in the fine cells when it is in every coarse cell of
  * the stencil, whatever Pe(rho) and the refined B1.
  *
+ * The fine cells of a coarse cell whose rho or Pi is not positive stay NaN: refined, they could get
+ * a positive Pi from its neighbours. Ions cannot be made in them, and they do not matter elsewhere.
+ *
  * Not conservative: the fine Etot1 do not average to the coarse one.
  *
  * `Conversion` holds the equation of state and the electron closure: cellState(rho, rhoV, B1,
@@ -110,12 +113,10 @@ public:
 
     /**
      * @brief Computes the values of `fineEtot1`, the Etot1 of `fine`, that are NaN on the cells of
-     * `fillBox` (AMR fine cells). onInvalid(cell, rho, state) is called for the coarse cell that
-     * holds one of them if its rho or Pi is not positive, and must not return.
+     * `fillBox` (AMR fine cells), but in the coarse cells whose rho or Pi is not positive.
      */
     void operator()(State const& coarse, State const& fine, GridT& fineEtot1,
-                    SAMRAI::hier::Box const& fillBox, SAMRAI::hier::IntVector const& ratio,
-                    auto&& onInvalid) const
+                    SAMRAI::hier::Box const& fillBox, SAMRAI::hier::IntVector const& ratio) const
     {
         if (fillBox.empty())
             return;
@@ -128,13 +129,6 @@ public:
         });
         if (unset.empty())
             return;
-
-        for (auto const& cell : unset)
-        {
-            auto const parent = toCoarseIndex<dimension>(cell);
-            if (auto const [rho, state] = at(coarse, parent); !valid(rho, state))
-                onInvalid(parent, rho, state);
-        }
 
         auto stencil = fillBox;
         stencil.coarsen(ratio);
@@ -156,7 +150,13 @@ public:
 
         for (auto const& cell : unset)
         {
-            auto& value                = fineEtot1(local_(cell, fine.ghostBox));
+            auto& value = fineEtot1(local_(cell, fine.ghostBox));
+            if (auto const [rho, state] = at(coarse, toCoarseIndex<dimension>(cell));
+                !valid(rho, state))
+            {
+                value = std::numeric_limits<double>::quiet_NaN();
+                continue;
+            }
             auto const [rho, rhoV, B1] = conserved_(fine, cell);
             value                      = conversion_.cellEtot1(rho, rhoV, B1, value);
         }
@@ -235,13 +235,11 @@ public:
         int rho, rhoV, Etot1, B1;
     };
 
-    //! `conversion` must outlive this; its stopOnInvalidCoarseCell is called on a coarse cell with
-    //! rho or Pi not positive
+    //! `conversion` must outlive this
     IonPressureRefinePatchStrategy(std::unique_ptr<typename Refiner_t::Kernel_t> kernel,
                                    Conversion const& conversion, IDs const& ids,
                                    int const finestLevel)
         : refiner_{std::move(kernel), conversion}
-        , conversion_{conversion}
         , ids_{ids}
         , finestLevel_{finestLevel}
     {
@@ -279,12 +277,16 @@ public:
 
         auto const fineState = stateOf_(fine);
         refiner_(stateOf_(coarse), fineState, FieldDataT::getField(fine, ids_.Etot1),
-                 fine_box * fineState.ghostBox, ratio,
-                 [&](Cell_t const& cell, double const rho, auto const& state) {
-                     conversion_.stopOnInvalidCoarseCell(coarse.getPatchLevelNumber(), cell,
-                                                         coarse.getPatchData(ids_.Etot1)->getTime(),
-                                                         rho, state);
-                 });
+                 fine_box * fineState.ghostBox, ratio);
+    }
+
+    //! Calls visit(cell, rho, state) for the coarse cell that holds the fine `cell`, if its rho or
+    //! Pi is not positive.
+    void ifInvalidParent(SAMRAI::hier::Patch const& coarse, Cell_t const& cell, auto&& visit) const
+    {
+        auto const parent = toCoarseIndex<dimension>(cell);
+        if (auto const [rho, s] = refiner_.at(stateOf_(coarse), parent); !Refiner_t::valid(rho, s))
+            visit(parent, rho, s);
     }
 
     /**
@@ -323,7 +325,6 @@ private:
     }
 
     Refiner_t refiner_;
-    Conversion const& conversion_;
     IDs ids_;
     int finestLevel_;
 };

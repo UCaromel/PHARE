@@ -95,6 +95,7 @@ struct Patch
                   {MHDQuantity::Scalar::rho, MHDQuantity::Scalar::Etot1},
                   {MHDQuantity::Vector::rhoV, MHDQuantity::Vector::B1},
                   adiabaticIndex,
+                  0.,
                   FixedStateValues{1.0, 0.0}}
         , state{layout}
     {

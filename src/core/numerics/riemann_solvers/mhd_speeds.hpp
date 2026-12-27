@@ -11,12 +11,12 @@
 
 namespace PHARE::core
 {
-auto compute_fast_magnetosonic_(auto gamma, auto const& rho, auto const& B, auto const& BdotB,
-                                auto const& P)
+auto compute_fast_magnetosonic_(auto gamma, auto const& te, auto const& rho, auto const& B,
+                                auto const& BdotB, auto const& P)
 {
     // squared sound, Alfven and directional Alfven speeds, without taking their roots
     auto const invRho = 1. / rho;
-    auto const c02    = gamma * P * invRho;
+    auto const c02    = (gamma * P + te * rho) * invRho; // te: isothermal electrons
     auto const cA2    = BdotB * invRho;
     auto const cAdir2 = B * B * invRho;
 
@@ -62,7 +62,8 @@ struct FaceWaves
 };
 
 template<auto direction>
-PHARE_ALWAYS_INLINE auto face_waves(double const gamma, auto const& uL, auto const& uR)
+PHARE_ALWAYS_INLINE auto face_waves(double const gamma, double const te, auto const& uL,
+                                    auto const& uR)
 {
     auto const BL     = uL.totalB();
     auto const BR     = uR.totalB();
@@ -73,8 +74,8 @@ PHARE_ALWAYS_INLINE auto face_waves(double const gamma, auto const& uL, auto con
                      uR.V(direction),
                      BdotBL,
                      BdotBR,
-                     compute_fast_magnetosonic_(gamma, uL.rho, BL(direction), BdotBL, uL.P),
-                     compute_fast_magnetosonic_(gamma, uR.rho, BR(direction), BdotBR, uR.P)};
+                     compute_fast_magnetosonic_(gamma, te, uL.rho, BL(direction), BdotBL, uL.P),
+                     compute_fast_magnetosonic_(gamma, te, uR.rho, BR(direction), BdotBR, uR.P)};
 }
 } // namespace PHARE::core
 

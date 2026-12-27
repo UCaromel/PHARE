@@ -155,16 +155,17 @@ With a limiter, the directions are refined one after the other and the result
 is averaged over the possible orders of the directions. In MHD the total energy
 is then refined through :math:`q = E - |\rho v|^2/(2\rho)` (internal plus magnetic
 energy), to which the kinetic energy of the refined density and momentum is
-added: the non-kinetic energy of the fine cells follows a limited profile
+added (with ``Te > 0``, the energy :math:`T_e\rho\ln\rho` of the electrons is taken apart in the
+same way): the non-kinetic energy of the fine cells follows a limited profile
 instead of being a difference of independently refined quantities. In hybrid runs the limiter applies
 to the magnetic field only. Fine values still average to the coarse one, and
 the magnetic field stays divergence-free.
 
 Between the last MHD level and the first hybrid level of a run with both models,
-the MHD state that the ions are made from is refined with the same limited rule
-for the density, momentum and magnetic field. The total energy is not refined:
-the ion pressure :math:`P_i = P - P_e(\rho)` is, and the energy is rebuilt from it with the
-refined density, momentum and magnetic field. The ion pressure then stays
+``"mc_gate"`` is the default. The MHD state that the ions are made from is then
+refined with the same limited rule for the density, momentum and magnetic field.
+The total energy is not refined: the ion pressure :math:`P_i = P - P_e(\rho)` is,
+and the energy is rebuilt from it with the refined density, momentum and magnetic field. The ion pressure then stays
 positive in the fine cells when it is in the coarse ones, but the fine energies
 no longer average to the coarse one.
 

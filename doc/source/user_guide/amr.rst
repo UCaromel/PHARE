@@ -301,7 +301,7 @@ read from ``pyphare/pharein/simulation.py``.
        :doc:`/numerics/amr`). MHD: density, momentum, total energy and
        magnetic field. Hybrid: magnetic field only. Between an MHD and a
        hybrid level: density, momentum, magnetic field and ion pressure.
-     - ``"none"``
+     - ``"none"``; ``"mc_gate"`` in a run with both models
    * - ``refinement_limiter_param``
      - Parameter of the limiter. Only ``"mc_gate"`` takes one: the relative
        variation below which a slope is left unlimited.

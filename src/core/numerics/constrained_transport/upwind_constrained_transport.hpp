@@ -71,6 +71,16 @@ public:
                                     });
             });
         }
+
+        // the isothermal electron pressure term is added to the edge E only, not to the
+        // non-ideal field of the energy flux (see IsothermalMHDPressureTerm)
+        if (non_ideal_electric_state.hasPressureTerm())
+        {
+            auto const& Epressure = non_ideal_electric_state.E_pressure();
+            for (auto c : {Component::X, Component::Y, Component::Z})
+                layout_.evalOnBox(E(c),
+                                  [&](auto&... args) { E(c)(args...) += Epressure(c)(args...); });
+        }
     }
 
     void degrade_E_near_inner_boundary(auto& ct_state, auto const& non_ideal_electric_state,

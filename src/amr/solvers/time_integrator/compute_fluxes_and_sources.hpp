@@ -46,6 +46,8 @@ class ComputeFluxesAndSources
     using NonIdealElectricField_t = Dispatchers_t::NonIdealElectricField_t;
     using NonIdealInfo_t          = NonIdealElectricField_t::info_type;
 
+    using IsothermalMHDPressureTerm_t = Dispatchers_t::IsothermalMHDPressureTerm_t;
+
     using ToPrimitiveConverter_t = Dispatchers_t::ToPrimitiveConverter_t;
     using ExternalFieldSource_t  = Dispatchers_t::ExternalFieldSource_t;
 
@@ -58,7 +60,11 @@ public:
         : fVMethodInfo_{FVMethodInfo_t::FROM(dict["fv_method"])}
         , nonIdealInfo_{NonIdealInfo_t::FROM(dict["fv_method"])}
         , constrainedTransportInfo_{ConstrainedTransportInfo_t::FROM(dict["constrained_transport"])}
+        , te_in_E_{cppdict::get_value(dict, "fv_method/electron_pressure_in_E", true)
+                       ? fVMethodInfo_.te
+                       : 0.}
         , to_primitive_gamma_{dict["to_primitive"]["heat_capacity_ratio"]}
+        , to_primitive_te_{dict["to_primitive"]["electron_temperature"]}
     {
         // eta/nu are duplicated into both info structs
         assert(nonIdealInfo_.eta == constrainedTransportInfo_.eta
@@ -70,7 +76,8 @@ public:
     {
         if (model.hasInnerBoundary() and poisonGuardEnabled_())
             checkInactiveIsNeverRead_(model, state, fluxes, level);
-        ToPrimitiveConverter_t{level, model}(state, to_primitive_gamma_, model.positivityFloors);
+        ToPrimitiveConverter_t{level, model}(state, to_primitive_gamma_, to_primitive_te_,
+                                             model.positivityFloors);
         TimeSetter{level, model, newTime}(state.rho, state.rhoV, state.Etot1, state.V, state.P);
 
         if (nonIdealInfo_.isNonIdeal)
@@ -78,6 +85,8 @@ public:
             Ampere_t{level, model}(state.B1, state.J);
             TimeSetter{level, model, newTime}(state.B1, state.J);
             NonIdealElectricField_t{level, model, nonIdealInfo_}(non_ideal_electric_state_, state);
+            IsothermalMHDPressureTerm_t{level, model, fVMethodInfo_.te}(non_ideal_electric_state_,
+                                                                        state);
         }
 
         FVMethod_t{level, model, fVMethodInfo_}(ct_, non_ideal_electric_state_, state, fluxes);
@@ -139,7 +148,8 @@ private:
         };
         std::vector<Saved> saved;
 
-        ToPrimitiveConverter_t{level, model}(state, to_primitive_gamma_, model.positivityFloors);
+        ToPrimitiveConverter_t{level, model}(state, to_primitive_gamma_, to_primitive_te_,
+                                             model.positivityFloors);
         for (auto& patch : rm.enumerate(level, state, ibm))
         {
             auto const layout  = amr::layoutFromPatch<GridLayout>(*patch);
@@ -265,8 +275,15 @@ private:
     ConstrainedTransportInfo_t constrainedTransportInfo_;
 
     core::UpwindConstrainedTransportState<VecField> ct_{};
-    core::NonIdealElectricFieldState<VecField> non_ideal_electric_state_{nonIdealInfo_.isNonIdeal};
+    // the pressure term of the isothermal electrons in E, for te > 0. As a gradient it changes no B
+    // but where some edges lack it, so it is left out at the border of two levels in a run with
+    // both models (#1654), and with a body, which sets E on its own edges
+    double const te_in_E_;
+    // the state also holds the isothermal electron pressure field (E_pressure) when te_in_E_ > 0
+    core::NonIdealElectricFieldState<VecField> non_ideal_electric_state_{nonIdealInfo_.isNonIdeal,
+                                                                         te_in_E_};
     double to_primitive_gamma_;
+    double const to_primitive_te_;
 };
 } // namespace PHARE::solver
 

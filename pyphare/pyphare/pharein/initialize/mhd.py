@@ -25,6 +25,11 @@ def _populate_algo(dp, sim):
     dp.add_double("simulation/algo/fv_method/resistivity", sim.eta)
     dp.add_double("simulation/algo/fv_method/hyper_resistivity", sim.nu)
     dp.add_double("simulation/algo/fv_method/heat_capacity_ratio", sim.gamma)
+    dp.add_double("simulation/algo/fv_method/electron_temperature", sim.Te)
+    if is_coupled(sim.model_options) or sim.inner_boundary is not None:
+        # a gradient changes no B but where some edges lack it: at the borders of levels of the two
+        # models, and next to a body, which sets E on its own edges
+        dp.add_bool("simulation/algo/fv_method/electron_pressure_in_E", False)
     dp.add_enum_int("simulation/algo/fv_method/hyper_mode", "HyperMode", sim.hyper_mode)
     dp.add_enum_int(
         "simulation/algo/time_integrator_type",
@@ -40,7 +45,9 @@ def _populate_algo(dp, sim):
     dp.add_double("simulation/algo/to_primitive/pressure_floor", sim.pressure_floor)
     dp.add_double("simulation/algo/to_primitive/density_floor", sim.mass_density_floor)
     dp.add_double("simulation/algo/to_primitive/heat_capacity_ratio", sim.gamma)
+    dp.add_double("simulation/algo/to_primitive/electron_temperature", sim.Te)
     dp.add_double("simulation/algo/to_conservative/heat_capacity_ratio", sim.gamma)
+    dp.add_double("simulation/algo/to_conservative/electron_temperature", sim.Te)
     dp.add_double("simulation/algo/constrained_transport/resistivity", sim.eta)
     dp.add_double("simulation/algo/constrained_transport/hyper_resistivity", sim.nu)
     dp.add_enum_int(
@@ -67,6 +74,9 @@ def _populate_state(dp, sim):
     dp.add_string("simulation/mhd_state/name", "mhd_state")
     dp.add_double(
         "simulation/mhd_state/to_conservative_init/heat_capacity_ratio", sim.gamma
+    )
+    dp.add_double(
+        "simulation/mhd_state/to_conservative_init/electron_temperature", sim.Te
     )
 
     dp.add_init_function(

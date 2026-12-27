@@ -19,8 +19,9 @@ class HLLD
 public:
     static constexpr UCTCoefficients uct_coefficients{};
 
-    HLLD(double const gamma)
+    HLLD(double const gamma, double const te)
         : gamma_{gamma}
+        , te_{te}
     {
     }
 
@@ -47,6 +48,7 @@ public:
 
 private:
     double const gamma_;
+    double const te_;
 
     // the star states reach the flux through a continuation rather than a returned tuple, which
     // GCC keeps in memory and which then blocks the face loop's vectorisation
@@ -58,8 +60,8 @@ private:
             uL, uR, fL, fR, hlld_speeds,
             [&](auto const& uL_s, auto const& uL_ss, auto const& uR_ss, auto const& uR_s)
                 PHARE_LAMBDA_ALWAYS_INLINE {
-                    uL.to_conservative(gamma_);
-                    uR.to_conservative(gamma_);
+                    uL.to_conservative(gamma_, te_);
+                    uR.to_conservative(gamma_, te_);
 
                     return hlld_(uL, uL_s, uL_ss, uR_ss, uR_s, uR, fL, fR, hlld_speeds);
                 });
@@ -74,13 +76,14 @@ private:
     template<auto direction>
     PHARE_ALWAYS_INLINE auto hlld_speeds_(auto const& uL, auto const& uR) const
     {
-        auto const waves    = face_waves<direction>(gamma_, uL, uR);
+        auto const waves    = face_waves<direction>(gamma_, te_, uL, uR);
         auto const [SL, SR] = waves.fan();
         auto const vL       = waves.vL;
         auto const vR       = waves.vR;
 
-        auto const PtL = uL.P + 0.5 * waves.BdotBL;
-        auto const PtR = uR.P + 0.5 * waves.BdotBR;
+        // with te > 0, P is the ion pressure
+        auto const PtL = uL.P + te_ * uL.rho + 0.5 * waves.BdotBL;
+        auto const PtR = uR.P + te_ * uR.rho + 0.5 * waves.BdotBR;
 
         auto const Bn = uL.totalB()(direction); // is the same on both sides
 
@@ -108,14 +111,17 @@ private:
         auto const BtL = uL.totalB();
         auto const BtR = uR.totalB();
 
+        // with te > 0, P is the ion pressure: see MHDEquations
         auto const etotL
-            = eosPToEtot(gamma_, uL.rho, uL.V.x, uL.V.y, uL.V.z, BtL.x, BtL.y, BtL.z, uL.P);
+            = eosPToEtot(gamma_, te_, uL.rho, uL.V.x, uL.V.y, uL.V.z, BtL.x, BtL.y, BtL.z, uL.P);
 
         auto const etotR
-            = eosPToEtot(gamma_, uR.rho, uR.V.x, uR.V.y, uR.V.z, BtR.x, BtR.y, BtR.z, uR.P);
+            = eosPToEtot(gamma_, te_, uR.rho, uR.V.x, uR.V.y, uR.V.z, BtR.x, BtR.y, BtR.z, uR.P);
 
-        auto const p_tot_L = uL.P + 0.5 * (BtL.x * BtL.x + BtL.y * BtL.y + BtL.z * BtL.z);
-        auto const p_tot_R = uR.P + 0.5 * (BtR.x * BtR.x + BtR.y * BtR.y + BtR.z * BtR.z);
+        auto const p_tot_L
+            = uL.P + te_ * uL.rho + 0.5 * (BtL.x * BtL.x + BtL.y * BtL.y + BtL.z * BtL.z);
+        auto const p_tot_R
+            = uR.P + te_ * uR.rho + 0.5 * (BtR.x * BtR.x + BtR.y * BtR.y + BtR.z * BtR.z);
 
 
         constexpr auto transverse = transverseDirections(direction);

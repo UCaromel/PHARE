@@ -17,20 +17,21 @@ public:
     static constexpr UCTCoefficients uct_coefficients{.halfAdvective  = true,
                                                       .equalDiffusive = true};
 
-    Rusanov(double const gamma)
+    Rusanov(double const gamma, double const te)
         : gamma_{gamma}
+        , te_{te}
     {
     }
 
     template<auto direction>
     PHARE_ALWAYS_INLINE auto solve(auto& uL, auto& uR, auto const& fL, auto const& fR)
     {
-        auto const hydro_speed = face_waves<direction>(gamma_, uL, uR).largest();
+        auto const hydro_speed = face_waves<direction>(gamma_, te_, uL, uR).largest();
 
         uct_coefs_(uL, uR, hydro_speed);
 
-        uL.to_conservative(gamma_);
-        uR.to_conservative(gamma_);
+        uL.to_conservative(gamma_, te_);
+        uR.to_conservative(gamma_, te_);
 
         auto const [Frho, FrhoVx, FrhoVy, FrhoVz, FBx, FBy, FBz, FEtot]
             = rusanov_(uL.as_reduced_conservative_tuple(), uR.as_reduced_conservative_tuple(),
@@ -53,6 +54,7 @@ public:
 
 private:
     double const gamma_;
+    double const te_;
 
     PHARE_ALWAYS_INLINE auto rusanov_(auto const& uL, auto const& uR, auto const& fL,
                                       auto const& fR, auto const S) const

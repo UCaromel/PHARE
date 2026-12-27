@@ -58,10 +58,11 @@ struct StateFixture
         return {s + i, s + j};
     }
 
-    auto convert(PositivityFloors const& floors = {})
+    auto convert(PositivityFloors const& floors = {}, double const te = 0.)
     {
-        return ToPrimitiveConverter<TestLayout>{layout}(
-            adiabaticIndex, state.rho, state.rhoV, state.B1, state.Etot1, state.V, state.P, floors);
+        return ToPrimitiveConverter<TestLayout>{layout}(adiabaticIndex, te, state.rho, state.rhoV,
+                                                        state.B1, state.Etot1, state.V, state.P,
+                                                        floors);
     }
 
     double b1yAtCell(MeshIndex<2> idx) const
@@ -79,12 +80,32 @@ TEST(PositivityFloors, pressureFloorRewritesEtot1)
     auto const idx   = fix.cell(3, 3);
     double const rho = fix.state.rho(idx), vx = fix.state.rhoV(Component::X)(idx) / rho;
     fix.state.Etot1(idx)
-        = eosPToEtot1(adiabaticIndex, rho, vx, 0., 0., 0., fix.b1yAtCell(idx), 0., -1e-3);
+        = eosPToEtot1(adiabaticIndex, 0., rho, vx, 0., 0., 0., fix.b1yAtCell(idx), 0., -1e-3);
 
     auto const counts = fix.convert({0.0, 1e-2});
 
     EXPECT_NEAR(fix.state.P(idx), 1e-2, eps);
-    EXPECT_NEAR(eosEtot1ToP(adiabaticIndex, rho, vx, 0., 0., 0., fix.b1yAtCell(idx), 0.,
+    EXPECT_NEAR(eosEtot1ToP(adiabaticIndex, 0., rho, vx, 0., 0., 0., fix.b1yAtCell(idx), 0.,
+                            fix.state.Etot1(idx)),
+                1e-2, eps);
+    EXPECT_EQ(counts.pressure, 1u);
+    EXPECT_EQ(counts.density, 0u);
+}
+
+TEST(PositivityFloors, pressureFloorActsOnTheIonPressureWithIsothermalElectrons)
+{
+    // the pressure of the electrons, te rho, is far above the floor and that of the ions below it
+    double const te = 0.5;
+    StateFixture fix;
+    auto const idx   = fix.cell(3, 3);
+    double const rho = fix.state.rho(idx), vx = fix.state.rhoV(Component::X)(idx) / rho;
+    fix.state.Etot1(idx)
+        = eosPToEtot1(adiabaticIndex, te, rho, vx, 0., 0., 0., fix.b1yAtCell(idx), 0., -1e-3);
+
+    auto const counts = fix.convert({0.0, 1e-2}, te);
+
+    EXPECT_NEAR(fix.state.P(idx), 1e-2, eps);
+    EXPECT_NEAR(eosEtot1ToP(adiabaticIndex, te, rho, vx, 0., 0., 0., fix.b1yAtCell(idx), 0.,
                             fix.state.Etot1(idx)),
                 1e-2, eps);
     EXPECT_EQ(counts.pressure, 1u);
@@ -129,7 +150,7 @@ TEST(PositivityFloors, floorsOffChangeNothing)
     ref.state.Etot1(idx) = -1.0;
 
     auto const counts = fix.convert();
-    ToPrimitiveConverter<TestLayout>{ref.layout}(adiabaticIndex, ref.state.rho, ref.state.rhoV,
+    ToPrimitiveConverter<TestLayout>{ref.layout}(adiabaticIndex, 0., ref.state.rho, ref.state.rhoV,
                                                  ref.state.B1, ref.state.Etot1, ref.state.V,
                                                  ref.state.P);
 

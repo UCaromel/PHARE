@@ -15,20 +15,21 @@ public:
     static constexpr UCTCoefficients uct_coefficients{.halfAdvective  = false,
                                                       .equalDiffusive = true};
 
-    HLL(double const gamma)
+    HLL(double const gamma, double const te)
         : gamma_{gamma}
+        , te_{te}
     {
     }
 
     template<auto direction>
     PHARE_ALWAYS_INLINE auto solve(auto& uL, auto& uR, auto const& fL, auto const& fR)
     {
-        auto const [hydro_speedL, hydro_speedR] = face_waves<direction>(gamma_, uL, uR).fan();
+        auto const [hydro_speedL, hydro_speedR] = face_waves<direction>(gamma_, te_, uL, uR).fan();
 
         uct_coefs_(uL, uR, hydro_speedL, hydro_speedR);
 
-        uL.to_conservative(gamma_);
-        uR.to_conservative(gamma_);
+        uL.to_conservative(gamma_, te_);
+        uR.to_conservative(gamma_, te_);
 
         auto const [Frho, FrhoVx, FrhoVy, FrhoVz, FBx, FBy, FBz, FEtot]
             = hll_(uL.as_reduced_conservative_tuple(), uR.as_reduced_conservative_tuple(),
@@ -52,6 +53,7 @@ public:
 
 private:
     double const gamma_;
+    double const te_;
 
     // these are used for the riemann averagings that are always done after speed computation per
     // index. This is needed for the save transverse magnetic field in godunov fluxes for any

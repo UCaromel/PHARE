@@ -67,16 +67,17 @@ public:
     InnerBoundaryManager(std::unique_ptr<geometry_type> geometry,
                          InnerBoundaryConditionType conditionType,
                          std::vector<scalar_qty> const& scalarQuantities,
-                         std::vector<vector_qty> const& vectorQuantities, double gamma,
+                         std::vector<vector_qty> const& vectorQuantities, double gamma, double te,
                          FixedStateValues const& fixedState, SafeStateValues const& safe = {},
                          ElectricFieldCondition electricField = ElectricFieldCondition::Zero,
                          ParallelVelocity parallelVelocity    = ParallelVelocity::ZeroGradient)
         : geometry_{std::move(geometry)}
         , meshData_{geometry_->name()}
         , gamma_{gamma}
+        , te_{te}
     {
         factory_type::create(conditionType, scalarQuantities, vectorQuantities, scalarBCs_,
-                             vectorBCs_, gamma_, fixedState, electricField, parallelVelocity);
+                             vectorBCs_, gamma_, te_, fixedState, electricField, parallelVelocity);
         buildSafeState_(safe);
         needsMomentExchange_ = computeNeedsMomentExchange_();
     }
@@ -138,7 +139,7 @@ public:
 
     static std::unique_ptr<InnerBoundaryManager>
     create(initializer::PHAREDict const& dict, std::vector<scalar_qty> const& scalarQuantities,
-           std::vector<vector_qty> const& vectorQuantities, double gamma)
+           std::vector<vector_qty> const& vectorQuantities, double gamma, double te)
     {
         if (!dict.contains("inner_boundary"))
             return nullptr;
@@ -188,8 +189,8 @@ public:
                 : std::string{"zero-gradient"});
 
         return std::make_unique<InnerBoundaryManager>(
-            std::move(geometry), condType, scalarQuantities, vectorQuantities, gamma, fixedState,
-            safe, electricField, parallelVelocity);
+            std::move(geometry), condType, scalarQuantities, vectorQuantities, gamma, te,
+            fixedState, safe, electricField, parallelVelocity);
     }
 
     void checkDipoleCoreBelowGhosts(initializer::PHAREDict const& dict,
@@ -513,8 +514,8 @@ private:
         safeScalars_[Scalar::P]   = s.pressure;
 
         safeScalars_[Scalar::Etot1]
-            = eosPToEtot1(gamma_, s.density, s.velocity[0], s.velocity[1], s.velocity[2], s.B1[0],
-                          s.B1[1], s.B1[2], s.pressure);
+            = eosPToEtot1(gamma_, te_, s.density, s.velocity[0], s.velocity[1], s.velocity[2],
+                          s.B1[0], s.B1[1], s.B1[2], s.pressure);
 
         safeVectors_[Vector::V] = s.velocity;
         safeVectors_[Vector::rhoV]
@@ -525,6 +526,7 @@ private:
     std::unique_ptr<geometry_type> geometry_;
     mesh_data_type meshData_;
     double gamma_;
+    double te_;
     scalar_bc_map_type scalarBCs_;
     vector_bc_map_type vectorBCs_;
     bool needsMomentExchange_ = false;

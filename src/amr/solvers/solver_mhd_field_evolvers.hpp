@@ -7,6 +7,7 @@
 #include "core/numerics/finite_volume_euler/finite_volume_euler.hpp"
 #include "core/numerics/constrained_transport/non_ideal_electric_field.hpp"
 #include "core/numerics/constrained_transport/upwind_constrained_transport.hpp"
+#include "core/numerics/pressure_term/pressure_term_mhd.hpp"
 #include "core/numerics/primite_conservative_converter/to_primitive_converter.hpp"
 
 #include "amr/resources_manager/amr_utils.hpp"
@@ -33,14 +34,15 @@ public:
     {
     }
 
-    void operator()(auto& state, double const gamma, core::PositivityFloors const& floors = {})
+    void operator()(auto& state, double const gamma, double const te,
+                    core::PositivityFloors const& floors = {})
     {
         auto& rm = *model.resourcesManager;
         core::ClipCounts counts;
         for (auto& patch : rm.enumerate(level, state))
         {
             auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
-            counts += core_type{layout}(gamma, state.rho, state.rhoV, state.B1, state.Etot1,
+            counts += core_type{layout}(gamma, te, state.rho, state.rhoV, state.B1, state.Etot1,
                                         state.V, state.P, floors);
         }
         if (counts.density + counts.pressure > 0)
@@ -239,6 +241,42 @@ public:
 
 
 
+template<typename Model>
+class IsothermalMHDPressureTermTransformer
+{
+    using GridLayout = Model::gridlayout_type;
+    using level_t    = Model::amr_types::level_t;
+    using core_type  = core::IsothermalMHDPressureTerm<GridLayout>;
+
+public:
+    explicit IsothermalMHDPressureTermTransformer(level_t& level, Model& model, double const te)
+        : level{level}
+        , model{model}
+        , te{te}
+    {
+    }
+
+    void operator()(auto& non_ideal_electric_state, auto& mhd_state)
+    {
+        if (!non_ideal_electric_state.hasPressureTerm())
+            return;
+
+        auto& rm = *model.resourcesManager;
+        for (auto& patch : rm.enumerate(level, non_ideal_electric_state, mhd_state))
+        {
+            auto const layout = amr::layoutFromPatch<GridLayout>(*patch);
+            core_type{te}(layout, mhd_state.rho, non_ideal_electric_state.E_pressure());
+        }
+    }
+
+    level_t& level;
+    Model& model;
+    double const te;
+};
+
+
+
+
 template<typename GridLayout, typename Model, template<typename> typename Reconstruction,
          auto UCTCoefs>
 class ConstrainedTransportTransformer
@@ -402,6 +440,7 @@ struct Dispatchers : FieldEvolverDispatchers<Model>
     using NonIdealElectricField_t = NonIdealElectricFieldTransformer<Model>;
 
     using ExternalFieldSource_t = ExternalFieldSourceTransformer<Model>;
+    using IsothermalMHDPressureTerm_t = IsothermalMHDPressureTermTransformer<Model>;
 
     template<template<typename> typename Reconstruction, auto UCTCoefs>
     using ConstrainedTransport_t

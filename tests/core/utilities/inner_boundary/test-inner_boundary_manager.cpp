@@ -136,12 +136,14 @@ struct ManagerFixture
     explicit ManagerFixture(Manager::SafeStateValues safe = {},
                             InnerBoundaryConditionType type
                             = InnerBoundaryConditionType::FixedState,
-                            Point<double, 2> center = {0.05, 0.05})
+                            Point<double, 2> center          = {0.05, 0.05},
+                            double const electronTemperature = 0.)
         : manager{std::make_unique<SphereInnerBoundary<2>>(BOUNDARY_NAME, center, 4.0),
                   type,
                   scalarQtys,
                   vectorQtys,
                   adiabaticIndex,
+                  electronTemperature,
                   FixedStateValues{density, pressure},
                   safe}
     {
@@ -190,14 +192,14 @@ auto cellCenter(GridLayout const& layout, auto const& vec, Component c, MeshInde
 TEST(InnerBoundaryManager, createReturnsNullWithoutInnerBoundary)
 {
     PHARE::initializer::PHAREDict dict;
-    EXPECT_EQ(Manager::create(dict, {}, {}, adiabaticIndex), nullptr);
+    EXPECT_EQ(Manager::create(dict, {}, {}, adiabaticIndex, 0.), nullptr);
 }
 
 TEST(InnerBoundaryManager, fixedStateRequiresDensityAndPressure)
 {
     auto dict                         = sphereDict();
     dict["inner_boundary"]["density"] = 1.0;
-    EXPECT_THROW(Manager::create(dict, {}, {}, adiabaticIndex), std::runtime_error);
+    EXPECT_THROW(Manager::create(dict, {}, {}, adiabaticIndex, 0.), std::runtime_error);
 }
 
 TEST(InnerBoundaryManager, fixedDensityDoesNotNeedPressure)
@@ -205,7 +207,7 @@ TEST(InnerBoundaryManager, fixedDensityDoesNotNeedPressure)
     auto dict                                = sphereDict();
     dict["inner_boundary"]["condition_type"] = std::string{"fixed-density"};
     dict["inner_boundary"]["density"]        = 1.0;
-    EXPECT_NE(Manager::create(dict, {}, {}, adiabaticIndex), nullptr);
+    EXPECT_NE(Manager::create(dict, {}, {}, adiabaticIndex, 0.), nullptr);
 }
 
 TEST(InnerBoundaryManager, fixedDensityRejectsPressure)
@@ -214,7 +216,7 @@ TEST(InnerBoundaryManager, fixedDensityRejectsPressure)
     dict["inner_boundary"]["condition_type"] = std::string{"fixed-density"};
     dict["inner_boundary"]["density"]        = 1.0;
     dict["inner_boundary"]["pressure"]       = 1.0;
-    EXPECT_THROW(Manager::create(dict, {}, {}, adiabaticIndex), std::runtime_error);
+    EXPECT_THROW(Manager::create(dict, {}, {}, adiabaticIndex, 0.), std::runtime_error);
 }
 
 TEST(InnerBoundaryManager, fixedDensityNeedsMomentExchange)
@@ -223,7 +225,7 @@ TEST(InnerBoundaryManager, fixedDensityNeedsMomentExchange)
     dict["inner_boundary"]["condition_type"] = std::string{"fixed-density"};
     dict["inner_boundary"]["density"]        = 1.0;
     auto mgr = Manager::create(dict, {MHDQuantity::Scalar::rho, MHDQuantity::Scalar::Etot1},
-                               {MHDQuantity::Vector::rhoV}, adiabaticIndex);
+                               {MHDQuantity::Vector::rhoV}, adiabaticIndex, 0.);
     ASSERT_NE(mgr, nullptr);
     EXPECT_TRUE(mgr->needsMomentExchange());
 }
@@ -234,7 +236,7 @@ TEST(InnerBoundaryManager, fixedDensityExchangesOnlyEnergy)
     dict["inner_boundary"]["condition_type"] = std::string{"fixed-density"};
     dict["inner_boundary"]["density"]        = 1.0;
     auto mgr = Manager::create(dict, {MHDQuantity::Scalar::rho, MHDQuantity::Scalar::Etot1},
-                               {MHDQuantity::Vector::rhoV}, adiabaticIndex);
+                               {MHDQuantity::Vector::rhoV}, adiabaticIndex, 0.);
     ASSERT_NE(mgr, nullptr);
     EXPECT_TRUE(mgr->needsMomentExchange(MHDQuantity::Scalar::Etot1));
     EXPECT_FALSE(mgr->needsMomentExchange(MHDQuantity::Scalar::rho));
@@ -247,7 +249,7 @@ TEST(InnerBoundaryManager, fixedStateDoesNotNeedMomentExchange)
     dict["inner_boundary"]["density"]  = 1.0;
     dict["inner_boundary"]["pressure"] = 1.0;
     auto mgr = Manager::create(dict, {MHDQuantity::Scalar::rho, MHDQuantity::Scalar::Etot1},
-                               {MHDQuantity::Vector::rhoV}, adiabaticIndex);
+                               {MHDQuantity::Vector::rhoV}, adiabaticIndex, 0.);
     ASSERT_NE(mgr, nullptr);
     EXPECT_FALSE(mgr->needsMomentExchange());
 }
@@ -258,8 +260,9 @@ TEST(InnerBoundaryManager, fieldAlignedRegistersMomentumReflection)
     dict["inner_boundary"]["condition_type"] = std::string{"field-aligned"};
     dict["inner_boundary"]["density"]        = 1.0;
     dict["inner_boundary"]["pressure"]       = 1.0;
-    auto mgr = Manager::create(dict, {MHDQuantity::Scalar::rho, MHDQuantity::Scalar::Etot1},
-                               {MHDQuantity::Vector::rhoV, MHDQuantity::Vector::E}, adiabaticIndex);
+    auto mgr
+        = Manager::create(dict, {MHDQuantity::Scalar::rho, MHDQuantity::Scalar::Etot1},
+                          {MHDQuantity::Vector::rhoV, MHDQuantity::Vector::E}, adiabaticIndex, 0.);
     ASSERT_NE(mgr, nullptr);
     EXPECT_TRUE(mgr->needsMomentExchange());
     EXPECT_TRUE(mgr->needsMomentExchange(MHDQuantity::Vector::rhoV));
@@ -272,7 +275,7 @@ TEST(InnerBoundaryManager, fieldAlignedRequiresDensityAndPressure)
     auto dict                                = sphereDict();
     dict["inner_boundary"]["condition_type"] = std::string{"field-aligned"};
     dict["inner_boundary"]["density"]        = 1.0;
-    EXPECT_THROW(Manager::create(dict, {}, {}, adiabaticIndex), std::runtime_error);
+    EXPECT_THROW(Manager::create(dict, {}, {}, adiabaticIndex, 0.), std::runtime_error);
 }
 
 std::unique_ptr<Manager> unitSphereManager()
@@ -281,7 +284,7 @@ std::unique_ptr<Manager> unitSphereManager()
     dict["inner_boundary"]["radius"]   = 1.0;
     dict["inner_boundary"]["density"]  = 1.0;
     dict["inner_boundary"]["pressure"] = 1.0;
-    return Manager::create(dict, {}, {}, adiabaticIndex);
+    return Manager::create(dict, {}, {}, adiabaticIndex, 0.);
 }
 
 PHARE::initializer::PHAREDict dipoleDict(double coreRadius)
@@ -332,13 +335,13 @@ TEST(InnerBoundaryManager, electricFieldSelectsTheEBoundaryCondition)
     dict["inner_boundary"]["condition_type"] = std::string{"field-aligned"};
     dict["inner_boundary"]["density"]        = 1.0;
     dict["inner_boundary"]["pressure"]       = 1.0;
-    auto zero = Manager::create(dict, {}, {MHDQuantity::Vector::E}, adiabaticIndex);
+    auto zero = Manager::create(dict, {}, {MHDQuantity::Vector::E}, adiabaticIndex, 0.);
     ASSERT_NE(zero, nullptr);
     EXPECT_EQ(zero->vectorBCType(MHDQuantity::Vector::E),
               FieldInnerBoundaryConditionType::Dirichlet);
 
     dict["inner_boundary"]["electric_field"] = std::string{"antisymmetric"};
-    auto anti = Manager::create(dict, {}, {MHDQuantity::Vector::E}, adiabaticIndex);
+    auto anti = Manager::create(dict, {}, {MHDQuantity::Vector::E}, adiabaticIndex, 0.);
     ASSERT_NE(anti, nullptr);
     EXPECT_EQ(anti->vectorBCType(MHDQuantity::Vector::E),
               FieldInnerBoundaryConditionType::Antisymmetric);
@@ -350,7 +353,7 @@ TEST(InnerBoundaryManager, unknownElectricFieldThrows)
     dict["inner_boundary"]["density"]        = 1.0;
     dict["inner_boundary"]["pressure"]       = 1.0;
     dict["inner_boundary"]["electric_field"] = std::string{"bogus"};
-    EXPECT_THROW(Manager::create(dict, {}, {MHDQuantity::Vector::E}, adiabaticIndex),
+    EXPECT_THROW(Manager::create(dict, {}, {MHDQuantity::Vector::E}, adiabaticIndex, 0.),
                  std::runtime_error);
 }
 
@@ -361,7 +364,7 @@ TEST(InnerBoundaryManager, fieldAlignedAcceptsFluxTubeParallelVelocity)
     dict["inner_boundary"]["density"]           = 1.0;
     dict["inner_boundary"]["pressure"]          = 1.0;
     dict["inner_boundary"]["parallel_velocity"] = std::string{"flux-tube"};
-    auto mgr = Manager::create(dict, {}, {MHDQuantity::Vector::rhoV}, adiabaticIndex);
+    auto mgr = Manager::create(dict, {}, {MHDQuantity::Vector::rhoV}, adiabaticIndex, 0.);
     ASSERT_NE(mgr, nullptr);
     EXPECT_EQ(mgr->vectorBCType(MHDQuantity::Vector::rhoV),
               FieldInnerBoundaryConditionType::FieldAligned);
@@ -374,7 +377,7 @@ TEST(InnerBoundaryManager, fieldAlignedAcceptsZeroNormalParallelVelocity)
     dict["inner_boundary"]["density"]           = 1.0;
     dict["inner_boundary"]["pressure"]          = 1.0;
     dict["inner_boundary"]["parallel_velocity"] = std::string{"zero-normal"};
-    auto mgr = Manager::create(dict, {}, {MHDQuantity::Vector::rhoV}, adiabaticIndex);
+    auto mgr = Manager::create(dict, {}, {MHDQuantity::Vector::rhoV}, adiabaticIndex, 0.);
     ASSERT_NE(mgr, nullptr);
     EXPECT_EQ(mgr->vectorBCType(MHDQuantity::Vector::rhoV),
               FieldInnerBoundaryConditionType::FieldAligned);
@@ -389,7 +392,7 @@ TEST(InnerBoundaryManager, zeroNormalWithAntisymmetricElectricFieldThrows)
     dict["inner_boundary"]["parallel_velocity"] = std::string{"zero-normal"};
     dict["inner_boundary"]["electric_field"]    = std::string{"antisymmetric"};
     EXPECT_THROW(Manager::create(dict, {}, {MHDQuantity::Vector::rhoV, MHDQuantity::Vector::E},
-                                 adiabaticIndex),
+                                 adiabaticIndex, 0.),
                  std::runtime_error);
 }
 
@@ -400,7 +403,7 @@ TEST(InnerBoundaryManager, unknownParallelVelocityThrows)
     dict["inner_boundary"]["density"]           = 1.0;
     dict["inner_boundary"]["pressure"]          = 1.0;
     dict["inner_boundary"]["parallel_velocity"] = std::string{"bogus"};
-    EXPECT_THROW(Manager::create(dict, {}, {MHDQuantity::Vector::rhoV}, adiabaticIndex),
+    EXPECT_THROW(Manager::create(dict, {}, {MHDQuantity::Vector::rhoV}, adiabaticIndex, 0.),
                  std::runtime_error);
 }
 
@@ -410,7 +413,7 @@ TEST(InnerBoundaryManager, rejectsUnknownConditionType)
     dict["inner_boundary"]["condition_type"] = std::string{"reflective"};
     dict["inner_boundary"]["density"]        = 1.0;
     dict["inner_boundary"]["pressure"]       = 1.0;
-    EXPECT_THROW(Manager::create(dict, {}, {}, adiabaticIndex), std::runtime_error);
+    EXPECT_THROW(Manager::create(dict, {}, {}, adiabaticIndex, 0.), std::runtime_error);
 }
 
 TEST(InnerBoundaryManager, createReadsSafeStateB1)
@@ -425,7 +428,7 @@ TEST(InnerBoundaryManager, createReadsSafeStateB1)
     dict["inner_boundary"]["inactive_safe_state"]["pressure"] = 0.5;
 
     auto mgr = Manager::create(dict, {MHDQuantity::Scalar::rho, MHDQuantity::Scalar::Etot1},
-                               {MHDQuantity::Vector::B1}, adiabaticIndex);
+                               {MHDQuantity::Vector::B1}, adiabaticIndex, 0.);
     ASSERT_NE(mgr, nullptr);
 
     Box<int, 2> amr_box{{-10, -10}, {9, 9}};
@@ -461,7 +464,7 @@ TEST(InnerBoundaryManager, fixedStateGhostsHoldPrescribedState)
     constexpr double rho = 1.0, vx = 0.3, P = 0.5, b1y = 1.0;
     st.rho_s.fill(rho);
     st.P_s.fill(P);
-    st.Etot1_s.fill(eosPToEtot1(adiabaticIndex, rho, vx, 0., 0., 0., b1y, 0., P));
+    st.Etot1_s.fill(eosPToEtot1(adiabaticIndex, 0., rho, vx, 0., 0., 0., b1y, 0., P));
     fillVec(st.rhoV, {rho * vx, 0., 0.});
     fillVec(st.B1, {0., b1y, 0.});
 
@@ -481,8 +484,8 @@ TEST(InnerBoundaryManager, fixedStateGhostsHoldPrescribedState)
         auto const b1x_c = cellCenter(layout, st.B1, Component::X, idx);
         auto const b1y_c = cellCenter(layout, st.B1, Component::Y, idx);
         auto const b1z_c = cellCenter(layout, st.B1, Component::Z, idx);
-        auto const P_g   = eosEtot1ToP(adiabaticIndex, st.rho(idx), 0., 0., 0., b1x_c, b1y_c, b1z_c,
-                                       st.Etot1(idx));
+        auto const P_g   = eosEtot1ToP(adiabaticIndex, 0., st.rho(idx), 0., 0., 0., b1x_c, b1y_c,
+                                       b1z_c, st.Etot1(idx));
         EXPECT_NEAR(P_g, ManagerFixture::pressure, eps);
     }
 }
@@ -496,7 +499,7 @@ TEST(InnerBoundaryManager, fixedDensityGhostPressureMirrorsInterior)
     constexpr double rho = 1.0, vx = 0.3, P = 0.5, b1y = 1.0;
     st.rho_s.fill(rho);
     st.P_s.fill(P);
-    st.Etot1_s.fill(eosPToEtot1(adiabaticIndex, rho, vx, 0., 0., 0., b1y, 0., P));
+    st.Etot1_s.fill(eosPToEtot1(adiabaticIndex, 0., rho, vx, 0., 0., 0., b1y, 0., P));
     fillVec(st.rhoV, {rho * vx, 0., 0.});
     fillVec(st.B1, {0., b1y, 0.});
 
@@ -515,8 +518,8 @@ TEST(InnerBoundaryManager, fixedDensityGhostPressureMirrorsInterior)
         auto const b1x_c = cellCenter(layout, st.B1, Component::X, idx);
         auto const b1y_c = cellCenter(layout, st.B1, Component::Y, idx);
         auto const b1z_c = cellCenter(layout, st.B1, Component::Z, idx);
-        auto const P_g   = eosEtot1ToP(adiabaticIndex, st.rho(idx), 0., 0., 0., b1x_c, b1y_c, b1z_c,
-                                       st.Etot1(idx));
+        auto const P_g   = eosEtot1ToP(adiabaticIndex, 0., st.rho(idx), 0., 0., 0., b1x_c, b1y_c,
+                                       b1z_c, st.Etot1(idx));
         EXPECT_NEAR(P_g, P, 1e-10);
     }
     EXPECT_GT(checked, 0u);
@@ -537,7 +540,10 @@ struct EdgeSphereFixture
         fillVec(st.B1, {0., b1y, 0.});
     }
 
-    static double etot() { return eosPToEtot1(adiabaticIndex, rho, vx, 0., 0., 0., b1y, 0., P); }
+    static double etot()
+    {
+        return eosPToEtot1(adiabaticIndex, 0., rho, vx, 0., 0., 0., b1y, 0., P);
+    }
 
     auto& ghosts()
     {
@@ -661,6 +667,31 @@ TEST(InnerBoundaryManager, safeStateUsesB1)
     fix.manager.setSafeState(etot1.field, layout);
 
     double const expected  = 2.0 / (adiabaticIndex - 1.0) + 0.5 * 1.5 * 4.0 + 0.5 * 0.25;
+    auto const& cellStatus = fix.manager.getMeshData().cellStatusField();
+    ASSERT_GT(fix.count(etot1.field, ElemStatus::Inactive), 0u);
+    for (auto i = 0u; i < etot1.field.shape()[0]; ++i)
+        for (auto j = 0u; j < etot1.field.shape()[1]; ++j)
+            EXPECT_NEAR(etot1.field(i, j),
+                        cellStatus(i, j) == toDouble(ElemStatus::Inactive) ? expected : 9.0, eps);
+}
+
+TEST(InnerBoundaryManager, safeStateHasTheEnergyOfTheIsothermalElectrons)
+{
+    Manager::SafeStateValues safe;
+    safe.density    = 1.5;
+    safe.pressure   = 2.0;
+    safe.velocity   = {2.0, 0.0, 0.0};
+    safe.B1         = {0.5, 0.0, 0.0};
+    double const te = 0.4;
+    ManagerFixture fix{safe, InnerBoundaryConditionType::FixedState, {0.05, 0.05}, te};
+    auto const& layout = fix.layout;
+
+    StoredScalar etot1{"Etot1", MHDQuantity::Scalar::Etot1, layout};
+    etot1.fill(9.0);
+    fix.manager.setSafeState(etot1.field, layout);
+
+    double const expected
+        = 2.0 / (adiabaticIndex - 1.0) + 0.5 * 1.5 * 4.0 + 0.5 * 0.25 + te * 1.5 * std::log(1.5);
     auto const& cellStatus = fix.manager.getMeshData().cellStatusField();
     ASSERT_GT(fix.count(etot1.field, ElemStatus::Inactive), 0u);
     for (auto i = 0u; i < etot1.field.shape()[0]; ++i)

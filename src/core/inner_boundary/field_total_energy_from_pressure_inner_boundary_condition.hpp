@@ -36,9 +36,10 @@ public:
     static constexpr int late_priority = 10;
 
     FieldTotalEnergyFromPressureInnerBoundaryCondition(
-        std::unique_ptr<scalar_inner_bc_type> pressureBC, double gamma)
+        std::unique_ptr<scalar_inner_bc_type> pressureBC, double gamma, double te)
         : pressureBC_{std::move(pressureBC)}
         , gamma_{gamma}
+        , te_{te}
     {
     }
 
@@ -101,7 +102,7 @@ public:
                 auto const bz = GridLayoutT::template project<MHDQuantity::Scalar::Bz,
                                                               MHDQuantity::Scalar::rho>(B1z, idx);
 
-                P(idx) = eosEtot1ToP(gamma_, rho_m, vx, vy, vz, bx, by, bz, Etot1Field(idx));
+                P(idx) = eosEtot1ToP(gamma_, te_, rho_m, vx, vy, vz, bx, by, bz, Etot1Field(idx));
             });
 
             pressureBC_->apply(P, layout, boundaryMeshData, ctx);
@@ -133,7 +134,7 @@ public:
                 auto const bz = GridLayoutT::template project<MHDQuantity::Scalar::Bz,
                                                               MHDQuantity::Scalar::rho>(B1z, idx);
 
-                Etot1Field(idx) = eosPToEtot1(gamma_, rho_g, vx, vy, vz, bx, by, bz, P(idx));
+                Etot1Field(idx) = eosPToEtot1(gamma_, te_, rho_g, vx, vy, vz, bx, by, bz, P(idx));
             }
         }
     }
@@ -153,6 +154,7 @@ private:
 
     std::unique_ptr<scalar_inner_bc_type> pressureBC_;
     double gamma_;
+    double te_; // of isothermal electrons: P is then the ion pressure
 };
 
 template<typename ScalarOrTensorFieldT, typename GridLayoutT, typename PhysicalStateT>

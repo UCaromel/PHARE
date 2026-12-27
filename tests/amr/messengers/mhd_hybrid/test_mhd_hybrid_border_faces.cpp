@@ -181,7 +181,10 @@ double add(CoupledSimulator& sim, Ion const& ion)
 TEST(MHDHybridBorderFaces, ACrossingIsCountedOnTheSameFaceWhateverThePatches)
 {
     char const* testCase = std::getenv("PHARE_TEST_CASE");
-    bool const corner    = testCase and std::string{testCase} == "corner";
+    std::string const name{testCase ? testCase : "box"};
+    bool const corner    = name.starts_with("corner");
+    bool const electrons = name.ends_with("_electrons");
+    double const Te      = 0.01; // of the job
 
     for (int const largest : {32, 16, 8})
         for (auto const& ion : ionsOf(corner))
@@ -226,10 +229,10 @@ TEST(MHDHybridBorderFaces, ACrossingIsCountedOnTheSameFaceWhateverThePatches)
                                           (ion.end[1] - ion.start[1]) * dlFine / substep, 3.};
             double const sign = v[ion.face[0]] > 0 ? 1. : -1.;
             double const mass = sign * weight * dlFine / (4 * substep);
-            double onFace = 0, momentumOnFace = 0, others = 0;
+            double onFace = 0, momentumOnFace = 0, energyOnFace = 0, others = 0;
             strategy.forEachHandedFlux(level, [&](std::size_t const d, auto const& at,
                                                   double const m, auto const& momentum,
-                                                  double const /*energy*/) {
+                                                  double const energy) {
                 auto below = at;
                 below[d] -= 1;
                 if (inLevel(corner, at[0], at[1]) == inLevel(corner, below[0], below[1]))
@@ -238,6 +241,7 @@ TEST(MHDHybridBorderFaces, ACrossingIsCountedOnTheSameFaceWhateverThePatches)
                 {
                     onFace += m;
                     momentumOnFace += momentum[2];
+                    energyOnFace += energy;
                 }
                 else
                     others += std::abs(m);
@@ -246,6 +250,15 @@ TEST(MHDHybridBorderFaces, ACrossingIsCountedOnTheSameFaceWhateverThePatches)
             // not to round-off: the small B turns the ion
             EXPECT_NEAR(mpiSum(momentumOnFace), 3. * mass, 1e-4 * std::abs(mass)) << label;
             EXPECT_EQ(mpiSum(others), 0.) << label;
+
+            // with isothermal electrons apart, each unit of mass carries Te (ln(n) + 1) of theirs,
+            // n the density at the face, 1 but for the noise
+            if (electrons)
+            {
+                double const kinetic = 0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                double const energy  = mpiSum(energyOnFace) / mass - kinetic;
+                EXPECT_NEAR(energy, Te, 0.4 * Te) << label;
+            }
         }
 }
 

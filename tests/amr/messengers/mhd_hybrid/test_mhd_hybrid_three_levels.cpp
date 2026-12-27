@@ -705,8 +705,8 @@ TEST(MHDHybridThreeLevels, RecursionFramesMakeTheParticlesOfLevel1LevelGhostCell
 /*
  * The level ghosts of level 1 read coarse cells under level 1. One of them without a positive ion
  * pressure does not stop the fill by itself; when it makes that of a refined cell negative the
- * spawn stops, and names both. The coarse cell that holds the refined one stops the run if its
- * own ion pressure is not positive.
+ * spawn stops, and names both. A coarse cell whose own ion pressure is not positive stops the run
+ * where ions are made from it, whatever its neighbours, and only there.
  */
 TEST(MHDHybridLimiter, ASpawnThatStopsNamesTheCoarseCell)
 {
@@ -743,7 +743,16 @@ TEST(MHDHybridLimiter, ASpawnThatStopsNamesTheCoarseCell)
     EXPECT_EQ(messageWith({}), "");
 
     auto const parent = messageWith({{7, -1.}});
-    EXPECT_TRUE(has(parent, "MHD-hybrid refinement, coarse cell: level 0, cell (7,")) << parent;
+    EXPECT_TRUE(has(parent, "MHD-hybrid particle spawn: level 1, cell (15,")) << parent;
+    EXPECT_TRUE(has(parent, "in a coarse cell no ion can be made from, level 0, cell (7,"))
+        << parent;
+
+    // the slope of the cell 7 alone would make its fine cell 15 positive: -0.01 + 1.8 / 4
+    auto const steep = messageWith({{6, -6.}, {7, -0.91}});
+    EXPECT_TRUE(has(steep, "in a coarse cell no ion can be made from, level 0, cell (7,")) << steep;
+
+    // the level ghosts of the fields reach the cell 6, those of the ions do not
+    EXPECT_EQ(messageWith({{6, -1.}}), "");
 
     // the covered cell alone: the slope of its outer neighbour is limited to zero
     EXPECT_EQ(messageWith({{8, -5.}}), "");

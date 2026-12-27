@@ -17,7 +17,7 @@
 #include <vector>
 
 /*
- * What the hybrid level 1 hands back to the MHD level 0 (job_return_uniform.py), on a uniform
+ * What the hybrid level 1 hands back to the MHD level 0 (job_return_uniform.py.in), on a uniform
  * state, so that the particles of level 1 are a uniform drifting Maxwellian:
  * - the mass, momentum and energy fluxes of the moments at the faces of the level 1 border,
  *   term by term, are the MHD flux of the same fluid state, within the particle noise: no bias
@@ -45,7 +45,7 @@ using PHARE::core::Component;
 
 constexpr std::array components{Component::X, Component::Y, Component::Z};
 
-// the state of job_return_uniform.py
+// the state of job_return_uniform.py.in
 double const rho0 = 1.0;
 std::array<double, 3> const V0{0.3, -0.2, 0.25};
 std::array<double, 3> const B0{0.6, 0.4, -0.5};
@@ -57,6 +57,11 @@ double const n0  = rho0 / (fraction[0] * mass[0] + fraction[1] * mass[1]);
 double const ne0 = n0 * (fraction[0] * charge[0] + fraction[1] * charge[1]);
 double const Pe0 = ne0 * Te;
 double const Pi0 = P0 - Pe0;
+
+#ifndef PHARE_TEST_MHD_TE
+#define PHARE_TEST_MHD_TE 0. // the electrons are in the pressure of the MHD level
+#endif
+double const mhdTe = PHARE_TEST_MHD_TE;
 
 // level 1, in its AMR cells: the refinement of the level 0 box (8, 8) - (23, 23)
 int const lo = 16, hi = 47;
@@ -131,7 +136,8 @@ Terms referenceTerms(std::size_t const d, double const gamma)
     }
     f.energyKinetic          = 0.5 * rho0 * V2 * V0[d];
     f.energyIonEnthalpy      = gamma / (gamma - 1.) * Pi0 * V0[d];
-    f.energyElectronEnthalpy = gamma / (gamma - 1.) * Pe0 * V0[d];
+    f.energyElectronEnthalpy = mhdTe > 0 ? mhdTe * (std::log(rho0) + 1.) * rho0 * V0[d]
+                                         : gamma / (gamma - 1.) * Pe0 * V0[d];
     return termsOf(f, B2 * V0[d] - B0[d] * VB);
 }
 
@@ -139,9 +145,9 @@ Terms referenceTerms(std::size_t const d, double const gamma)
 template<auto direction>
 auto mhdFlux(double const gamma)
 {
-    PHARE::core::MHDEquations equations{gamma};
-    return equations.template compute<direction>(
-        PHARE::core::PerIndex<double>{rho0, {V0[0], V0[1], V0[2]}, {B0[0], B0[1], B0[2]}, P0});
+    PHARE::core::MHDEquations equations{gamma, mhdTe};
+    return equations.template compute<direction>(PHARE::core::PerIndex<double>{
+        rho0, {V0[0], V0[1], V0[2]}, {B0[0], B0[1], B0[2]}, mhdTe > 0 ? Pi0 : P0});
 }
 
 
@@ -183,7 +189,8 @@ std::vector<Sample> borderSamples(CoupledSimulator& sim)
                                   constexpr std::size_t d = direction;
                                   if (face[d] != lo and face[d] != hi + 1)
                                       return;
-                                  auto const f = PHARE::core::fluidFluxFromMoments<d>(point, g);
+                                  auto const f
+                                      = PHARE::core::fluidFluxFromMoments<d>(point, g, mhdTe);
                                   Sample s{d, face[d] == lo ? 0 : 1, face[1 - d],
                                            termsOf(f, PHARE::core::poyntingFlux<d>(E, B))};
                                   samples[{static_cast<int>(d), face[0], face[1]}] = s;
@@ -465,9 +472,9 @@ TEST(MHDHybridFluxes, CoveredCellsTakeTheCoarsenedMomentsAndTheRoundTripGivesBac
             double const traceM = m[5] + m[8] + m[10];
             double const G2     = m[2] * m[2] + m[3] * m[3] + m[4] * m[4];
             double const Pi     = (traceM - G2 / m[0]) / 3.;
-            double const Etot1
-                = PHARE::core::eosPToEtot1(gamma, m[0], m[2] / m[0], m[3] / m[0], m[4] / m[0],
-                                           state.B1[0], state.B1[1], state.B1[2], Pi + Te * m[1]);
+            double const Etot1  = PHARE::core::eosPToEtot1(
+                gamma, mhdTe, m[0], m[2] / m[0], m[3] / m[0], m[4] / m[0], state.B1[0], state.B1[1],
+                state.B1[2], mhdTe > 0 ? Pi : Pi + Te * m[1]);
             maxRelative = std::max(maxRelative, relative(state.Etot1, Etot1));
 
             // the round trip

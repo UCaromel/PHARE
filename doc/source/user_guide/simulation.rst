@@ -372,7 +372,7 @@ AMR is explained on :doc:`/user_guide/amr`. Here are only the options.
    * - ``refinement_limiter``
      - Slope limiter of that operator: ``"none"`` or ``"mc_gate"`` (see
        :doc:`amr`).
-     - ``"none"``
+     - ``"none"``; ``"mc_gate"`` in a run with both models
    * - ``refinement_limiter_param``
      - Parameter of the limiter (``"mc_gate"`` only).
      - 0.06 for ``"mc_gate"``

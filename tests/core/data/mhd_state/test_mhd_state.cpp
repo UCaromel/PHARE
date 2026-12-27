@@ -38,7 +38,8 @@ PHAREDict getDict()
 
     dict["pressure"]["initializer"] = static_cast<initfunc>(pressure);
 
-    dict["to_conservative_init"]["heat_capacity_ratio"] = 5. / 3.;
+    dict["to_conservative_init"]["heat_capacity_ratio"]  = 5. / 3.;
+    dict["to_conservative_init"]["electron_temperature"] = 0.;
 
     return dict;
 }
@@ -107,12 +108,12 @@ TEST(MHDConversion, convertsReducedAndTotalEnergy)
     auto constexpr b0z   = 0.75;
     auto constexpr p     = 2.0;
 
-    auto reducedEnergy     = eosPToEtot1(gamma, rho, vx, vy, vz, b1x, b1y, b1z, p);
+    auto reducedEnergy     = eosPToEtot1(gamma, 0.0, rho, vx, vy, vz, b1x, b1y, b1z, p);
     auto totalEnergy       = etot1ToEtot(reducedEnergy, b1x, b1y, b1z, b0x, b0y, b0z);
     auto reducedEnergyBack = etotToEtot1(totalEnergy, b1x, b1y, b1z, b0x, b0y, b0z);
-    auto pressureBack      = eosEtot1ToP(gamma, rho, vx, vy, vz, b1x, b1y, b1z, reducedEnergyBack);
+    auto pressureBack = eosEtot1ToP(gamma, 0.0, rho, vx, vy, vz, b1x, b1y, b1z, reducedEnergyBack);
     auto const& [bx, by, bz] = totalMagneticComponents(b1x, b1y, b1z, b0x, b0y, b0z);
-    auto totalEnergyDirect   = eosPToEtot(gamma, rho, vx, vy, vz, bx, by, bz, p);
+    auto totalEnergyDirect   = eosPToEtot(gamma, 0.0, rho, vx, vy, vz, bx, by, bz, p);
 
     EXPECT_DOUBLE_EQ(reducedEnergyBack, reducedEnergy);
     EXPECT_DOUBLE_EQ(pressureBack, p);

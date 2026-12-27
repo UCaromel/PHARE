@@ -1,6 +1,7 @@
 #ifndef PHARE_CORE_NUMERICS_MHD_CONVERSION_HPP
 #define PHARE_CORE_NUMERICS_MHD_CONVERSION_HPP
 
+#include <cmath>
 #include <tuple>
 
 namespace PHARE::core
@@ -34,32 +35,52 @@ inline auto etotToEtot1(auto const& etot, auto const& b1x, auto const& b1y, auto
     return etot - magneticEnergy(b0x, b0y, b0z) - (b0x * b1x + b0y * b1y + b0z * b1z);
 }
 
-inline auto eosPToEtot(double const gamma, auto const& rho, auto const& vx, auto const& vy,
-                       auto const& vz, auto const& bx, auto const& by, auto const& bz,
-                       auto const& p)
+// Isothermal electrons of temperature te: pressure te rho, internal energy te rho ln(rho). Below,
+// p is then the ion pressure. With te = 0 (no electron energy apart), p is the whole pressure and
+// the expressions are those without electrons.
+inline double isothermalElectronEnergy(double const te, auto const& rho)
 {
-    return p / (gamma - 1.0) + kineticEnergy(rho, vx, vy, vz) + magneticEnergy(bx, by, bz);
+    return te > 0 ? te * rho * std::log(rho) : 0.0;
 }
 
-inline auto eosEtotToP(double const gamma, auto const& rho, auto const& vx, auto const& vy,
-                       auto const& vz, auto const& bx, auto const& by, auto const& bz,
-                       auto const& etot)
+// d(te rho ln(rho)) / d rho, also (energy + pressure) / rho: the electron energy a unit of mass
+// carries
+inline double isothermalElectronEnthalpy(double const te, auto const& rho)
 {
-    return (gamma - 1.0) * (etot - kineticEnergy(rho, vx, vy, vz) - magneticEnergy(bx, by, bz));
+    return te > 0 ? te * (std::log(rho) + 1.0) : 0.0;
 }
 
-inline auto eosPToEtot1(double const gamma, auto const& rho, auto const& vx, auto const& vy,
-                        auto const& vz, auto const& b1x, auto const& b1y, auto const& b1z,
-                        auto const& p)
+inline auto eosPToEtot(double const gamma, double const te, auto const& rho, auto const& vx,
+                       auto const& vy, auto const& vz, auto const& bx, auto const& by,
+                       auto const& bz, auto const& p)
 {
-    return p / (gamma - 1.0) + kineticEnergy(rho, vx, vy, vz) + magneticEnergy(b1x, b1y, b1z);
+    auto const etot
+        = p / (gamma - 1.0) + kineticEnergy(rho, vx, vy, vz) + magneticEnergy(bx, by, bz);
+    return te > 0 ? etot + isothermalElectronEnergy(te, rho) : etot;
 }
 
-inline auto eosEtot1ToP(double const gamma, auto const& rho, auto const& vx, auto const& vy,
-                        auto const& vz, auto const& b1x, auto const& b1y, auto const& b1z,
-                        auto const& etot1)
+inline auto eosEtotToP(double const gamma, double const te, auto const& rho, auto const& vx,
+                       auto const& vy, auto const& vz, auto const& bx, auto const& by,
+                       auto const& bz, auto const& etot)
 {
-    return (gamma - 1.0) * (etot1 - kineticEnergy(rho, vx, vy, vz) - magneticEnergy(b1x, b1y, b1z));
+    auto const p
+        = (gamma - 1.0) * (etot - kineticEnergy(rho, vx, vy, vz) - magneticEnergy(bx, by, bz));
+    return te > 0 ? p - (gamma - 1.0) * te * rho * std::log(rho) : p;
+}
+
+// the same with the evolved field B1 only
+inline auto eosPToEtot1(double const gamma, double const te, auto const& rho, auto const& vx,
+                        auto const& vy, auto const& vz, auto const& b1x, auto const& b1y,
+                        auto const& b1z, auto const& p)
+{
+    return eosPToEtot(gamma, te, rho, vx, vy, vz, b1x, b1y, b1z, p);
+}
+
+inline auto eosEtot1ToP(double const gamma, double const te, auto const& rho, auto const& vx,
+                        auto const& vy, auto const& vz, auto const& b1x, auto const& b1y,
+                        auto const& b1z, auto const& etot1)
+{
+    return eosEtotToP(gamma, te, rho, vx, vy, vz, b1x, b1y, b1z, etot1);
 }
 
 } // namespace PHARE::core

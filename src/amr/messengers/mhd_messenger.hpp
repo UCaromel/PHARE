@@ -449,9 +449,9 @@ namespace amr
             if (mhdModel.positivityFloors.any())
                 for (auto& patch : resourcesManager_->enumerate(coarseLevel, mhdModel.state))
                     core::ToPrimitiveConverter<GridLayoutT>{layoutFromPatch<GridLayoutT>(*patch)}(
-                        mhdModel.gamma_, mhdModel.state.rho, mhdModel.state.rhoV,
-                        mhdModel.state.B1, mhdModel.state.Etot1, mhdModel.state.V,
-                        mhdModel.state.P, mhdModel.positivityFloors);
+                        mhdModel.gamma_, mhdModel.te_, mhdModel.state.rho, mhdModel.state.rhoV,
+                        mhdModel.state.B1, mhdModel.state.Etot1, mhdModel.state.V, mhdModel.state.P,
+                        mhdModel.positivityFloors);
 
             if (average)
                 fillStateGhosts(mhdModel.state, coarseLevel, time);
@@ -796,8 +796,8 @@ namespace amr
 
             return std::make_shared<
                 TotalEnergyRefineOperator<GridLayoutT, GridT, VectorFieldDataT>>(
-                makeTotalEnergyRefineKernel<GridLayoutT, GridT>(refinementConfig_.order,
-                                                                refinementConfig_.limiter),
+                makeTotalEnergyRefineKernel<GridLayoutT, GridT>(
+                    refinementConfig_.order, refinementConfig_.limiter, refinementConfig_.te),
                 *rhoId, *rhoVId);
         }
 

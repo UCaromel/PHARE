@@ -66,6 +66,7 @@ private:
     double const gamma_; // adiabatic index
     double const eta_;   // resistivity
     bool const isHall_;
+    double const te_; // isothermal electron temperature
 
 public:
     SolverMHD(PHARE::initializer::PHAREDict const& dict)
@@ -96,6 +97,7 @@ public:
         , gamma_{dict["to_primitive"]["heat_capacity_ratio"].template to<double>()}
         , eta_{dict["constrained_transport"]["resistivity"].template to<double>()}
         , isHall_{cppdict::get_value(dict, "fv_method/hall", false)}
+        , te_{dict["to_primitive"]["electron_temperature"].template to<double>()}
     {
     }
 
@@ -166,7 +168,8 @@ private:
         auto const bz = b1z
                         + GridLayout::template project<Scalar::Bz, Scalar::rho>(
                             B0(core::Component::Z), index);
-        auto const P = core::eosEtot1ToP(gamma_, r, vx, vy, vz, b1x, b1y, b1z, state.Etot1(index));
+        auto const P
+            = core::eosEtot1ToP(gamma_, te_, r, vx, vy, vz, b1x, b1y, b1z, state.Etot1(index));
 
         core::Point<std::uint32_t, dimension> local;
         for (std::size_t d = 0; d < dimension; ++d)
@@ -484,49 +487,59 @@ double SolverMHD<MHDModel, AMR_Types, TimeIntegratorStrategy>::computeStableDt(
                 double const *pr = at(rho), *pvx = at(rhoVx), *pvy = at(rhoVy), *pvz = at(rhoVz),
                              *pE = at(Etot1);
 
-                PHARE_VECTORIZE_IVDEP
-                for (std::uint32_t k = 0; k < n; ++k)
-                {
-                    auto const r  = floored(pr[k], floors.density);
-                    auto const vx = pvx[k] / r;
-                    auto const vy = pvy[k] / r;
-                    auto const vz = pvz[k] / r;
+                auto const wave_speeds = [&](double const te) PHARE_LAMBDA_ALWAYS_INLINE {
+                    PHARE_VECTORIZE_IVDEP
+                    for (std::uint32_t k = 0; k < n; ++k)
+                    {
+                        auto const r  = floored(pr[k], floors.density);
+                        auto const vx = pvx[k] / r;
+                        auto const vy = pvy[k] / r;
+                        auto const vz = pvz[k] / r;
 
-                    auto const b1x = b1xc(k);
-                    auto const b1y = b1yc(k);
-                    auto const b1z = b1zc(k);
+                        auto const b1x = b1xc(k);
+                        auto const b1y = b1yc(k);
+                        auto const b1z = b1zc(k);
 
-                    auto const bx = b1x + b0xc(k);
-                    auto const by = b1y + b0yc(k);
-                    auto const bz = b1z + b0zc(k);
+                        auto const bx = b1x + b0xc(k);
+                        auto const by = b1y + b0yc(k);
+                        auto const bz = b1z + b0zc(k);
 
-                    auto const P
-                        = floored(core::eosEtot1ToP(gamma_, r, vx, vy, vz, b1x, b1y, b1z, pE[k]),
-                                  floors.pressure);
-                    auto const BdotB = bx * bx + by * by + bz * bz;
+                        auto const P = floored(
+                            core::eosEtot1ToP(gamma_, te, r, vx, vy, vz, b1x, b1y, b1z, pE[k]),
+                            floors.pressure);
+                        auto const BdotB = bx * bx + by * by + bz * bz;
 
-                    std::array<double, 3> const v{vx, vy, vz};
-                    std::array<double, 3> const b{bx, by, bz};
+                        std::array<double, 3> const v{vx, vy, vz};
+                        std::array<double, 3> const b{bx, by, bz};
 
-                    // sum_d (|v_d| + c_fast_d + v_w_d - v_A) / dx_d over simulated directions
-                    auto const waveRate = [&](std::size_t d) PHARE_LAMBDA_ALWAYS_INLINE {
-                        auto const cfast
-                            = core::compute_fast_magnetosonic_(gamma_, r, b[d], BdotB, P);
-                        // Hall whistler
-                        auto const cw = isHall_
-                                            ? core::compute_whistler_(1.0 / meshSize[d], r, BdotB)
-                                                  - std::sqrt(BdotB / r)
-                                            : 0.0;
-                        return (std::abs(v[d]) + cfast + cw) / meshSize[d];
-                    };
-                    double invDtWave = 0;
-                    [&]<std::size_t... d>(std::index_sequence<d...>) PHARE_LAMBDA_ALWAYS_INLINE {
-                        ((invDtWave += waveRate(d)), ...);
-                    }(std::make_index_sequence<dimension>{});
-                    inv[k] = ((P >= 0) & (r > 0)) ? invDtWave
-                                                  : std::numeric_limits<double>::quiet_NaN();
-                    dtl[k] = wave / invDtWave;
-                }
+                        // sum_d (|v_d| + c_fast_d + v_w_d - v_A) / dx_d over simulated directions
+                        auto const waveRate = [&](std::size_t d) PHARE_LAMBDA_ALWAYS_INLINE {
+                            auto const cfast
+                                = core::compute_fast_magnetosonic_(gamma_, te, r, b[d], BdotB, P);
+                            // Hall whistler
+                            auto const cw
+                                = isHall_ ? core::compute_whistler_(1.0 / meshSize[d], r, BdotB)
+                                                - std::sqrt(BdotB / r)
+                                          : 0.0;
+                            return (std::abs(v[d]) + cfast + cw) / meshSize[d];
+                        };
+                        double invDtWave = 0;
+                        [&]<std::size_t... d>(std::index_sequence<d...>)
+                            PHARE_LAMBDA_ALWAYS_INLINE {
+                                ((invDtWave += waveRate(d)), ...);
+                            }(std::make_index_sequence<dimension>{});
+                        inv[k] = ((gamma_ * P + te * r >= 0) & (r > 0))
+                                     ? invDtWave
+                                     : std::numeric_limits<double>::quiet_NaN();
+                        dtl[k] = wave / invDtWave;
+                    }
+                };
+                // as the face loop of the fluxes: without electrons no logarithm, and it vectorises
+                if (te_ > 0)
+                    wave_speeds(te_);
+                else
+                    wave_speeds(0.);
+
                 auto const evolved = evolvedAt(first);
                 for (std::uint32_t k = 0; k < n; ++k)
                 {

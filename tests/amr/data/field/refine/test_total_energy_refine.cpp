@@ -144,13 +144,15 @@ struct CoarseState
 
     double q(Point_t<dim> const& I) const { return E(I) - kinetic(rho(I), mx(I), my(I), mz(I)); }
 
+    double te = 0.; //!< of the isothermal electrons E carries
+
     // the total-energy kernel of `limiter` on `region` into `fine`; the coarse grid's AMR box
     // starts at `origin` (the fine grid's at 2 origin), `region` is in AMR fine indices
     void totalEnergy(RefinementLimiter const& limiter, IBox<dim> const& region, Grid_t<dim>& fine,
                      int origin = 0) const
     {
         auto const kernel = makeTotalEnergyRefineKernel<GridLayout_t<dim>, Grid_t<dim>>(
-            FieldRefinementOrder::Linear, limiter);
+            FieldRefinementOrder::Linear, limiter, te);
         kernel->refineBox(rho,
                           std::array<Grid_t<dim> const*, 3>{std::addressof(mx), std::addressof(my),
                                                             std::addressof(mz)},
@@ -287,6 +289,47 @@ TYPED_TEST(TotalEnergyRefinerDim, uniformFlowChildrenFollowQ)
         worst        = maxKeepingNaN(worst, std::abs((fine(fp) - s.E(I)) - (qF(fp) - s.q(I))));
     });
     EXPECT_LE(worst, 1e-13 * scale) << "dim " << dim;
+}
+
+
+
+// isothermal electrons, plasma at rest, uniform ion pressure, any density: the ion internal energy
+// of the children is that of the coarse cell but for F(<rho>) - <F(rho)>, F = te rho ln(rho), the
+// same in all the children of a cell, and Etot is conserved
+TYPED_TEST(TotalEnergyRefinerDim, theElectronEnergyFollowsTheDensity)
+{
+    constexpr std::size_t dim = TypeParam::value;
+    double const u            = 1.5; // ion internal energy
+    auto const F              = [](double const rho) { return 0.2 * rho * std::log(rho); };
+    CoarseState<dim> s;
+    s.te = 0.2;
+    std::mt19937 gen{41 + dim};
+    std::uniform_real_distribution<double> exponent{-1., 1.};
+    for_each_point(cube<dim>(0, nCoarse<dim> - 1), [&](auto const& p) {
+        s.rho(p) = std::pow(10., exponent(gen));
+        s.mx(p) = s.my(p) = s.mz(p) = 0.;
+        s.E(p)                      = u + F(s.rho(p));
+    });
+    auto const region = interiorFineRegion<dim>();
+    auto fine         = fineGrid<dim>();
+    s.totalEnergy(region, fine);
+    auto const rhoF = sweepRefine<dim>([&](Point_t<dim> const& I) { return s.rho(I); }, region);
+
+    double worst = 0.;
+    for_each_point(coarsen(region), [&](auto const& anchor) {
+        Point_t<dim> const I{anchor};
+        double meanF = 0., meanE = 0.;
+        for_each_point(childrenOf<dim>(I), [&](auto const& f) {
+            meanF += F(rhoF(Point_t<dim>{f})) / (1 << dim);
+            meanE += fine(f) / (1 << dim);
+        });
+        worst = maxKeepingNaN(worst, std::abs(meanE - s.E(I)));
+        for_each_point(childrenOf<dim>(I), [&](auto const& f) {
+            double const uChild = fine(f) - F(rhoF(Point_t<dim>{f}));
+            worst = maxKeepingNaN(worst, std::abs(uChild - (u + F(s.rho(I)) - meanF)));
+        });
+    });
+    EXPECT_LE(worst, 1e-13) << "dim " << dim;
 }
 
 

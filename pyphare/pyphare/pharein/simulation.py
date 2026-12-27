@@ -725,15 +725,27 @@ def check_mhd_constants(**kwargs):
     gamma = kwargs.get("gamma", 5.0 / 3.0)
     eta = kwargs.get("eta", 0.0)
     nu = kwargs.get("nu", 0.0)
+    Te = kwargs.get("Te", 0.0)
 
     if not isinstance(gamma, (int, float)) or gamma <= 1:
         raise ValueError(f"'gamma' must be a scalar greater than 1, got {gamma!r}")
+    if not isinstance(Te, (int, float)) or not np.isfinite(Te) or Te < 0:
+        raise ValueError(
+            f"'Te' (isothermal electron temperature) must be a finite scalar >= 0, got {Te!r}"
+        )
 
-    return float(gamma), eta, nu
+    return float(gamma), eta, nu, float(Te)
 
 
 def check_mhd_terms(**kwargs):
     hall = kwargs.get("hall", False)
+    Te = kwargs.get("Te", 0.0)
+
+    if Te > 0 and not hall:
+        raise ValueError(
+            "'Te' > 0 (isothermal electron pressure) is a Hall-order term: "
+            "it requires hall=True"
+        )
 
     return hall
 
@@ -965,11 +977,14 @@ refinement_limiters = ("none", "mc_gate")
 def check_refinement_limiter(**kwargs):
     """Selects the slope limiter of the field refinement (prolongation).
 
-    "none" (default) is the unlimited linear refinement. "mc_gate" keeps the unlimited
-    slope while the refined values stay within a fraction (refinement_limiter_param) of
-    the coarse value, and takes the monotonized-central slope otherwise.
+    "none" is the unlimited linear refinement. "mc_gate" keeps the unlimited slope while
+    the refined values stay within a fraction (refinement_limiter_param) of the coarse
+    value, and takes the monotonized-central slope otherwise. The default is "none", but
+    "mc_gate" in a run with both models: refined without a limiter, a strong shock leaves
+    cells of negative ion pressure, which no ion can be made from.
     """
-    limiter = kwargs.get("refinement_limiter", "none")
+    default = "mc_gate" if is_coupled(kwargs["model_options"]) else "none"
+    limiter = kwargs.get("refinement_limiter", default)
     if not isinstance(limiter, str) or limiter not in refinement_limiters:
         raise ValueError(
             f"Error: unknown refinement limiter: {limiter} ({', '.join(refinement_limiters)})"
@@ -1056,6 +1071,7 @@ def checker(func):
             "hall",
             "density_floor",
             "hall_limiter",
+            "Te",
             "reconstruction",
             "limiter",
             "riemann",
@@ -1183,10 +1199,11 @@ def checker(func):
 
         kwargs["max_mhd_level"] = check_max_mhd_level(**kwargs)
 
-        gamma, eta, nu = check_mhd_constants(**kwargs)
+        gamma, eta, nu, Te = check_mhd_constants(**kwargs)
         kwargs["gamma"] = gamma
         kwargs["eta"] = eta
         kwargs["nu"] = nu
+        kwargs["Te"] = Te
 
         hall = check_mhd_terms(**kwargs)
         kwargs["hall"] = hall
@@ -1472,10 +1489,10 @@ class Simulation:
         * **smallest_patch_size** (``int`` or ``tuple``), minimum number of cells in a patch in each direction
           This parameter cannot be smaller than the number of field ghost nodes
         * **largest_patch_size** (``int`` or ``tuple``), maximum size of a patch in each direction
-        * **refinement_limiter** (``str``), {"none" (default), "mc_gate"}, slope limiter of the field
-          refinement (prolongation) onto new, regridded and ghost fine cells. "none" is the unlimited linear
-          refinement. In an MHD run it applies to the density, momentum, total energy and magnetic field; in a
-          hybrid run to the magnetic field only. In a run with both models, the MHD state the first hybrid level
+        * **refinement_limiter** (``str``), {"none", "mc_gate"}, slope limiter of the field refinement
+          (prolongation) onto new, regridded and ghost fine cells. The default is "none", but "mc_gate" in a
+          run with both models. "none" is the unlimited linear refinement. In an MHD run it applies to the
+          density, momentum, total energy and magnetic field; in a hybrid run to the magnetic field only. In a run with both models, the MHD state the first hybrid level
           is made from takes it on the density, momentum, magnetic field and ion pressure P - Pe.
         * **refinement_limiter_param** (``float``), default=None, parameter of `refinement_limiter`, accepted by
           "mc_gate" only: the relative variation (default 0.06) below which the slope is left unlimited.
@@ -1545,6 +1562,7 @@ class Simulation:
         * **density_floor** (``float``), default: no floor, density below which the Hall term divides by this value instead of the local density. Must be > 0. Needs `hall=True`. In a run with both models, give it to :class:`~pyphare.pharein.ElectronModel`.
         * **hall_limiter** (``bool``), default=False. If True, the density that divides J x B in the Hall term is at least 4 dt B/dx^2, dx being the smallest cell size and B the local total magnetic field: the whistler waves are then slow enough for the time step, which must be constant. Needs `hall=True`. In a run with both models, give it to :class:`~pyphare.pharein.ElectronModel`.
         * **coupled_boundary_flux** (``str``), default="crossings", with both models, what the ion part of the mass, momentum and energy fluxes the first hybrid level hands back to the last MHD level is built from on its border: "crossings" (mass, ion momentum and ion energy carried by the particles crossing the border), "crossings_mass" (the mass flux from the crossing particles, momentum and energy from the moments) or "moments" (the deposited ion moments).
+        * **Te** (``float``), default=0.0, isothermal electron temperature (electron pressure Pe = Te * n; 0 = cold electrons). A value > 0 requires hall=True. The MHD pressure is then that of the ions, and so are `pressure_floor` and the pressure of an `inner_boundary`. In a run with both models: 0, or the `Te` of the :class:`~pyphare.pharein.ElectronModel`.
         * **reconstruction** (``str``), spatial reconstruction scheme used by the MHD finite-volume solver (e.g. "WENOZ").
         * **limiter** (``str``), slope limiter used with the reconstruction scheme (e.g. "None").
         * **riemann** (``str``), Riemann solver used at cell interfaces (e.g. "Rusanov").

@@ -2,18 +2,22 @@
 #
 # MHD on level 0, hybrid on level 1, a plasma at rest, so cold and in so small a B that none of
 # its ions crosses the border of level 1: the ions test_mhd_hybrid_border_faces.cpp adds, light
-# enough for the energy they take from a cell of level 0, are the only ones to do so. PHARE_TEST_CASE: "box", level 1 is a square; "corner", it has the shape of
-# an L.
+# enough for the energy they take from a cell of level 0, are the only ones to do so.
+# PHARE_TEST_CASE: "box", level 1 is a square; "corner", it has the shape of an L; the same with
+# "_electrons", isothermal electrons apart in the energy of the MHD level.
 
 import os
 
 import pyphare.pharein as ph
 from pyphare.core.box import Box
 
+case, _, electrons = os.environ.get("PHARE_TEST_CASE", "box").partition("_")
+Te = 0.01 if electrons else 0.0
+
 boxes = {
     "box": {"B0": Box((8, 8), (23, 23))},
     "corner": {"B0": Box((8, 8), (23, 15)), "B1": Box((8, 16), (15, 23))},
-}[os.environ.get("PHARE_TEST_CASE", "box")]
+}[case]
 
 ph.Simulation(
     time_step=0.005,
@@ -32,6 +36,7 @@ ph.Simulation(
     mhd_timestepper="TVDRK3",
     hall=True,
     refinement_limiter="mc_gate",
+    Te=Te,
 )
 
 ph.MHDModel(
@@ -50,4 +55,4 @@ ph.MHDModel(
         "init": {"seed": 2026},
     },
 )
-ph.ElectronModel(closure="isothermal", Te=0.0)
+ph.ElectronModel(closure="isothermal", Te=Te)

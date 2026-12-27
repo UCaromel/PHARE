@@ -68,10 +68,12 @@ auto getGrow(int const nghosts)
 struct GodunovInfo
 {
     double const gamma;
+    double const te; // isothermal electron temperature
 
     GodunovInfo static FROM(initializer::PHAREDict const& dict)
     {
-        return {dict["heat_capacity_ratio"].template to<double>()};
+        return {dict["heat_capacity_ratio"].template to<double>(),
+                dict["electron_temperature"].template to<double>()};
     }
 };
 
@@ -101,6 +103,7 @@ public:
     explicit Godunov(GodunovInfo const& info, GridLayout const& layout)
         : layout_{layout}
         , gamma_{info.gamma}
+        , te_{info.te}
     {
     }
 
@@ -192,8 +195,7 @@ private:
             auto const centering  = layout_.centering(faceField.physicalQuantity());
             auto const ct         = ct_state.template face<direction>();
 
-            double const g = gamma_;
-            Equations const equations{g};
+            Equations const equations{gamma_, te_};
 
             for (auto const& elem : meshData.getDegradedElemsFromCentering(centering))
             {
@@ -236,7 +238,7 @@ private:
                 auto const fL = equations.template compute<direction>(uL);
                 auto const fR = equations.template compute<direction>(uR);
 
-                RiemannSolver_t riemann{g};
+                RiemannSolver_t riemann{gamma_, te_};
                 auto const F = riemann.template solve<direction>(uL, uR, fL, fR);
 
                 auto face   = fluxes.template get_dir<direction>(idx);
@@ -423,7 +425,6 @@ private:
             double* dRp = &ct.dR(f0);
 
             double const g = gamma_;
-            Equations const equations{g};
 
             auto b0_at = [&](int k) PHARE_LAMBDA_ALWAYS_INLINE -> PerIndexVector<double> {
                 auto const u = static_cast<std::uint32_t>(k);
@@ -478,23 +479,33 @@ private:
                     dRp[k] = riemann.uct_coefs[3];
             };
 
-            PHARE_VECTORIZE_IVDEP
-            for (int k = 0; k < nf; ++k)
-            {
-                RiemannSolver_t riemann{g};
-                auto const B0 = b0_at(k);
-                auto uL       = state_at(up, k, B0);
-                auto uR       = state_at(lw, k, B0);
+            auto const solve_faces = [&](double const te) PHARE_LAMBDA_ALWAYS_INLINE {
+                Equations const equations{g, te};
 
-                positive_or_first_order(uL.rho, uR.rho, rhoCL[k], rhoCR[k]);
-                positive_or_first_order(uL.P, uR.P, pCL[k], pCR[k]);
+                PHARE_VECTORIZE_IVDEP
+                for (int k = 0; k < nf; ++k)
+                {
+                    RiemannSolver_t riemann{g, te};
+                    auto const B0 = b0_at(k);
+                    auto uL       = state_at(up, k, B0);
+                    auto uR       = state_at(lw, k, B0);
 
-                auto const fL = equations.template compute<direction>(uL);
-                auto const fR = equations.template compute<direction>(uR);
+                    positive_or_first_order(uL.rho, uR.rho, rhoCL[k], rhoCR[k]);
+                    positive_or_first_order(uL.P, uR.P, pCL[k], pCR[k]);
 
-                auto const F = riemann.template solve<direction>(uL, uR, fL, fR);
-                store(k, riemann, F);
-            }
+                    auto const fL = equations.template compute<direction>(uL);
+                    auto const fR = equations.template compute<direction>(uR);
+
+                    auto const F = riemann.template solve<direction>(uL, uR, fL, fR);
+                    store(k, riemann, F);
+                }
+            };
+            // the logarithm of the isothermal electron energy keeps a loop from vectorising: the
+            // loop without electrons is compiled apart
+            if (te_ > 0)
+                solve_faces(te_);
+            else
+                solve_faces(0.);
         };
 
         if constexpr (d == dimension - 1)
@@ -560,6 +571,7 @@ private:
 
     GridLayout layout_;
     double const gamma_;
+    double const te_; // isothermal electron temperature
 };
 
 } // namespace PHARE::core

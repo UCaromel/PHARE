@@ -56,6 +56,7 @@ public:
     std::shared_ptr<resources_manager_type> resourcesManager;
     std::shared_ptr<boundary_manager_type> boundaryManager;
     double gamma_; //!< heat capacity ratio
+    double te_;    //!< isothermal electron temperature
     std::shared_ptr<inner_boundary_manager_type> innerBoundaryManager; //!< null without a body
     core::PositivityFloors positivityFloors;
 
@@ -110,6 +111,7 @@ public:
         , externalFieldManager{model_name, dict}
         , resourcesManager{_resourcesManager}
         , gamma_{dict["mhd_state"]["to_conservative_init"]["heat_capacity_ratio"]}
+        , te_{dict["mhd_state"]["to_conservative_init"]["electron_temperature"]}
         , positivityFloors{dict.contains("algo") and dict["algo"].contains("to_primitive")
                                ? core::PositivityFloors::FROM(dict["algo"]["to_primitive"])
                                : core::PositivityFloors{}}
@@ -136,11 +138,13 @@ public:
         boundaryManager    = std::make_shared<boundary_manager_type>(
             has_bcs ? dict["grid"]["domain_boundaries"] : PHARE::initializer::PHAREDict{},
             scalarQuantities, vectorQuantities,
-            typename boundary_manager_type::Options{
-                .gamma = gamma_, .externalFieldUpdater = externalFieldManager.updater()});
+            typename boundary_manager_type::Options{.gamma = gamma_,
+                                                    .te    = te_,
+                                                    .externalFieldUpdater
+                                                    = externalFieldManager.updater()});
 
-        innerBoundaryManager
-            = inner_boundary_manager_type::create(dict, scalarQuantities, vectorQuantities, gamma_);
+        innerBoundaryManager = inner_boundary_manager_type::create(dict, scalarQuantities,
+                                                                   vectorQuantities, gamma_, te_);
         if (innerBoundaryManager)
         {
             resourcesManager->registerResources(*innerBoundaryManager);
