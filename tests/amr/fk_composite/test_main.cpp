@@ -13,11 +13,15 @@
 #include "core/numerics/ecsim/ecsim_filter.hpp"
 #include "core/numerics/ecsim/ecsim_interpolator.hpp"
 #include "core/numerics/ecsim/mass_matrix.hpp"
+#include "core/numerics/interpolator/interpolator.hpp"
 #include "core/numerics/krylov/gmres.hpp"
+#include "core/numerics/pusher/half_step_leapfrog.hpp"
 #include "mpi/mpi_utils.hpp"
 
 #include "amr/fk/composite_fill.hpp"
+#include "amr/fk/composite_gauss.hpp"
 #include "amr/fk/composite_levels.hpp"
+#include "amr/fk/composite_moments.hpp"
 #include "amr/fk/composite_operator.hpp"
 #include "amr/fk/composite_step.hpp"
 #include "amr/fk/composite_volumes.hpp"
@@ -1523,6 +1527,373 @@ TYPED_TEST(FKComposite, fieldsLoseTheWorkOfAFrozenPlasma)
                           << ", lost " << lost << ", iterations " << first / 4. << " "
                           << second / 4. << "\n";
         }
+    });
+}
+
+
+// ---- particles over several levels ----
+
+// one population on the patches of this rank
+template<std::size_t dim>
+struct Plasmas
+{
+    using Particles = core::ParticleArray<dim>;
+
+    explicit Plasmas(Composite<dim> const& composite)
+        : arrays(composite.levels.size())
+        , pointers(composite.levels.size())
+    {
+        for (std::size_t l = 0; l < composite.levels.size(); ++l)
+        {
+            arrays[l].reserve(composite.levels[l].local.size());
+            for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                pointers[l].push_back(&arrays[l].emplace_back(grown(composite.box(l, i), 2)));
+        }
+    }
+
+    // fn(level, local patch, array)
+    void forEach(auto&& fn)
+    {
+        for (std::size_t l = 0; l < arrays.size(); ++l)
+            for (std::size_t i = 0; i < arrays[l].size(); ++i)
+                fn(l, i, arrays[l][i]);
+    }
+
+    std::vector<std::vector<Particles>> arrays;
+    std::vector<std::vector<Particles*>> pointers;
+};
+
+
+template<std::size_t dim>
+struct Orbit
+{
+    std::array<double, dim> x; // in cells of level 0
+    std::array<double, 3> v;
+};
+
+template<typename VecField>
+struct ElectromagRef
+{
+    VecField const &E, &B;
+};
+
+
+// Uniform E and B, given on the unknowns only and filled: a particle follows the orbit of the
+// scheme without a grid, whatever the borders it crosses, and keeps its charge to the last bit
+TYPED_TEST(FKComposite, particlesCrossBordersOnTheExactOrbit)
+{
+    static constexpr auto dim = TestFixture::dim;
+    using Composite_t         = Composite<dim>;
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        auto const& levels = composite.levels;
+        typename Composite_t::Filter const filter{"two_pass", 0.05};
+        std::array<double, 3> const E0{5e-5, -1e-4, 7e-5}, B0{0.06, 0.05, 0.03};
+        double const dt = 0.5, charge = -1., mass = 1.;
+
+        auto E = composite.make(Quantity::electric, 0.), B = composite.make(Quantity::magnetic, 0.);
+        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+            E.views[l][i][c](s) = E0[c];
+        });
+        forEachArray(levels, Quantity::magnetic, [&](auto l, auto i, auto c) {
+            forEachPoint(Centering<dim>{Quantity::magnetic, c}.samplesOf(composite.box(l, i)),
+                         [&](auto const& s) {
+                             if (magneticVolume(levels, l, c, s, 1.) > 0.)
+                                 B.views[l][i][c](s) = B0[c];
+                         });
+        });
+        CompositeFill<dim>{levels, Quantity::electric}.fill(E.views);
+        CompositeFill<dim>{levels, Quantity::magnetic}.fill(B.views);
+        auto FE = composite.filtered(Quantity::electric, E, filter);
+        auto FB = composite.filtered(Quantity::magnetic, B, filter);
+
+        for (double const cellsPerStep : {0.1, 0.9})
+        {
+            int const nbrParticles = dim == 3 ? 400 : 600, nbrSteps = 100;
+            auto const finest = composite.cell(levels.size() - 1);
+            std::vector<Orbit<dim>> references;
+            Plasmas<dim> plasma{composite};
+            std::mt19937_64 gen(17); // the same on all ranks
+            std::uniform_real_distribution<double> uniform;
+            std::normal_distribution<double> normal;
+            for (int id = 0; id < nbrParticles; ++id)
+            {
+                core::Particle<dim> particle;
+                particle.weight = 1. + id / 1024.; // names it
+                auto& r         = references.emplace_back();
+                // of the length asked in the grid directions
+                double length = 0;
+                for (std::size_t d = 0; d < 3; ++d)
+                {
+                    r.v[d] = normal(gen);
+                    length += r.v[d] * r.v[d];
+                }
+                for (auto& v : r.v)
+                    v *= cellsPerStep * finest / dt / std::sqrt(length);
+                particle.v = r.v;
+
+                // anywhere, or a few steps before a corner of a patch of the finest level
+                auto const& patches  = levels[levels.size() - 1].patches;
+                auto const& box      = patches[id % patches.size()].box;
+                double const steps   = 8 * uniform(gen);
+                double const n       = composite.nbrCells;
+                bool const toACorner = id % 2;
+                for (std::size_t d = 0; d < dim; ++d)
+                {
+                    auto const side   = uniform(gen) < 0.5 ? box.lower[d] : box.upper[d] + 1;
+                    auto const corner = side * finest / H;
+                    auto const x = toACorner ? corner - steps * r.v[d] * dt / H : uniform(gen) * n;
+                    r.x[d]       = x - n * std::floor(x / n);
+                    particle.iCell[d] = static_cast<int>(r.x[d]);
+                    particle.delta[d] = r.x[d] - particle.iCell[d];
+                }
+                for (std::size_t i = 0; i < levels[0].local.size(); ++i)
+                    if (core::isIn(Point<dim>{particle.iCell}, composite.box(0, i)))
+                        plasma.arrays[0][i].push_back(particle);
+            }
+
+            // as at t = 0: loaded on level 0, then one level at a time
+            ParticleTransfer<dim> transfer{levels};
+            for (std::size_t l = 1; l < levels.size(); ++l)
+                transfer(plasma.pointers);
+
+            std::vector<int> levelOf(nbrParticles, -1);
+            double worstX = 0, worstV = 0, wrong = 0, changes = 0, diagonal = 0;
+            for (int step = 0; step <= nbrSteps; ++step)
+            {
+                std::vector<int> seen(nbrParticles, 0), newLevel(nbrParticles, 0);
+                std::vector<int> directions(nbrParticles, 0);
+                plasma.forEach([&](auto const l, auto const i, auto const& particles) {
+                    for (auto const& p : particles)
+                    {
+                        // the charge, in cells of level 0, to the last bit
+                        double const w = p.weight / (1 << (dim * l));
+                        int const id   = static_cast<int>((w - 1.) * 1024.);
+                        wrong += w != 1. + id / 1024. or id < 0 or id >= nbrParticles;
+                        Point<dim> const cell{p.iCell};
+                        wrong += !core::isIn(cell, composite.box(l, i))
+                                 or levels.notRefined(l, {cell, cell}).empty();
+                        ++seen[id];
+                        newLevel[id]  = static_cast<int>(l);
+                        auto const& r = references[id];
+                        for (std::size_t d = 0; d < dim; ++d)
+                        {
+                            double const x    = (p.iCell[d] + p.delta[d]) / (1 << l);
+                            double const away = x - r.x[d], n = composite.nbrCells;
+                            worstX = std::max(worstX, std::abs(away - n * std::round(away / n)));
+                            // coarse cells left in this step
+                            double const before = r.x[d] - r.v[d] * dt / H;
+                            directions[id] += std::floor(before) != std::floor(r.x[d]);
+                        }
+                        for (std::size_t d = 0; d < 3; ++d)
+                            worstV = std::max(worstV, std::abs(p.v[d] - r.v[d]) * dt / finest);
+                    }
+                });
+                for (auto* all : {&seen, &newLevel, &directions})
+                    MPI_Allreduce(MPI_IN_PLACE, all->data(), nbrParticles, MPI_INT, MPI_SUM,
+                                  MPI_COMM_WORLD);
+                for (int id = 0; id < nbrParticles; ++id)
+                {
+                    wrong += seen[id] != 1;
+                    if (step > 0 and newLevel[id] != levelOf[id])
+                    {
+                        ++changes;
+                        diagonal += directions[id] > 1;
+                    }
+                }
+                levelOf = newLevel;
+
+                plasma.forEach([&](auto const l, auto const i, auto& particles) {
+                    ElectromagRef const em{FE.fields[l][i].super(), FB.fields[l][i].super()};
+                    auto const layout = composite.gridLayout(l, i);
+                    core::Interpolator<dim, 1> interpolator;
+                    core::HalfStepLeapfrog<dim>{layout.meshSize(), dt, 1.}(
+                        particles, em, charge, mass, interpolator, layout);
+                });
+                transfer(plasma.pointers);
+
+                double const beta = 0.5 * charge * dt / mass;
+                auto const alpha  = core::ecsimRotation(B0, beta);
+                for (auto& r : references)
+                {
+                    std::array<double, 3> mean{};
+                    for (std::size_t a = 0; a < 3; ++a)
+                        for (std::size_t b = 0; b < 3; ++b)
+                            mean[a] += alpha[a][b] * (r.v[b] + beta * E0[b]);
+                    for (std::size_t d = 0; d < 3; ++d)
+                        r.v[d] = 2. * mean[d] - r.v[d];
+                    for (std::size_t d = 0; d < dim; ++d)
+                        r.x[d] += dt * r.v[d] / H;
+                }
+            }
+            EXPECT_EQ(sumOverRanks(wrong), 0);
+            EXPECT_LT(maxOverRanks(worstX), 1e-12);
+            EXPECT_LT(maxOverRanks(worstV), 1e-12);
+            if (levels.size() > 1)
+            {
+                EXPECT_GT(changes, 0);
+                if (dim > 1)
+                {
+                    EXPECT_GT(diagonal, 0);
+                }
+            }
+            worstX = maxOverRanks(worstX);
+            worstV = maxOverRanks(worstV);
+            if (mpi::rank() == 0)
+                std::cout << "ORBIT " << dim << "D " << name << ", " << cellsPerStep
+                          << " cell per step: x " << worstX << " v " << worstV << ", " << changes
+                          << " changes of level, " << diagonal << " over an edge or a corner\n";
+        }
+    });
+}
+
+
+// what the shift works on, for a composite grid
+template<std::size_t dim>
+struct GaussArrays
+{
+    using Gauss = CompositeGauss<dim>;
+
+    explicit GaussArrays(Composite<dim> const& composite)
+        : charge{composite.makeNodes(0.)}
+        , electronCharge{composite.makeNodes(0.)}
+        , psi{composite.makeNodes(0.)}
+        , displacement{composite.make(Quantity::electric, 0.)}
+        , gauss{composite.levels,
+                core::ConstArray<double, dim>(H),
+                {charge.views, electronCharge.views, psi.views, displacement.views},
+                [](std::span<double> values) {
+                    MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()),
+                                  MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                },
+                maxOverRanks}
+    {
+    }
+
+    Composite<dim>::Nodes charge, electronCharge, psi;
+    Composite<dim>::Fields displacement;
+    Gauss gauss;
+};
+
+// what the particles, at given places of each cell that is not refined, give to the nodes of their
+// patch. place(level, cell) -> position in the cell, charge
+template<std::size_t dim>
+void depositOnNodes(Composite<dim> const& composite, std::vector<LevelViews<dim>> const& nodes,
+                    auto&& place)
+{
+    setAll(nodes, 0.);
+    for (std::size_t l = 0; l < composite.levels.size(); ++l)
+        for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+            for (auto const& cells : composite.levels.notRefined(l, composite.box(l, i)))
+                forEachPoint(cells, [&](auto const& cell) {
+                    auto const [delta, charge] = place(l, cell);
+                    forEachPoint(cube<dim>(0, 1), [&](auto const& corner) {
+                        double w = charge;
+                        for (std::size_t d = 0; d < dim; ++d)
+                            w *= corner[d] ? delta[d] : 1. - delta[d];
+                        nodes[l][i][0](cell + corner) += w;
+                    });
+                });
+}
+
+
+// one particle in the middle of each cell: the density is 1 on all the nodes, borders and refined
+// coarse nodes included, for the charge of the shift and for the diagnostics
+TYPED_TEST(FKComposite, uniformPlasmaHasAUniformDensity)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const&) {
+        auto const middle
+            = [](auto, auto const&) { return std::pair{core::ConstArray<double, dim>(0.5), 1.}; };
+        GaussArrays<dim> arrays{composite};
+        auto const E = composite.make(Quantity::electric, 0.);
+        std::vector<double> r;
+        depositOnNodes(composite, arrays.charge.views, middle);
+        arrays.gauss.residual(E.views, 1., r);
+        double worst = 0;
+        for (auto const value : r)
+            worst = std::max(worst, std::abs(value + 1.));
+        EXPECT_LT(maxOverRanks(worst), 1e-13);
+
+        // without the transposed fill the nodes on a border only have what one level gives
+        depositOnNodes(composite, arrays.charge.views, middle);
+        worst           = 0;
+        auto const& all = arrays.charge.views;
+        composite.forEachUnknown(Quantity::node, [&](auto l, auto i, auto c, auto const& s) {
+            if (composite.nbrHolders(Quantity::node, l, c, s) == 1)
+                worst = std::max(worst, std::abs(all[l][i][c](s) - 1.));
+        });
+        if (composite.levels.size() > 1)
+        {
+            EXPECT_GT(maxOverRanks(worst), 0.2);
+        }
+
+        auto density = composite.makeNodes(0.);
+        depositOnNodes(composite, density.views, middle);
+        CompositeMoments<dim>{composite.levels, 1}(density.views);
+        worst = 0;
+        forEachView(density.views, [&](auto, auto const& view) {
+            for (std::size_t n = 0; n < view.box.size(); ++n)
+                worst = std::max(worst, std::abs(view.data[n] - 1.));
+        });
+        EXPECT_LT(maxOverRanks(worst), 1e-13);
+    });
+}
+
+
+// with enough iterations, the field of psi added to E leaves the mean charge alone
+TYPED_TEST(FKComposite, gaussSolveRemovesTheResidual)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        double const c2 = 4.;
+        // the position of the only electron of each cell, on ions that are uniform
+        auto const electron = [&](auto l, auto const& cell) {
+            std::array<double, dim> delta;
+            for (std::size_t d = 0; d < dim; ++d)
+                delta[d] = 0.5 + composite.noise(l, d + 5, cell); // not those of E
+            return std::pair{delta, -1.};
+        };
+        GaussArrays<dim> arrays{composite};
+        auto E = composite.make(Quantity::electric, 0.);
+        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+            E.views[l][i][c](s) = composite.noise(l, c, s);
+        });
+
+        std::vector<double> before, after;
+        depositOnNodes(composite, arrays.charge.views, electron);
+        arrays.gauss.residual(E.views, c2, before);
+        depositOnNodes(composite, arrays.charge.views, electron);
+        depositOnNodes(composite, arrays.electronCharge.views, electron);
+        auto const iterations = arrays.gauss(E.views, c2, 1000);
+
+        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+            if (c >= dim)
+                return;
+            auto next = s;
+            ++next[c];
+            auto const& psi = arrays.psi.views[l][i][0];
+            E.views[l][i][c](s) += c2 * (psi(next) - psi(s)) / composite.cell(l);
+        });
+        depositOnNodes(composite, arrays.charge.views, electron);
+        arrays.gauss.residual(E.views, c2, after);
+
+        auto const spread = [](auto const& values) {
+            auto const max = maxOverRanks(values.empty() ? -1e300 : std::ranges::max(values));
+            auto const min = -maxOverRanks(values.empty() ? -1e300 : -std::ranges::min(values));
+            return max - min;
+        };
+        EXPECT_GT(spread(before), 0.1);
+        EXPECT_LT(spread(after) / spread(before), 1e-11);
+
+        // the displacement is that field over the density of electrons, everywhere finite
+        double notFinite = 0;
+        forEachView(arrays.displacement.views, [&](auto, auto const& view) {
+            for (std::size_t n = 0; n < view.box.size(); ++n)
+                notFinite += !std::isfinite(view.data[n]);
+        });
+        EXPECT_EQ(sumOverRanks(notFinite), 0);
+        if (mpi::rank() == 0)
+            std::cout << "GAUSS " << dim << "D " << name << ": " << iterations << " iterations\n";
     });
 }
 

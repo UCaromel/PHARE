@@ -1236,7 +1236,10 @@ class Simulation:
           restores Gauss's law, ``report_every`` steps (0: never) print costs and the
           largest move of a particle in a step, in cells, ``poison_ghosts`` and ``composite``
           for tests. Several levels (`refinement="boxes"`) are advanced together with one time
-          step, in vacuum only for now; more than two need ``nesting_buffer=4``. Every population needs an init ``position_seed`` shared with others of
+          step; more than two need ``nesting_buffer=4``. The particles are loaded on level 0,
+          then each belongs to the finest level where it is, whole: none is split, so a fine
+          cell holds 2^dimension times fewer of them, and none may cross a cell of its level in
+          a step. Every population needs an init ``position_seed`` shared with others of
           opposite charge.
 
     **MHD parameters:**

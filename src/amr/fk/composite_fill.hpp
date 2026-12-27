@@ -21,6 +21,8 @@ struct FillWidths
     // coarse samples filled inside the refined region, from its border: read by the coarse
     // particles, all outside: 1 + 3 too, and more if they are deposited further than their cell
     int strip = 4;
+    // node fields filled together, as the components of one
+    std::size_t nodeFields = 1;
 
     // for `strip`: the whole refined region, for what reads the coarse level alone (diagnostics,
     // tagging)
@@ -62,7 +64,7 @@ public:
                   FillWidths const widths = {}, bool const rebuildBorderB = true)
         : levels_{levels}
         , quantity_{quantity}
-        , nbrComponents_{nbrComponents(quantity)}
+        , nbrComponents_{quantity == Quantity::node ? widths.nodeFields : nbrComponents(quantity)}
         , widths_{widths}
         , mirrorGhosts_{widths.ghosts / 2 + 1}
     {

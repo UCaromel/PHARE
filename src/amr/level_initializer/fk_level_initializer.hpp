@@ -34,9 +34,11 @@ namespace PHARE::solver
  *
  * SolverEcsim needs the same particles, but E and B at the same time: E stays E^0.
  *
- * With ECsim there may be finer levels, without particles for now. Their B comes from the coarser
- * level, without divergence and with the same flux through each coarse face; their E^0 is the
- * user's. The solver then makes all the levels agree, once they all exist (onNewLevels).
+ * With ECsim there may be finer levels. Their B comes from the coarser level, without divergence
+ * and with the same flux through each coarse face; their E^0 is the user's; they have no particle.
+ * Once all the levels exist (SolverEcsim::onNewLevels) the solver makes their fields agree, and
+ * moves the particles of level 0 to the finest level where they are: positions and velocities at
+ * t = 0 do not depend on the levels.
  */
 template<typename FKModel>
 class FKLevelInitializer : public LevelInitializer<typename FKModel::amr_types>
@@ -85,7 +87,7 @@ public:
             auto& level = *hierarchy->getPatchLevel(levelNumber);
             for (auto& patch : rm.enumerate(level, ions))
                 core::resetMoments(ions);
-            fkMessenger.initLevel(hierarchy, model, level, initDataTime);
+            fkMessenger.initLevelMagnetic(hierarchy, level, initDataTime);
             fkModel.initializeElectric(level);
             for (auto const quantity : {amr::fk::Quantity::electric, amr::fk::Quantity::magnetic})
                 copyFromOwners_(*hierarchy, levelNumber, fkModel, quantity);

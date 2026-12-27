@@ -44,7 +44,8 @@ namespace PHARE::solver
  * leaves the part of r a particle shape and F cannot follow, more passes reduce it. The mean of r
  * is the charge of the whole periodic domain, constant: no shift can change it.
  *
- * One level, periodic.
+ * One level, periodic. Over several levels CompositeGauss does the sums and the solve, on the
+ * fields of this class, between depositOnPatches() and displaceElectrons().
  */
 template<typename FKModel>
 class GaussShift
@@ -118,33 +119,18 @@ public:
     }
 
 
-    //  ResourcesUser interface
-    bool isUsable() const
-    {
-        return charge_.isUsable() and electronCharge_.isUsable() and psi_.isUsable()
-               and displacement_.isUsable();
-    }
-    bool isSettable() const
-    {
-        return charge_.isSettable() and electronCharge_.isSettable() and psi_.isSettable()
-               and displacement_.isSettable();
-    }
-    auto getCompileTimeResourcesViewList()
-    {
-        return std::forward_as_tuple(charge_, electronCharge_, psi_, displacement_);
-    }
-    auto getCompileTimeResourcesViewList() const
-    {
-        return std::forward_as_tuple(charge_, electronCharge_, psi_, displacement_);
-    }
+    std::size_t passes() const { return passes_; }
+    std::size_t iterations() const { return iterations_; }
+
+    auto& charge() { return charge_; }
+    auto& electronCharge() { return electronCharge_; }
+    auto& psi() { return psi_; }
+    auto& displacement() { return displacement_; }
 
 
-private:
-    using Scalar = core::HybridQuantity::Scalar;
-
-    // of all populations, filtered, and of the electrons, at x^{n+1}
-    void depositCharge_(level_t& level, FKModel& model, auto& messenger, double const dt,
-                        double const time)
+    /** charge() and electronCharge(): what the particles of each patch give at x^{n+1}, the first
+     * through the transpose of F, not summed on the borders */
+    void depositOnPatches(level_t& level, FKModel& model, double const dt)
     {
         auto& rm = *model.resourcesManager;
         for (auto& patch : rm.enumerate(level, charge_, electronCharge_))
@@ -174,6 +160,57 @@ private:
         if (filter_.active())
             for (auto& patch : rm.enumerate(level, charge_))
                 filter_.transpose(amr::layoutFromPatch<GridLayout>(*patch), charge_);
+    }
+
+
+    // by displacement(), set on the patch
+    void displaceElectrons(auto const& patch, auto& pop, double const dt)
+    {
+        if (pop.charge() >= 0)
+            return;
+        auto const layout = amr::layoutFromPatch<GridLayout>(patch);
+        core::HalfStepLeapfrog<dimension> const leapfrog{layout.meshSize(), dt, maxFKDisplacement};
+        core::EcsimInterpolator<dimension, FKModel::interp_order> interpolator;
+
+        auto& particles = pop.domainParticles();
+        for (std::size_t i = 0; i < particles.size(); ++i)
+        {
+            interpolator.locate(leapfrog.drifted(particles[i], -0.5 * dt), layout);
+            auto const d = interpolator.template gatherE<GridLayout>(displacement_);
+            leapfrog.displace(particles, i, d);
+        }
+    }
+
+
+    //  ResourcesUser interface
+    bool isUsable() const
+    {
+        return charge_.isUsable() and electronCharge_.isUsable() and psi_.isUsable()
+               and displacement_.isUsable();
+    }
+    bool isSettable() const
+    {
+        return charge_.isSettable() and electronCharge_.isSettable() and psi_.isSettable()
+               and displacement_.isSettable();
+    }
+    auto getCompileTimeResourcesViewList()
+    {
+        return std::forward_as_tuple(charge_, electronCharge_, psi_, displacement_);
+    }
+    auto getCompileTimeResourcesViewList() const
+    {
+        return std::forward_as_tuple(charge_, electronCharge_, psi_, displacement_);
+    }
+
+
+private:
+    using Scalar = core::HybridQuantity::Scalar;
+
+    // of all populations, filtered, and of the electrons, at x^{n+1}
+    void depositCharge_(level_t& level, FKModel& model, auto& messenger, double const dt,
+                        double const time)
+    {
+        depositOnPatches(level, model, dt);
 
         TimeSetter{level, model, time}(charge_, electronCharge_);
         messenger.fillNodeBorders(charge_, level, time);
@@ -284,24 +321,9 @@ private:
     void moveElectrons_(level_t& level, FKModel& model, auto& messenger, auto const& patchBoxings,
                         double const dt, double const time)
     {
-        core::EcsimInterpolator<dimension, FKModel::interp_order> interpolator;
         moveFKParticles(
             level, model, messenger, patchBoxings, time,
-            [&](auto const& patch, auto& pop) {
-                if (pop.charge() >= 0)
-                    return;
-                auto const layout   = amr::layoutFromPatch<GridLayout>(patch);
-                auto const meshSize = layout.meshSize();
-                core::HalfStepLeapfrog<dimension> const leapfrog{meshSize, dt, maxFKDisplacement};
-
-                auto& particles = pop.domainParticles();
-                for (std::size_t i = 0; i < particles.size(); ++i)
-                {
-                    interpolator.locate(leapfrog.drifted(particles[i], -0.5 * dt), layout);
-                    auto const d = interpolator.template gatherE<GridLayout>(displacement_);
-                    leapfrog.displace(particles, i, d);
-                }
-            },
+            [&](auto const& patch, auto& pop) { displaceElectrons(patch, pop, dt); },
             displacement_);
         ++counters_.exchanges;
     }

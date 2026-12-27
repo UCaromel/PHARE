@@ -74,6 +74,13 @@ namespace amr
                                level_t& level, double const initDataTime)
             = 0;
 
+        // fully kinetic only: of all that initLevel does, B alone. Particles are not split
+        virtual void initLevelMagnetic(hierarchy_ptr const& /*hierarchy*/, level_t& /*level*/,
+                                       double const /*initDataTime*/)
+        {
+            throw std::runtime_error(stratname_ + " does not initialize B alone");
+        }
+
         // ghost filling
 
         virtual void fillMagneticGhosts(VecFieldT& B, level_t const& level, double const fillTime)

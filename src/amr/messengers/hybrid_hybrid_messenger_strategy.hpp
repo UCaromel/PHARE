@@ -336,11 +336,7 @@ namespace amr
 
             auto const levelPtr = hierarchy->getPatchLevel(levelNumber);
 
-            // init-only schedules are used once, so they are built at fill time, not stored
-            BalgoInit
-                .createSchedule(levelPtr, nullptr, levelNumber - 1, hierarchy,
-                                &magneticRefinePatchStrategy_)
-                ->fillData(initDataTime);
+            initLevelMagnetic(hierarchy, level, initDataTime);
             electricInitRefiners_.fillTransient(hierarchy, levelPtr, initDataTime);
 
             // no need to call these :
@@ -362,6 +358,18 @@ namespace amr
             copyLevelGhostOldToPushable_(level, model);
         }
 
+
+
+        void initLevelMagnetic(hierarchy_ptr const& hierarchy, level_t& level,
+                               double const initDataTime) override
+        {
+            auto const levelNumber = level.getLevelNumber();
+            // init-only schedules are used once, so they are built at fill time, not stored
+            BalgoInit
+                .createSchedule(hierarchy->getPatchLevel(levelNumber), nullptr, levelNumber - 1,
+                                hierarchy, &magneticRefinePatchStrategy_)
+                ->fillData(initDataTime);
+        }
 
 
         /* ------------------------------------------------------------------------

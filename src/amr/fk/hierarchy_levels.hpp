@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 
@@ -48,6 +49,41 @@ CompositeLevels<dim> compositeLevelsOf(SAMRAI::hier::PatchHierarchy const& hiera
 }
 
 
+/** fn(local patch of `levels`, patch) for the patches of level l, on which `resources` are set */
+template<std::size_t dim>
+void forEachLocalPatch(CompositeLevels<dim> const& levels, std::size_t const l,
+                       SAMRAI::hier::PatchLevel& level, auto& resourcesManager, auto&& fn,
+                       auto&... resources)
+{
+    auto const& local = levels[l].local;
+    for (auto& patch : resourcesManager.enumerate(level, resources...))
+    {
+        auto const box = phare_box_from<dim>(patch->getBox());
+        auto const it  = std::ranges::find_if(
+            local, [&](auto const p) { return levels[l].patches[p].box == box; });
+        if (it == local.end())
+            throw std::runtime_error("forEachLocalPatch: the levels are not of the hierarchy");
+        fn(static_cast<std::size_t>(it - local.begin()), *patch);
+    }
+}
+
+
+// of a field of a patch, ghosts included
+template<typename GridLayout>
+auto viewOf(auto& field, Box<GridLayout::dimension> const& patchBox, Quantity const quantity,
+            std::size_t const component)
+{
+    auto constexpr dim       = GridLayout::dimension;
+    auto constexpr nbrGhosts = static_cast<int>(GridLayout::options.field_ghost_width);
+    View<dim> const view{field.data(),
+                         Centering<dim>{quantity, component}.samplesOf(grown(patchBox, nbrGhosts))};
+    if (view.box.size() != field.size())
+        throw std::runtime_error("viewOf: the array of " + field.name()
+                                 + " is not that of its quantity");
+    return view;
+}
+
+
 /** the arrays of a field, or vector field, on the patches of level l, in the order of `levels`.
  * They stay valid as long as the patches */
 template<typename GridLayout>
@@ -55,30 +91,19 @@ auto levelViews(CompositeLevels<GridLayout::dimension> const& levels, std::size_
                 SAMRAI::hier::PatchLevel& level, auto& resourcesManager, auto& resource,
                 Quantity const quantity)
 {
-    auto constexpr dim       = GridLayout::dimension;
-    auto constexpr nbrGhosts = static_cast<int>(GridLayout::options.field_ghost_width);
-    auto const& local        = levels[l].local;
-
-    LevelViews<dim> views(local.size());
-    for (auto& patch : resourcesManager.enumerate(level, resource))
-    {
-        auto const box = phare_box_from<dim>(patch->getBox());
-        auto const it  = std::ranges::find_if(
-            local, [&](auto const p) { return levels[l].patches[p].box == box; });
-        if (it == local.end())
-            throw std::runtime_error("levelViews: the levels are not those of the hierarchy");
-
-        auto& components = views[it - local.begin()];
-        auto const add   = [&](auto& field, std::size_t const c) {
-            components.push_back(
-                {field.data(), Centering<dim>{quantity, c}.samplesOf(grown(box, nbrGhosts))});
-        };
-        if constexpr (requires { resource.components(); })
-            for (std::size_t c = 0; c < 3; ++c)
-                add(resource[c], c);
-        else
-            add(resource, 0);
-    }
+    auto constexpr dim = GridLayout::dimension;
+    LevelViews<dim> views(levels[l].local.size());
+    forEachLocalPatch(
+        levels, l, level, resourcesManager,
+        [&](auto const i, auto const&) {
+            auto const& box = levels[l].patches[levels[l].local[i]].box;
+            if constexpr (requires { resource.components(); })
+                for (std::size_t c = 0; c < 3; ++c)
+                    views[i].push_back(viewOf<GridLayout>(resource[c], box, quantity, c));
+            else
+                views[i].push_back(viewOf<GridLayout>(resource, box, quantity, 0));
+        },
+        resource);
     return views;
 }
 

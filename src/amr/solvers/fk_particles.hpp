@@ -153,15 +153,12 @@ void moveFKParticles(typename FKModel::level_t& level, FKModel& model, Messenger
 
 
 /**
- * @brief computeFKMoments deposits the density and flux of every population at t^n, from the
- * particles at x^n = x^{n+1/2} - (dt/2) v^n. For the diagnostics only, the fields never read them.
+ * @brief depositFKMoments sets the density and flux of every population at t^n to what the
+ * particles of each patch give, at x^n = x^{n+1/2} - (dt/2) v^n.
  */
-template<typename FKModel, typename Messenger>
-void computeFKMoments(typename FKModel::level_t& level, FKModel& model, Messenger& messenger,
-                      double const dt, double const time)
+template<typename FKModel>
+void depositFKMoments(typename FKModel::level_t& level, FKModel& model, double const dt)
 {
-    PHARE_LOG_SCOPE(1, "computeFKMoments");
-
     using GridLayout = FKModel::gridlayout_type;
     core::Interpolator<FKModel::dimension, FKModel::interp_order> interpolate;
 
@@ -181,16 +178,34 @@ void computeFKMoments(typename FKModel::level_t& level, FKModel& model, Messenge
             interpolate(atIntegerTime, pop.particleDensity(), pop.flux(), layout);
         }
     });
+}
 
-    TimeSetter{level, model, time}(ions);
-    messenger.fillFluxBorders(ions, level, time);
-    messenger.fillDensityBorders(ions, level, time);
-    for (auto& patch : rm.enumerate(level, ions))
+// those of the plasma, from the complete ones of its populations
+template<typename FKModel>
+void sumFKMoments(typename FKModel::level_t& level, FKModel& model)
+{
+    auto& ions = model.state.ions;
+    for (auto& patch : model.resourcesManager->enumerate(level, ions))
     {
         ions.computeChargeDensity();
         ions.computeBulkVelocity();
         ions.computeChargeFlux();
     }
+}
+
+/** The moments of a level that is alone. For the diagnostics only, the fields never read them. */
+template<typename FKModel, typename Messenger>
+void computeFKMoments(typename FKModel::level_t& level, FKModel& model, Messenger& messenger,
+                      double const dt, double const time)
+{
+    PHARE_LOG_SCOPE(1, "computeFKMoments");
+
+    auto& ions = model.state.ions;
+    depositFKMoments(level, model, dt);
+    TimeSetter{level, model, time}(ions);
+    messenger.fillFluxBorders(ions, level, time);
+    messenger.fillDensityBorders(ions, level, time);
+    sumFKMoments(level, model);
 }
 
 } // namespace PHARE::solver

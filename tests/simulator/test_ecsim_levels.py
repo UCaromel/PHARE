@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
 """
-FullyKineticModel with ECsim on several levels, advanced together with one time step, in vacuum:
-light waves given by E and B at t = 0. Two levels, with an L shaped region and two boxes touching at
-a corner in 2D, and three levels. At t = 0 and at the end, read with pharesee:
+FullyKineticModel with ECsim on several levels, advanced together with one time step. Two levels,
+with an L shaped region and two boxes touching at a corner in 2D, and three levels.
+
+In vacuum, light waves given by E and B at t = 0. At t = 0 and at the end, read with pharesee:
 
 - the coarse B on refined cells is the mean of the fine one, and div B = 0 on all levels;
 - all the copies a sample has on different patches are bitwise equal, all the ghosts have a value;
 - a uniform B stays alone, at the corners of the refined region too.
 
-Energy, and any number of ranks for any shape: tests/amr/fk_composite. Units: c = 1. Command line:
-dimension (1 if omitted).
+With a plasma, at rest or flowing:
+
+- at t = 0 the particles have the positions, velocities and charges of a run without refinement;
+- each is on one level, the finest where it is; their number and their charge do not change;
+- total energy is constant to the tolerance of the solve;
+- density, flux and momentum tensor have a value on all the nodes, also on the coarse ones where a
+  finer level has the particles, and give their density and temperature; inside the finest level the
+  density is the sum over the particles.
+
+Any number of ranks for any shape, and the orbits of particles that change level:
+tests/amr/fk_composite. Units: c = 1. Command line: dimension (1 if omitted).
 """
 
 import itertools
@@ -157,6 +167,70 @@ class Fields:
             for v in copies.values()
         )
 
+    def energy(self):
+        """in cells of level 0. A sample stands for its share of the cells around it that are not
+        refined; on the border of a level, E gives its share to the coarse samples it is computed
+        from, and the normal B stands for half a coarse cell outside"""
+        nbr_levels = 1 + max(ilvl for _, ilvl in self.samples)
+        # by level, in half cells
+        centers = [set(self.samples["Bz", ilvl]) for ilvl in range(nbr_levels)]
+        total = 0.0
+        given = {}  # E: [component, level, sample] = volume from the finer level
+        for ilvl in reversed(range(nbr_levels)):
+            size = 2 * cells * 2**ilvl
+            volume = 0.5 ** (ndim * ilvl)
+            finer = centers[ilvl + 1] if ilvl + 1 < nbr_levels else ()
+            for c in "xyz":
+                for sample in self.samples["B" + c, ilvl]:
+                    around = self._around(sample, size)
+                    if any(self._child(cell) in finer for cell in around):
+                        continue
+                    shares = [
+                        volume / len(around) if cell in centers[ilvl] else volume
+                        for cell in around
+                    ]
+                    value = self.samples["B" + c, ilvl][sample][0]
+                    total += 0.5 * sum(shares) * value**2
+                for sample, copies in self.samples["E" + c, ilvl].items():
+                    around = self._around(sample, size)
+                    share = given.pop((c, ilvl, sample), 0.0)
+                    for cell in around:
+                        if cell in centers[ilvl] and self._child(cell) not in finer:
+                            share += volume / len(around)
+                    if all(cell in centers[ilvl] for cell in around):
+                        total += 0.5 * share * copies[0] ** 2
+                        continue
+                    for coarse, weight in self._coarse_of(sample, size // 2):
+                        key = (c, ilvl - 1, coarse)
+                        given[key] = given.get(key, 0.0) + weight * share
+        assert not given
+        return total
+
+    @staticmethod
+    def _around(sample, size):
+        """centers of the cells that touch a sample"""
+        sides = [[i] if i % 2 else [(i - 1) % size, (i + 1) % size] for i in sample]
+        return list(itertools.product(*sides))
+
+    @staticmethod
+    def _child(center):
+        """center of the first fine cell in a cell"""
+        return tuple(2 * i - 1 for i in center)
+
+    @staticmethod
+    def _coarse_of(sample, size):
+        """coarse samples, and their weights, a sample of E on the border is computed from"""
+        choices = []
+        for i in sample:
+            if i % 2:  # along the component
+                choices.append([(2 * (i // 4) + 1, 1.0)])
+            elif i % 4 == 0:
+                choices.append([(i // 2, 1.0)])
+            else:
+                choices.append([(i // 2 - 1, 0.5), ((i // 2 + 1) % size, 0.5)])
+        for choice in itertools.product(*choices):
+            yield tuple(i for i, _ in choice), np.prod([w for _, w in choice])
+
     def div_b(self):
         """times the cell"""
         worst = 0.0
@@ -193,6 +267,142 @@ class Fields:
         return worst, compared
 
 
+v_te = 0.02
+mass = {"protons": 25.0, "electrons": 1.0}
+charge = {"protons": 1, "electrons": -1}
+ppc = {1: 100, 2: 16}[ndim]
+
+
+def run_plasma(name, boxes, flow, light=2, steps=nbr_steps):
+    """flow: bulk velocity along B over v_te"""
+    ph.global_vars.sim = None
+    nbr_levels = len(boxes) + 1
+    time_step = light * dl / 2 ** (nbr_levels - 1)
+    levels = {"refinement_boxes": boxes, "nesting_buffer": 4} if boxes else {}
+    ph.Simulation(
+        time_step=time_step,
+        time_step_nbr=steps,
+        cells=[cells] * ndim,
+        dl=[dl] * ndim,
+        interp_order=1,
+        model_options=["FullyKineticModel"],
+        c_over_va=1.0,
+        ecsim={"tolerance": 1e-12},
+        smallest_patch_size=8,
+        largest_patch_size=16,
+        diag_options={
+            "format": "phareh5",
+            "options": {"dir": f"{diag_dir}/{name}", "mode": "overwrite"},
+        },
+        strict=True,
+        **levels,
+    )
+    direction = np.array([0.6, 0.5, 0.3]) / np.sqrt(0.7)
+    b = dict(zip(["bx", "by", "bz"], map(uniform, 0.028 * direction)))
+    bulk = {f"vbulk{k}": uniform(flow * v_te * d) for k, d in zip("xyz", direction)}
+
+    def species(pop, seed):
+        return {
+            "charge": charge[pop],
+            "mass": mass[pop],
+            "density": uniform(1.0),
+            "nbr_part_per_cell": ppc,
+            "init": {"seed": seed, "position_seed": 1},
+            **bulk,
+            **{f"vth{k}": uniform(v_te / np.sqrt(mass[pop])) for k in "xyz"},
+        }
+
+    ph.MaxwellianFluidModel(
+        **b, protons=species("protons", 2), electrons=species("electrons", 3)
+    )
+    times = [0.0, steps * time_step]
+    for quantity in "EB":
+        ph.ElectromagDiagnostics(quantity=quantity, write_timestamps=times)
+    for pop in mass:
+        ph.ParticleDiagnostics(
+            quantity="domain", write_timestamps=times, population_name=pop
+        )
+        for quantity in ("density", "flux", "momentum_tensor"):
+            ph.FluidDiagnostics(
+                quantity=quantity, write_timestamps=times, population_name=pop
+            )
+    Simulator(ph.global_vars.sim).run().reset()
+    if cpp.mpi_rank() != 0:
+        return None
+    return [Plasma(name, time, nbr_levels, boxes) for time in times]
+
+
+class Plasma:
+    def __init__(self, name, time, nbr_levels, boxes):
+        self.name, self.time, self.nbr_levels, self.boxes = (
+            name,
+            time,
+            nbr_levels,
+            boxes,
+        )
+        self.particles = {pop: self._particles(pop) for pop in mass}
+
+    def _levels(self, file):
+        path = f"{diag_dir}/{self.name}/{file}.h5"
+        hierarchy = hierarchy_from(h5_filename=path, times=f"{self.time:.10f}")
+        return hierarchy.levels(self.time)
+
+    def _particles(self, pop):
+        """position in cells of level 0, velocity, charge in these cells, level, in an order that
+        does not depend on the patches"""
+        rows = []
+        for ilvl, level in self._levels(f"ions_pop_{pop}_domain").items():
+            for patch in level.patches:
+                p = patch.patch_datas[f"{pop}_domain"].dataset
+                x = (p.iCells.reshape(-1, ndim) + p.deltas.reshape(-1, ndim)) / 2**ilvl
+                w = p.weights.reshape(-1, 1) / 2 ** (ndim * ilvl)
+                box = patch.box
+                assert np.all(
+                    (x * 2**ilvl >= box.lower) & (x * 2**ilvl < box.upper + 1)
+                )
+                rows.append(
+                    np.hstack([x, p.v.reshape(-1, 3), w, np.full(w.shape, ilvl)])
+                )
+        rows = np.vstack(rows)
+        return rows[np.lexsort(rows[:, :ndim].T)]
+
+    def finest_level_at(self, x):
+        finest = np.zeros(len(x))
+        for ilvl, boxes in enumerate(self.boxes.values()):
+            for lower, upper in boxes.values():
+                cell = x * 2**ilvl
+                inside = (cell >= np.array(lower)) & (cell < np.array(upper) + 1)
+                finest[np.all(inside, axis=1)] = ilvl + 1
+        return finest
+
+    def moments(self, pop):
+        """{level: {density, vx, .., Mxx, ..: values on the nodes of the level}}"""
+        files = [
+            (q, f"ions_pop_{pop}_{q}") for q in ("density", "flux", "momentum_tensor")
+        ]
+        levels = {}
+        for _, file in files:
+            for ilvl, level in self._levels(file).items():
+                size = cells * 2**ilvl
+                for patch in level.patches:
+                    for name, pdata in patch.patch_datas.items():
+                        data = pdata.dataset[:]
+                        assert np.all(np.isfinite(data)), (name, ilvl)
+                        nodes = levels.setdefault(ilvl, {}).setdefault(
+                            name, np.full([size] * ndim, np.nan)
+                        )
+                        ghosts = pdata.ghosts_nbr
+                        inner = tuple(
+                            slice(g, n - g) for g, n in zip(ghosts, data.shape)
+                        )
+                        index = [
+                            np.arange(lower, upper + 2) % size
+                            for lower, upper in zip(patch.box.lower, patch.box.upper)
+                        ]
+                        nodes[np.ix_(*index)] = data[inner]
+        return levels
+
+
 class EcsimLevelsTest(SimulatorTest):
     def tearDown(self):
         super().tearDown()
@@ -213,6 +423,114 @@ class EcsimLevelsTest(SimulatorTest):
                 for fields in dumps or []:
                     self._check(fields)
                     self.assertLess(fields.largest("E"), 1e-13)
+
+    def test_plasma(self):
+        alone = {
+            flow: run_plasma(f"alone_{flow}", {}, flow, steps=1) for flow in [0, 1]
+        }
+        for region, flow in itertools.product(regions, alone):
+            with self.subTest(region=region, flow=flow):
+                boxes = regions[region]
+                refined = run_plasma(f"plasma_{region}_{flow}", boxes, flow)
+                if refined is None:
+                    continue
+                self._check_loading(refined[0], alone[flow][0], len(boxes))
+                self._check_particles(refined)
+                self._check_energy(f"plasma_{region}_{flow}", refined)
+                for plasma in refined:
+                    self._check_moments(plasma)
+                    self._check_finest_density(plasma)
+
+    def _check_loading(self, refined, alone, finer_levels):
+        """x is half a step ahead, of steps that differ"""
+        step = {True: 2 * dl / 2**finer_levels, False: 2 * dl}
+        for pop in mass:
+            found = []
+            for plasma, is_refined in ((refined, True), (alone, False)):
+                p = plasma.particles[pop]
+                x = p[:, :ndim] - 0.5 * step[is_refined] * p[:, ndim : 2 * ndim] / dl
+                order = np.lexsort(p[:, ndim : ndim + 3].T)
+                found.append((x[order] % cells, p[order, ndim:-1]))
+            np.testing.assert_array_equal(found[0][1], found[1][1])
+            away = np.abs(found[0][0] - found[1][0])
+            self.assertLess(np.minimum(away, cells - away).max(), 1e-12)
+
+    def _check_particles(self, dumps):
+        for pop in mass:
+            first, last = [plasma.particles[pop] for plasma in dumps]
+            for plasma, p in zip(dumps, (first, last)):
+                x, level = p[:, :ndim], p[:, -1]
+                np.testing.assert_array_equal(level, plasma.finest_level_at(x))
+                self.assertGreater(np.sum(level > 0), 0)
+            self.assertEqual(len(first), ppc * cells**ndim)
+            np.testing.assert_array_equal(np.sort(first[:, -2]), np.sort(last[:, -2]))
+
+    def _check_energy(self, name, dumps):
+        energies = []
+        for plasma in dumps:
+            kinetic = sum(
+                0.5 * m * (p[:, -2] * (p[:, ndim : ndim + 3] ** 2).sum(axis=1)).sum()
+                for (pop, m), p in zip(mass.items(), plasma.particles.values())
+            )
+            fields = Fields(name, plasma.time, plasma.nbr_levels)
+            energies.append((fields.energy(), kinetic))
+        drift = (sum(energies[1]) - sum(energies[0])) / energies[0][1]
+        print(f"{ndim}D {name}: energy drift {drift:.1e}")
+        self.assertLess(abs(drift), 1e-11)
+
+    def _check_finest_density(self, plasma):
+        """against a sum over the particles, 4 cells inside the finest level: none from the coarser
+        one there"""
+        finest = plasma.nbr_levels - 1
+        size = cells * 2**finest
+        time_step = 2 * dl / 2**finest
+        boxes = list(plasma.boxes.values())[-1].values()
+        for pop in mass:
+            p = plasma.particles[pop]
+            p = p[p[:, -1] == finest]
+            x = p[:, :ndim] * 2**finest
+            x -= 0.5 * time_step * p[:, ndim : 2 * ndim] / (dl / 2**finest)
+            cell = np.floor(x).astype(int)
+            expected = np.zeros([size] * ndim)
+            for corner in itertools.product([0, 1], repeat=ndim):
+                shape = np.where(np.array(corner) == 1, x - cell, 1 - (x - cell))
+                weight = p[:, -2] * 2 ** (ndim * finest) * shape.prod(axis=1)
+                np.add.at(expected, tuple(((cell + corner) % size).T), weight)
+            moments = plasma.moments(pop)[finest]
+            density = next(v for name, v in moments.items() if name.endswith("rho"))
+            for lower, upper in boxes:
+                inside = tuple(
+                    slice(2 * lo + 4, 2 * (up + 1) - 3) for lo, up in zip(lower, upper)
+                )
+                difference = np.abs(density[inside] - expected[inside])
+                self.assertGreater(difference.size, 0)
+                self.assertLess(difference.max(), 1e-12)
+
+    def _check_moments(self, plasma):
+        for pop, m in mass.items():
+            velocity = plasma.particles[pop][:, ndim : ndim + 3]
+            expected = m * velocity.var(axis=0).mean()
+            for ilvl, moments in plasma.moments(pop).items():
+                # on level 0, also where a finer level has the particles
+                known = np.isfinite(next(iter(moments.values())))
+                values = {
+                    name.removeprefix(f"{pop}_").lower(): v[known]
+                    for name, v in moments.items()
+                }
+                n = values["rho"]
+                if (
+                    ilvl == 0
+                ):  # the finest cells have one particle on average: some are empty
+                    self.assertGreater(n.min(), 0.1)
+                self.assertLess(abs(n.mean() - 1), 0.1)
+                temperature = np.mean(
+                    [
+                        values[f"m{k}{k}"].mean() / n.mean()
+                        - m * (values[f"f{k}"].mean() / n.mean()) ** 2
+                        for k in "xyz"
+                    ]
+                )
+                self.assertLess(abs(temperature / expected - 1), 0.15, (pop, ilvl))
 
     def _check(self, fields):
         largest_b = fields.largest("B")

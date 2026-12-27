@@ -127,16 +127,22 @@ class TestFullyKineticChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs ecsim"):
             make_sim(refinement_boxes={"L0": {"B0": [(10,), (20,)]}})
 
-    def test_ecsim_has_several_levels_in_vacuum_only(self):
+    def test_the_finest_cells_limit_the_speed(self):
+        # crosses 0.6 cell of level 0, 1.2 of level 1
         boxes = {"L0": {"B0": [(10,), (29,)]}}
-        sim = make_sim(refinement_boxes=boxes, ecsim=True)
-        make_model()
-        with self.assertRaisesRegex(ValueError, "no particles yet"):
-            check_fully_kinetic(sim)
-        global_vars.sim = None
-        sim = make_sim(refinement_boxes=boxes, ecsim=True)
-        MaxwellianFluidModel(protons=pop(1, 1.0, 0.0, 0.01), ey=uniform(1.0))
-        check_fully_kinetic(sim)
+        for refined in (False, True):
+            with self.subTest(refined=refined):
+                global_vars.sim = None
+                levels = {"refinement_boxes": boxes} if refined else {}
+                sim = make_sim(ecsim={"shift_passes": 0}, **levels)
+                make_model(vx=0.6 * dl / 0.002)
+                if refined:
+                    with self.assertRaisesRegex(ValueError, "finest dx"):
+                        check_fully_kinetic(sim)
+                else:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        check_fully_kinetic(sim)
 
     def test_three_levels_need_nesting(self):
         boxes = {"L0": {"B0": [(10,), (29,)]}, "L1": {"B0": [(30,), (49,)]}}

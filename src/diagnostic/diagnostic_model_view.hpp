@@ -6,6 +6,8 @@
 #include "mpi/mpi_utils.hpp"
 
 #include "amr/amr_constants.hpp"
+#include "amr/fk/composite_moments.hpp"
+#include "amr/fk/hierarchy_levels.hpp"
 #include "amr/physical_models/mhd_model.hpp"
 #include "amr/physical_models/hybrid_model.hpp"
 #include "amr/physical_models/fully_kinetic_model.hpp"
@@ -192,7 +194,55 @@ public:
             return tmpTensor_;
     }
 
-    void fillPopMomTensor(auto& lvl, auto const time, auto const popidx)
+    // completes what the domain particles of each patch gave
+    void fillPopMomTensor(int const minLvl, int const maxLvl, double const time,
+                          std::size_t const popidx)
+    {
+        if constexpr (solver::is_fully_kinetic_model_v<Model>)
+            if (this->hierarchy_.getNumberOfLevels() > 1)
+                return completeOverLevels_(popidx);
+
+        this->onLevels([&](auto& lvl) { fillPopMomTensor_(lvl, time, popidx); }, minLvl, maxLvl);
+    }
+
+    NO_DISCARD auto getCompileTimeResourcesViewList()
+    {
+        return std::forward_as_tuple(tmpField_, tmpVec_, tmpTensor_);
+    }
+
+    NO_DISCARD auto getCompileTimeResourcesViewList() const
+    {
+        return std::forward_as_tuple(tmpField_, tmpVec_, tmpTensor_);
+    }
+
+protected:
+    // a particle is on one level only: all of them are needed, see CompositeMoments
+    void completeOverLevels_(std::size_t const popidx)
+    {
+        auto constexpr dim = Super::GridLayout::dimension;
+        auto constexpr N   = core::detail::tensor_field_dim_from_rank<2>();
+        auto& ions         = this->model_.state.ions;
+
+        auto const levels = amr::fk::compositeLevelsOf<dim>(this->hierarchy_);
+        std::vector<amr::fk::LevelViews<dim>> views;
+        for (std::size_t l = 0; l < levels.size(); ++l)
+        {
+            auto& onLevel = views.emplace_back(levels[l].local.size());
+            amr::fk::forEachLocalPatch(
+                levels, l, *this->hierarchy_.getPatchLevel(static_cast<int>(l)),
+                *this->model_.resourcesManager,
+                [&](auto const i, auto const&) {
+                    for (std::uint8_t c = 0; c < N; ++c)
+                        onLevel[i].push_back(amr::fk::viewOf<typename Super::GridLayout>(
+                            ions[popidx].momentumTensor()[c],
+                            levels[l].patches[levels[l].local[i]].box, amr::fk::Quantity::node, 0));
+                },
+                ions);
+        }
+        amr::fk::CompositeMoments<dim>{levels, N}(views);
+    }
+
+    void fillPopMomTensor_(auto& lvl, double const time, std::size_t const popidx)
     {
         using value_type = TensorFieldT::value_type;
         auto constexpr N = core::detail::tensor_field_dim_from_rank<2>();
@@ -213,17 +263,6 @@ public:
                             ions[popidx].momentumTensor()[c].size() * sizeof(value_type));
     }
 
-    NO_DISCARD auto getCompileTimeResourcesViewList()
-    {
-        return std::forward_as_tuple(tmpField_, tmpVec_, tmpTensor_);
-    }
-
-    NO_DISCARD auto getCompileTimeResourcesViewList() const
-    {
-        return std::forward_as_tuple(tmpField_, tmpVec_, tmpTensor_);
-    }
-
-protected:
     void declareMomentumTensorAlgos()
     {
         auto& rm = *this->model_.resourcesManager;

@@ -3,6 +3,7 @@
 
 #include "amr/fk/composite_fill.hpp"
 #include "amr/fk/composite_levels.hpp"
+#include "amr/fk/composite_unknowns.hpp"
 #include "amr/fk/composite_volumes.hpp"
 #include "amr/fk/level_exchange.hpp"
 
@@ -17,17 +18,6 @@
 
 namespace PHARE::amr::fk
 {
-/** fn(level, local patch, component) */
-template<std::size_t dim>
-void forEachArray(CompositeLevels<dim> const& levels, Quantity const quantity, auto&& fn)
-{
-    for (std::size_t l = 0; l < levels.size(); ++l)
-        for (std::size_t i = 0; i < levels[l].local.size(); ++i)
-            for (std::size_t c = 0; c < nbrComponents(quantity); ++c)
-                fn(l, i, c);
-}
-
-
 /** Gives all the patches holding a sample of level l the value its owner has. For initial values:
  * a function of the position is not the same to the last bit on both sides of the domain. */
 template<std::size_t dim>
@@ -62,8 +52,7 @@ void copyFromOwners(CompositeLevels<dim> const& levels, std::size_t const l,
  * times the volume of its cells. It is symmetric, but for the rotation in R, in the scalar product
  * where an unknown weighs its volume, weights(): the scaling the solver needs.
  *
- * Vectors hold the unknowns of the patches of this rank: level, patch, component. An unknown shared
- * by patches has one entry in each, all with the same bits.
+ * Vectors hold the unknowns of the patches of this rank, see CompositeUnknowns.
  *
  * Volumes are in cells of level 0. The curl only needs the samples of a patch, without ghosts: each
  * face counts on one patch, and the transposed fill adds what the patches give to a sample.
@@ -90,15 +79,14 @@ public:
         : levels_{levels}
         , work_{std::move(work)}
         , fill_{levels, Quantity::electric}
+        , unknowns_{levels, Quantity::electric, fill_, work_.J}
     {
         for (std::size_t l = 0; l < levels.size(); ++l)
         {
-            cellVolumes_.push_back(1. / (std::size_t{1} << (dim * l)));
             auto& inverse = inverseMeshSizes_.emplace_back();
             for (std::size_t d = 0; d < dim; ++d)
                 inverse[d] = (1 << l) / meshSize[d];
         }
-        findUnknowns_();
         findFaces_(volumeOf);
     }
 
@@ -109,27 +97,14 @@ public:
     }
 
 
-    std::size_t size() const { return volumes_.size(); }
+    std::size_t size() const { return unknowns_.size(); }
 
-    // of the unknowns, over the number of patches holding them
-    Vector const& weights() const { return weights_; }
+    Vector const& weights() const { return unknowns_.weights(); }
 
-
-    void toVector(Views const& f, Vector& values) const
-    {
-        values.resize(size());
-        forEachUnknown_([&](std::size_t const n, View<dim> const& view,
-                            std::size_t const at) { values[n] = view.data[at]; },
-                        f);
-    }
+    void toVector(Views const& f, Vector& values) const { unknowns_.toVector(f, values); }
 
     // on the unknowns only
-    void toViews(Vector const& values, Views const& f) const
-    {
-        forEachUnknown_([&](std::size_t const n, View<dim> const& view,
-                            std::size_t const at) { view.data[at] = values[n]; },
-                        f);
-    }
+    void toViews(Vector const& values, Views const& f) const { unknowns_.toViews(values, f); }
 
     // E on all the samples the curls and the particles read
     void fillE(Vector const& values, Views const& E)
@@ -147,10 +122,10 @@ public:
         if (response)
         {
             response();
-            timesCellVolumes_(massCoef);
+            timesCellVolumes(work_.J, massCoef);
         }
         else
-            zeroJ_();
+            setAll(work_.J, 0.);
 
         forEachPatch_([&](std::size_t const l, std::size_t const i, Faces const& faces) {
             auto const& inverse = inverseMeshSizes_[l];
@@ -166,7 +141,7 @@ public:
     // out = in + coef V^-1 transpose(C Q) D B: Ampere's law without current
     void addCurlB(Vector const& in, Views const& B, double const coef, Vector& out)
     {
-        zeroJ_();
+        setAll(work_.J, 0.);
         forEachPatch_([&](std::size_t const l, std::size_t const i, Faces const& faces) {
             for (auto const& face : faces.weighted)
                 addTransposedCurl_(face, faces, inverseMeshSizes_[l], work_.J[l][i],
@@ -180,7 +155,7 @@ public:
     // density
     void addDeposit(Vector const& in, double const coef, Vector& out)
     {
-        timesCellVolumes_(coef);
+        timesCellVolumes(work_.J, coef);
         fromJ_(in, out);
     }
 
@@ -206,11 +181,9 @@ public:
     std::array<double, 2> energies(Views const& E, Views const& B) const
     {
         std::array<double, 2> energy{0., 0.};
-        forEachUnknown_(
-            [&](std::size_t const n, View<dim> const& view, std::size_t const at) {
-                energy[0] += 0.5 * weights_[n] * view.data[at] * view.data[at];
-            },
-            E);
+        unknowns_.forEach(E, [&](std::size_t const n, auto const& view, std::size_t const at) {
+            energy[0] += 0.5 * weights()[n] * view.data[at] * view.data[at];
+        });
         forEachPatch_([&](std::size_t const l, std::size_t const i, Faces const& faces) {
             for (auto const& face : faces.weighted)
             {
@@ -279,91 +252,23 @@ private:
     }
 
 
-    void zeroJ_() const
-    {
-        forEachArray(levels_, Quantity::electric, [&](auto l, auto i, auto c) {
-            auto const& view = work_.J[l][i][c];
-            std::fill_n(view.data, view.box.size(), 0.);
-        });
-    }
-
-    void timesCellVolumes_(double const coef) const
-    {
-        forEachArray(levels_, Quantity::electric, [&](auto l, auto i, auto c) {
-            auto const& view = work_.J[l][i][c];
-            for (std::size_t n = 0; n < view.box.size(); ++n)
-                view.data[n] *= coef * cellVolumes_[l];
-        });
-    }
-
     void fromJ_(Vector const& in, Vector& out)
     {
         fill_.transpose(work_.J);
         out.resize(size());
-        forEachUnknown_([&](std::size_t const n, View<dim> const& view,
-                            std::size_t const at) { out[n] = in[n] + view.data[at] / volumes_[n]; },
-                        work_.J);
+        auto const& volumes = unknowns_.volumes();
+        unknowns_.forEach(work_.J,
+                          [&](std::size_t const n, auto const& view, std::size_t const at) {
+                              out[n] = in[n] + view.data[at] / volumes[n];
+                          });
     }
 
-
-    // fn(entry of the vectors, array of f, index in it)
-    void forEachUnknown_(auto&& fn, Views const& f) const
-    {
-        std::size_t n = 0, array = 0;
-        forEachArray(levels_, Quantity::electric, [&](auto l, auto i, auto c) {
-            auto const& view = f[l][i][c];
-            for (auto const at : unknowns_[array])
-                fn(n++, view, at);
-            ++array;
-        });
-    }
 
     void forEachPatch_(auto&& fn) const
     {
         for (std::size_t l = 0; l < levels_.size(); ++l)
             for (std::size_t i = 0; i < levels_[l].local.size(); ++i)
                 fn(l, i, faces_[l][i]);
-    }
-
-
-    void findUnknowns_()
-    {
-        std::vector<std::size_t> holders;
-        forEachArray(levels_, Quantity::electric, [&](auto l, auto i, auto c) {
-            auto const p = levels_[l].local[i];
-            Centering<dim> const centering{Quantity::electric, c};
-            Box<dim> const samples = centering.samplesOf(levels_[l].patches[p].box);
-
-            auto& indexes = unknowns_.emplace_back();
-            for (auto const& box : without(levels_.inside(l, centering, samples),
-                                           levels_.covered(l, centering, samples)))
-                forEachPoint(box, [&](auto const& sample) {
-                    indexes.push_back(work_.E[l][i][c].index(sample));
-                    holders.push_back(nbrHolders_(l, centering, sample));
-                });
-        });
-
-        zeroJ_();
-        forEachArray(levels_, Quantity::electric, [&](auto l, auto i, auto c) {
-            addCellVolumes(levels_, l, levels_[l].local[i], Centering<dim>{Quantity::electric, c},
-                           cellVolumes_[l], work_.J[l][i][c]);
-        });
-        fill_.transpose(work_.J);
-        volumes_.resize(holders.size());
-        toVector(work_.J, volumes_);
-        weights_ = volumes_;
-        for (std::size_t n = 0; n < weights_.size(); ++n)
-            weights_[n] /= holders[n];
-    }
-
-    std::size_t nbrHolders_(std::size_t const l, Centering<dim> const& centering,
-                            Point<dim> const& sample) const
-    {
-        std::size_t n = 0;
-        for (auto const& patch : levels_[l].patches)
-            for (auto const& shift : levels_[l].shifts)
-                n += core::isIn(sample, core::shift(centering.samplesOf(patch.box), shift));
-        return n;
     }
 
 
@@ -395,7 +300,7 @@ private:
                                                      [](auto const& cells) { return cells; });
                     forEachPoint(samples, [&](auto const& sample) {
                         Face face{c, B.index(sample), {}, 0.};
-                        face.volume = volumeOf(levels_, l, c, sample, cellVolumes_[l]);
+                        face.volume = volumeOf(levels_, l, c, sample, cellVolume<dim>(l));
                         if (face.volume == 0.)
                             return;
                         auto const& differences = faces.differences[c];
@@ -422,11 +327,9 @@ private:
     CompositeLevels<dim> const& levels_;
     Work work_;
     CompositeFill<dim> fill_;
-    std::vector<double> cellVolumes_;                       // by level
+    CompositeUnknowns<dim> unknowns_;
     std::vector<std::array<double, dim>> inverseMeshSizes_; // by level
-    std::vector<std::vector<std::size_t>> unknowns_; // of each array, in the order of forEachArray
-    Vector volumes_, weights_;
-    std::vector<std::vector<Faces>> faces_; // [level][local patch]
+    std::vector<std::vector<Faces>> faces_;                 // [level][local patch]
 };
 
 } // namespace PHARE::amr::fk

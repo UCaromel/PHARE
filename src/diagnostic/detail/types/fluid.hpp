@@ -92,11 +92,6 @@ void FluidDiagnosticWriter<H5Writer>::compute(DiagnosticProperties& diagnostic)
     // at this time, levelGhostPartsNew is emptied and not yet filled
     // and the former levelGhostPartsNew has been moved to levelGhostPartsOld
 
-    auto const fill_all_schedules = [&](auto& lvl) {
-        for (std::size_t i = 0; i < ions.size(); ++i)
-            modelView.fillPopMomTensor(lvl, h5Writer.timestamp(), i);
-    };
-
     auto const interpolate_domain = [&](auto& pop, auto& layout, auto&&...) {
         auto& pop_momentum_tensor = pop.momentumTensor();
         pop_momentum_tensor.zero();
@@ -116,7 +111,8 @@ void FluidDiagnosticWriter<H5Writer>::compute(DiagnosticProperties& diagnostic)
             },
             minLvl, maxLvl);
 
-        modelView.onLevels(fill_all_schedules, minLvl, maxLvl);
+        for (std::size_t i = 0; i < ions.size(); ++i)
+            modelView.fillPopMomTensor(minLvl, maxLvl, h5Writer.timestamp(), i);
 
         modelView.visitHierarchy(
             [&](auto& layout, auto&&...) {
@@ -138,9 +134,7 @@ void FluidDiagnosticWriter<H5Writer>::compute(DiagnosticProperties& diagnostic)
             modelView.visitHierarchy(
                 [&](auto& layout, auto&&...) { interpolate_domain(pop, layout); }, minLvl, maxLvl);
 
-            modelView.onLevels(
-                [&, i = i](auto& lvl) { modelView.fillPopMomTensor(lvl, h5Writer.timestamp(), i); },
-                minLvl, maxLvl);
+            modelView.fillPopMomTensor(minLvl, maxLvl, h5Writer.timestamp(), i);
 
             modelView.visitHierarchy(
                 [&](auto& layout, auto&&...) { interpolate_ghost(pop, layout); }, minLvl, maxLvl);

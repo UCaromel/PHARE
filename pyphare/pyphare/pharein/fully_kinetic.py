@@ -178,12 +178,6 @@ def check_fully_kinetic(sim):
 
     if all(np.all(n == 0) for n in density.values()):
         return  # vacuum
-    if sim.max_nbr_levels > 1:
-        raise ValueError(
-            "Error: FullyKineticModel has no particles yet with several levels, densities must be"
-            " zero"
-        )
-
     # E starts at zero, so the Gauss residual div E - c^2 rho stays at -c^2 rho(t=0): a charge
     # density present at t=0 is invisible to the fields, a frozen neutralizing background.
     # Until E^0 can be initialized (Poisson), refuse a local charge separation.
@@ -220,6 +214,8 @@ def check_fully_kinetic(sim):
         problems.append(f"total plasma frequency times dt = {w_p * dt:.3f}")
 
     nbr_cells = np.prod(sim.cells)
+    # a particle may cross one cell of its level per step
+    finest_dl = dl / 2 ** (sim.max_nbr_levels - 1)
     for name, pop in pops.items():
         omega_c = abs(pop["charge"]) * B.max() / pop["mass"]
         if omega_c * dt > accurate_cyclotron_period:
@@ -230,15 +226,15 @@ def check_fully_kinetic(sim):
         tail = np.sqrt(2 * np.log(nbr_cells * pop["nbrParticlesPerCell"])) + 1
         for d, k in enumerate(directions):
             bulk = np.abs(vbulk[name][k]).max()
-            if bulk * dt >= dl[d]:
+            if bulk * dt >= finest_dl[d]:
                 raise ValueError(
-                    f"Error: {name} bulk velocity times dt = {bulk * dt:.3g} >= d{k}"
+                    f"Error: {name} bulk velocity times dt = {bulk * dt:.3g} >= finest d{k}"
                 )
             fastest = (np.abs(vbulk[name][k]) + tail * vth[name][k]).max()
-            if fastest * dt >= dl[d]:
+            if fastest * dt >= finest_dl[d]:
                 problems.append(
                     f"{name} thermal velocity: (|v_bulk| + {tail:.1f} v_th) dt ="
-                    f" {fastest * dt:.3g} >= d{k}, tail particles will stop the run"
+                    f" {fastest * dt:.3g} >= finest d{k}, tail particles will stop the run"
                 )
 
         speed = max(np.abs(vbulk[name][k]).max() for k in "xyz") + 3 * max(
