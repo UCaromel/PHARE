@@ -40,7 +40,10 @@ ph.MHDModel(
     bx=lambda x, y: 1.0 + 0.2 * np.cos(ky * y),
     by=lambda x, y: 0.3 * np.sin(kx * x),
     bz=lambda x, y: 0.25 * np.cos(kx * x),
-    p=lambda x, y: 1.0 + 0.25 * np.cos(kx * x) * np.sin(ky * y),
+    # of the ions: the whole one less Te n
+    p=lambda x, y: 1.0
+    + 0.25 * np.cos(kx * x) * np.sin(ky * y)
+    - 0.1 * (1.0 + 0.3 * np.sin(kx * x) * np.cos(ky * y)),
     protons={
         "mass": 1.0,
         "fraction": 0.8,

@@ -113,7 +113,8 @@ consequences: :doc:`/numerics/mhd_finite_volume`):
 * ``hall``: ``True`` or ``False`` (default ``False``);
 * ``gamma``: adiabatic index, greater than 1 (default 5/3);
 * ``Te``: isothermal electron temperature, finite and >= 0 (default 0, cold electrons);
-  ``Te > 0`` needs ``hall=True``;
+  ``Te > 0`` needs ``hall=True``. In a run with both models the default is the ``Te`` of
+  ``ElectronModel``, and only 0 may be given instead (:doc:`electrons`);
 * ``eta``, ``nu``: resistivity and hyper-resistivity (default 0; ``nu`` needs ``hall=True``),
   with ``hyper_mode``: ``"constant"`` (default) or ``"spatial"``;
 * ``density_floor``, ``hall_limiter``: a larger density under the Hall term where the plasma is
@@ -184,7 +185,8 @@ pressure of the fluid only (the magnetic pressure is not included in it), and
 ``Te > 0`` the stored ``p`` is the ion pressure and the isothermal electrons
 contribute the pressure :math:`p_e = Te\, n`; they stiffen the sound speed to
 :math:`c_0^2 = (\gamma p + Te\, n)/n`. ``pressure_floor`` and the pressure of an
-``inner_boundary`` are then ion pressures too.
+``inner_boundary`` are then ion pressures too. This is the default of a run with both
+models: if you know the total pressure :math:`P`, give :math:`P - Te\, n`.
 
 
 Describing the initial fluid

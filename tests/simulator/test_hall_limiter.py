@@ -389,7 +389,7 @@ class MHDLowDensityTest(HallLimiterTest):
             name,
             nbr_steps,
             density=self.n,
-            pressure=self.n,
+            pressure=0.9 * self.n,  # of the ions: n with the electrons, of Te = 0.1
             electrons=electrons,
             model_options=["MHDModel", "HybridModel"],
             max_mhd_level=1,

@@ -13,7 +13,8 @@ import numpy as np
 from pyphare.simulator.simulator import Simulator, startMPI
 from tests.simulator import coupled_utils as cu
 startMPI()
-Simulator(cu.config(ppc=4, {kwargs})).initialize()
+# the electrons in the pressure of the MHD level: it may be less than theirs
+Simulator(cu.config(ppc=4, Te=0.0, {kwargs})).initialize()
 """
 
 

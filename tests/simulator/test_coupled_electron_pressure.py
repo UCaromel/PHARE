@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
-# Isothermal electrons apart in the energy of the MHD levels of a run with both models:
-# Simulation(Te=...) equal to the Te of the ElectronModel. The pressure of the MHD state is then that
+# Isothermal electrons apart in the energy of the MHD levels of a run with both models, the default:
+# they have the Te of the ElectronModel. The pressure of the MHD state is then that
 # of the ions, which the spawn takes as it is. The electron pressure term of Ohm's law is a gradient,
 # so it may change no B1: at the border of level 1 only if the E handed back to level 0 is without it,
 # as the E of level 0 is.
@@ -13,10 +13,6 @@ import numpy as np
 from pyphare.pharein import global_vars
 from pyphare.simulator.simulator import Simulator, startMPI
 from tests.simulator import coupled_utils as cu
-
-
-def electron_energy(rho):
-    return cu.Te * rho * np.log(rho)
 
 
 class CoupledElectronPressureTest(unittest.TestCase):
@@ -33,24 +29,19 @@ class CoupledElectronPressureTest(unittest.TestCase):
         self.simulator.initialize()
         return self.simulator.data_wrangler()
 
-    def ion_pressure(self, patch, i, j):
-        """from Etot1, the electron energy taken out (cell_state takes Te n from a whole pressure)"""
-        rho = patch["rho"].at(i, j)
-        n, _, Pi, _ = cu.cell_state(patch, i, j, self.pops)
-        return Pi + cu.Te * rho - (cu.gamma - 1) * electron_energy(rho)
-
     def test_the_pressure_is_that_of_the_ions(self):
         """p of the deck on level 0, and in the particles of level 1"""
         ppc = 100
-        dw = self.initialized(cu.config(ppc=ppc, Te=cu.Te))
+        sim = cu.config(ppc=ppc, p=cu.pressure)
+        self.assertEqual(sim.Te, cu.Te)
+        dw = self.initialized(sim)
         self.pops = cu.populations(ppc)
         (coarse,) = cu.mhd_state(dw, 0)
         for i in range(32):
             for j in range(32):
                 x, y = (i + 0.5) * cu.dl[0], (j + 0.5) * cu.dl[1]
-                self.assertAlmostEqual(
-                    self.ion_pressure(coarse, i, j), cu.pressure(x, y), delta=1e-13
-                )
+                _, _, Pi, _ = cu.cell_state(coarse, i, j, self.pops)
+                self.assertAlmostEqual(Pi, cu.pressure(x, y), delta=1e-13)
 
         particles = dw.getPatchLevel(1).getParticles()
         by_pop = {
@@ -60,8 +51,7 @@ class CoupledElectronPressureTest(unittest.TestCase):
         for patch in cu.mhd_state(dw, 1):
             for i in patch["rho"].amr_range(0, 0):
                 for j in patch["rho"].amr_range(1, 0):
-                    n, V, _, _ = cu.cell_state(patch, i, j, self.pops)
-                    Pi = self.ion_pressure(patch, i, j)
+                    n, V, Pi, _ = cu.cell_state(patch, i, j, self.pops)
                     pressure, variance = 0.0, 0.0
                     for name, pop in self.pops.items():
                         w, v, _ = by_pop[name][(i, j)]

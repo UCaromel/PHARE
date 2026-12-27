@@ -30,6 +30,7 @@ ph.Simulation(
     riemann="Rusanov",
     mhd_timestepper="TVDRK3",
     hall=True,
+    Te=0.0,  # the electrons in the pressure of the MHD level: test_mhd_hybrid.cpp counts them there
     # the Ohm's law of the hybrid level, which the E of the MHD level takes too
     resistivity=0.05,
     hyper_resistivity=0.01,

@@ -932,6 +932,12 @@ TEST(MHDHybridThreeLevels, TwoCoarseStepsLeaveLevel2FiniteAndTheDataWhereItBelon
                          idOf(hybRM, Strategy::stratName + "_mirrorPressureTerm")};
     for (auto const& pop : s.ions)
         mirror.insert(idOf(hybRM, pop.name()));
+    // with the electrons apart in the MHD energy (the default), level 1 also gets its electron
+    // pressure term from level 0
+    auto const& mhdSolver = PHARE::initializer::PHAREDictHandler::INSTANCE()
+                                .dict()["simulation"]["algo"]["fv_method"];
+    if (cppdict::get_value(mhdSolver, "electron_temperature", 0.) > 0)
+        mirror.insert(idOf(hybRM, s.electrons.pressureTerm().name()));
     EXPECT_EQ(allocated(sim, 0, hybIds), mirror) << names(allocated(sim, 0, hybIds));
 
     // the particle arrays of level 0 stay empty

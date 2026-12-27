@@ -1075,11 +1075,16 @@ class TestCoupledSimulation(unittest.TestCase):
         """the MHD energy in a restart file holds the electron energy of its Te"""
         from pyphare.pharein.simulation import deserialize, serialize
 
+        def deck(electrons=0.2, **kwargs):
+            sim = self.simulation(hall=True, **kwargs)
+            ph.ElectronModel(closure="isothermal", Te=electrons)
+            return sim
+
         def file_of(**kwargs):  # what a restart file gives back
-            return deserialize(serialize(self.simulation(hall=True, **kwargs)))
+            return deserialize(serialize(deck(**kwargs)))
 
         def accepted(file, **kwargs):
-            sim = self.simulation(hall=True, **kwargs)
+            sim = deck(**kwargs)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 restartable = sim.is_restartable_compared_to(file)
@@ -1087,20 +1092,20 @@ class TestCoupledSimulation(unittest.TestCase):
                 self.assertIn("Te current(", out.getvalue())
             return restartable
 
-        on, off = file_of(Te=0.2), file_of()
+        on, off = file_of(), file_of(Te=0.0)
         self.assertEqual((on.Te, off.Te), (0.2, 0.0))
+        self.assertTrue(accepted(on))
         self.assertTrue(accepted(on, Te=0.2))
-        self.assertTrue(accepted(off))
         self.assertTrue(accepted(off, Te=0.0))
-        self.assertFalse(accepted(on, Te=0.3))
-        self.assertFalse(accepted(on))
-        self.assertFalse(accepted(off, Te=0.2))
+        self.assertFalse(accepted(on, electrons=0.3))
+        self.assertFalse(accepted(on, Te=0.0))
+        self.assertFalse(accepted(off))
 
         # written before the parameter existed: no electron energy in it
         older = file_of()
         del vars(older)["Te"]
-        self.assertTrue(accepted(older))
-        self.assertFalse(accepted(older, Te=0.2))
+        self.assertTrue(accepted(older, Te=0.0))
+        self.assertFalse(accepted(older))  # the default does not switch it silently
 
     def test_diagnostics_format(self):
         self.simulation(diag_options={"format": "phareh5", "options": {"dir": "."}})
@@ -1394,10 +1399,10 @@ class TestCoupledSimulation(unittest.TestCase):
             )
 
     def test_the_electrons_of_the_mhd_levels(self):
-        """Te of the Simulation: 0, or that of the ElectronModel"""
+        """Te of the Simulation: that of the ElectronModel, or 0 if asked for"""
         from pyphare.pharein.initialize import mhd
 
-        for asked, given in ((None, 0.0), (0.0, 0.0), (0.3, 0.3)):
+        for asked, given in ((None, 0.3), (0.0, 0.0), (0, 0.0), (0.3, 0.3)):
             sim = self.simulation(**({} if asked is None else {"Te": asked}))
             ph.ElectronModel(closure="isothermal", Te=0.3)
             dp = FakeDictPopulator()
@@ -1406,9 +1411,35 @@ class TestCoupledSimulation(unittest.TestCase):
             self.assertEqual(dp.calls[fv + "electron_temperature"], given)
             self.assertFalse(dp.calls[fv + "electron_pressure_in_E"])
 
+            self.assertIn("ION" if given else "TOTAL", mhd.coupled_pressure_message(sim))
+
         self.simulation(Te=0.2)
         with self.assertRaisesRegex(ValueError, "must be the Te"):
             ph.ElectronModel(closure="isothermal", Te=0.3)
+
+        self.simulation()
+        with self.assertRaisesRegex(ValueError, "'Te'"):
+            ph.ElectronModel(closure="isothermal", Te=-0.3)
+
+    def test_the_electrons_of_runs_with_one_model(self):
+        """MHD alone has none unless asked for, whatever a hybrid run has"""
+        alone = {"model_options": ["MHDModel"], "max_mhd_level": 2}
+        self.assertEqual(self.simulation(**alone).Te, 0.0)
+        self.assertEqual(self.simulation(Te=0.2, **alone).Te, 0.2)
+        sim = self.simulation(model_options=["HybridModel"], max_mhd_level=0)
+        ph.ElectronModel(closure="isothermal", Te=0.3)
+        self.assertEqual(sim.Te, 0.0)
+
+    def test_the_electrons_of_diagnostics_declared_before_them(self):
+        """the files say the Te the run has"""
+        from pyphare.pharein.initialize import general
+
+        sim = self.simulation(diag_options={"format": "phareh5", "options": {"dir": "."}})
+        ph.MHDDiagnostics(quantity="P", write_timestamps=[0.0])
+        ph.ElectronModel(closure="isothermal", Te=0.3)
+        general.populate_diagnostics(FakeDictPopulator(), sim, "")
+        (diag,) = sim.diagnostics.values()
+        self.assertEqual(diag.attributes["electron_temperature"], 0.3)
 
     def test_the_refinement_limiter_is_on_by_default(self):
         """and in no other run; "none" is allowed when asked for"""

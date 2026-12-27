@@ -37,7 +37,7 @@ def config():
         density=1.0,
         vx=0.0,
         bx=1.0,
-        p=1.0,
+        p=0.9,  # of the ions
         protons={"nbr_part_per_cell": 10, "init": {"seed": 2026}},
     )
     ph.ElectronModel(closure="isothermal", Te=0.1)

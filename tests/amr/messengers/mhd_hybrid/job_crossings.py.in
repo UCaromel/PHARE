@@ -78,7 +78,7 @@ ph.MHDModel(
     bx=lambda x, y: 1.0 + 0 * x,
     by=lambda x, y: 0 * x,
     bz=lambda x, y: 0 * x,
-    p=lambda x, y: 1.0 + 0 * x,
+    p=lambda x, y: 1.0 - 0.1 * density(x, y),  # of the ions: 1 with the electrons
     protons={
         "mass": 1.0,
         "fraction": 0.8,

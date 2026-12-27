@@ -31,7 +31,7 @@ ph.MHDModel(
     b1x=lambda x, y: 0 * x,
     b1y=lambda x, y: 0 * x,
     b1z=lambda x, y: 0 * x,
-    p=lambda x, y: 1.2 + 0 * x,
+    p=lambda x, y: 1.0 + 0 * x,  # of the ions: 1.2 with the electrons
     protons={
         "mass": 1.0,
         "charge": 1.0,

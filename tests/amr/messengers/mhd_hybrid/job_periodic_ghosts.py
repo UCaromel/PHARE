@@ -33,7 +33,7 @@ if case == "one_direction":
                 "density": 1.0,
                 "velocity": velocity,
                 "B": B,
-                "pressure": 1.0,
+                "pressure": 0.9,  # of the ions, as below
             },
             "xupper": {"type": "open"},
         }
@@ -84,7 +84,7 @@ ph.MHDModel(
     bx=B[0],
     by=B[1],
     bz=B[2],
-    p=lambda x, y: 1.0 + 0.1 * wave(x, y),
+    p=lambda x, y: 0.9 + 0.08 * wave(x, y),  # of the ions: 1 + 0.1 wave with the electrons
     protons={"nbr_part_per_cell": 10, "init": {"seed": 2026}},
 )
 ph.ElectronModel(closure="isothermal", Te=0.1)

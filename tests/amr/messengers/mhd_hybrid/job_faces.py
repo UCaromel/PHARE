@@ -10,7 +10,7 @@ import pyphare.pharein as ph
 from pyphare.core.box import Box
 
 cells = (24, 16)
-density, pressure = 1.0, 1.0
+density, pressure = 1.0, 0.9  # of the ions: 1 with the electrons
 velocity = (4.0, 0.0, 0.0)
 B = (0.5, 0.4, 0.3)
 

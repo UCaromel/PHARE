@@ -123,6 +123,8 @@ def populate_diagnostics(dp, sim, serialized_sim):
     diag_path = "simulation/diagnostics/"
     for diag in list(sim.diagnostics.values()):
         diag.attributes["serialized_simulation"] = serialized_sim
+        if "electron_temperature" in diag.attributes:
+            diag.attributes["electron_temperature"] = sim.Te
 
         name_path = diag_path + diag.type + "/" + diag.name + "/"
         dp.add_string(name_path + "type", diag.type)

@@ -310,6 +310,8 @@ class MHDDiagnostics(Diagnostics):
             self.quantity = "/mhd/" + kwargs["quantity"]
 
         self.attributes["heat_capacity_ratio"] = global_vars.sim.gamma
+        # in a run with both models the ElectronModel may not be declared yet: see
+        # populate_diagnostics
         self.attributes["electron_temperature"] = global_vars.sim.Te
 
     def to_dict(self):

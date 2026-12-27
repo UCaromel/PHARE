@@ -121,10 +121,10 @@ std::map<Face, std::array<double, 5>> handedFluxes(CoupledSimulator& sim)
     return fluxes;
 }
 
-// (E x B0)_d at the same faces, E the mean over the step of what the Faraday law of level 1 applied
-std::map<Face, double> meanExB0(CoupledSimulator& sim, Vec const& B0)
+// (E x B0)_d at the same faces, E a mean over the step kept by the hybrid solver of level 1
+std::map<Face, double> crossB0(CoupledSimulator& sim, std::string const& meanE, Vec const& B0)
 {
-    HybVecField E{"PPC_fluxSumE", PHARE::core::HybridQuantity::Vector::E};
+    HybVecField E{meanE, PHARE::core::HybridQuantity::Vector::E};
     std::map<Face, double> values;
     for (auto& patch :
          sim.getHybridModel()->resourcesManager->enumerate(*sim.hierarchy->getPatchLevel(1), E))
@@ -146,6 +146,18 @@ std::map<Face, double> meanExB0(CoupledSimulator& sim, Vec const& B0)
                         = 0.5 * (at(2, i, j) + at(2, i + 1, j)) * B0[0] - at(0, i, j) * B0[2];
             }
     }
+    return values;
+}
+
+// the same, E being the one the energy flux handed back is made with: what the Faraday law of level
+// 1 applied, less the electron pressure term when the MHD energy carries the electrons apart
+std::map<Face, double> meanExB0(CoupledSimulator& sim, Vec const& B0)
+{
+    auto values = crossB0(sim, "PPC_fluxSumE", B0);
+    if (cppdict::get_value(dict()["simulation"]["algo"]["fv_method"], "electron_temperature", 0.)
+        > 0)
+        for (auto const& [face, value] : crossB0(sim, "PPC_pressureSum", B0))
+            values.at(face) -= value;
     return values;
 }
 

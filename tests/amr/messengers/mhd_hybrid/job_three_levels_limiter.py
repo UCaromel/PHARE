@@ -45,7 +45,7 @@ ph.MHDModel(
     bx=band(1.0, 0.6),
     by=lambda x, y: 0.0 * x,
     bz=band(0.5, 0.0),
-    p=band(1.0, 0.6),
+    p=band(0.9, 0.55),  # of the ions: 1 and 0.6 with the electrons
     protons={
         "mass": 1.0,
         "nbr_part_per_cell": 20,

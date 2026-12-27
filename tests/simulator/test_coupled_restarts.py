@@ -113,7 +113,7 @@ def tagging_deck(seed=2026, external_field=None, **kwargs):
         vx=cu.vx,
         vy=cu.vy,
         vz=cu.vz,
-        p=cu.pressure,
+        p=cu.ion_pressure,
         **cu.evolved_field(lambda x, y: 1.0 + 0 * x, lambda x, y: 0.0 * x, bump),
         **cu.populations(10, seed),
     )
@@ -272,16 +272,17 @@ class CoupledRestartTest(unittest.TestCase):
         )
 
     def test_electron_temperature(self):
-        """Te of Simulation: the restarted run goes on alike, and a restart with another Te, or
-        without it, is refused when the file is read"""
+        """Te of Simulation: the restarted run goes on alike, and a restart with another Te is
+        refused when the file is read. The default is that of the ElectronModel: a run written
+        with Te=0 does not go on with it unawares"""
         name = "electrons"
-        self.check(boxes_deck, name, 2, Te=cu.Te)
-        self.assertRestartRefused(name, {})
-        with mock.patch.object(cu, "Te", 2 * cu.Te):  # that of the ElectronModel too
-            self.assertRestartRefused(name, {"Te": cu.Te})
+        self.check(boxes_deck, name, 2)
+        self.assertRestartRefused(name, {"Te": 0.0})
+        with mock.patch.object(cu, "Te", 2 * cu.Te):  # that of the ElectronModel
+            self.assertRestartRefused(name, {})
 
-        self.check(boxes_deck, "no_electrons", 2)
-        self.assertRestartRefused("no_electrons", {"Te": cu.Te})
+        self.check(boxes_deck, "no_electrons", 2, Te=0.0)
+        self.assertRestartRefused("no_electrons", {})
 
     def assertRestartRefused(self, name, electrons):
         restart = {

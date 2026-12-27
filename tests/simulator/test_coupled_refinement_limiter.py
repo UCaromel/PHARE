@@ -33,7 +33,8 @@ def cross(inside, outside):
 
 jumps = {
     "rho": cross(1.0, 0.4),
-    "p": cross(1.0, 0.5),
+    # of the ions: 1 and 0.5 with the electrons
+    "p": lambda x, y: cross(1.0, 0.5)(x, y) - cu.Te * cross(1.0, 0.4)(x, y),
     "profiles": {
         "vx": cross(0.4, -0.3),
         "vy": cross(-0.2, 0.2),
@@ -199,7 +200,7 @@ jump = lambda x: 0.25 * (1 - np.tanh((x - 8.0) / 0.25)) * (1 + np.tanh((x - 1.0)
 n = lambda x, y: 1 + 1.709148 * jump(x) + 0 * y
 T = lambda x: 0.33 + 6.061577 * jump(x)
 simulator = Simulator(cu.config(
-    ppc=20, rho=n, p=lambda x, y: n(x, y) * (T(x) + cu.Te), time_step_nbr=3,
+    ppc=20, rho=n, p=lambda x, y: n(x, y) * T(x), time_step_nbr=3,
     profiles=dict(vx=lambda x, y: -5.7 / n(x, y), vy=lambda x, y: 0 * x, vz=lambda x, y: 0 * x,
                   bx=lambda x, y: 0 * x, by=lambda x, y: 0 * x, bz=n), {kwargs}))
 simulator.initialize()

@@ -29,6 +29,9 @@ ph.Simulation(
     riemann="Rusanov",
     mhd_timestepper="TVDRK3",
     hall=True,
+    # the electrons in the pressure of the MHD level: the test gives E itself to the hybrid level,
+    # without the electron pressure term that is else taken out of it
+    Te=0.0,
 )
 
 ph.MHDModel(

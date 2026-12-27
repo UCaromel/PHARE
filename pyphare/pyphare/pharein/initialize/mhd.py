@@ -1,3 +1,5 @@
+from pyphare import cpp
+
 from ..simulation import is_coupled
 from ..vector_potential import populate_magnetic_initializer
 from .dict_populator import DictPopulator
@@ -5,6 +7,11 @@ from .dict_populator import DictPopulator
 
 def populateDict(sim):
     dp = DictPopulator()
+
+    if is_coupled(sim.model_options):
+        if sim.electrons is None:
+            raise RuntimeError("Error - no electrons registered to this Simulation")
+        cpp.print_rank0(coupled_pressure_message(sim))
 
     dp.add_int("simulation/AMR/max_mhd_level", sim.max_mhd_level)
 
@@ -19,6 +26,20 @@ def populateDict(sim):
 
     _populate_algo(dp, sim)
     _populate_state(dp, sim)
+
+
+def coupled_pressure_message(sim):
+    """What the pressures of the deck of a run with both models are"""
+    given = "p of MHDModel, pressure_floor and the pressure of an inflow face or inner_boundary"
+    if sim.Te > 0:
+        return (
+            f"MHD and hybrid levels: isothermal electrons of Te = {sim.Te} on the MHD levels too."
+            f" {given} are ION pressures. Simulation(Te=0) makes them total pressures"
+        )
+    return (
+        "MHD and hybrid levels: the electrons are in the pressure of the MHD levels (Te = 0)."
+        f" {given} are TOTAL pressures, ions and electrons"
+    )
 
 
 def _populate_algo(dp, sim):

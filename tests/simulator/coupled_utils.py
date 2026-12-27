@@ -47,7 +47,12 @@ def bz(x, y):
 
 
 def pressure(x, y):
+    """of the ions and electrons together"""
     return 1.0 + 0.25 * np.cos(kx * x) * np.sin(ky * y)
+
+
+def ion_pressure(x, y):
+    return pressure(x, y) - Te * density(x, y)
 
 
 def periodic_dipoles(center, moment, radius):
@@ -110,7 +115,7 @@ def config(
     coupled=True,
     seed=2026,
     rho=density,
-    p=pressure,
+    p=None,
     time_step_nbr=1,
     level1_boxes=None,
     interp_order=1,
@@ -119,10 +124,14 @@ def config(
     **kwargs,
 ):
     """level 1 inside the level 0 boxes `boxes`, level 2 inside the level 1 boxes
-    `level1_boxes` if given; MHD on level 0 and hybrid above, or MHD everywhere; external_field
+    `level1_boxes` if given; MHD on level 0 and hybrid above, or MHD everywhere; p is the pressure
+    of the MHD state, by default that of the ions with isothermal electrons on the MHD levels, the
+    whole one without (MHD everywhere, or Te=0); external_field
     is the potential a0z of an external field, which the fields of this deck are then added to;
     profiles replaces some of the velocity and field profiles of this file, by name"""
     global_vars.sim = None
+    if p is None:
+        p = ion_pressure if kwargs.get("Te", Te if coupled else 0) else pressure
     boxes = boxes if boxes is not None else {"B0": Box2D(8, 23)}
     refinement_boxes = {"L0": boxes}
     if level1_boxes is not None:
@@ -242,7 +251,7 @@ def hybrid_B(dw, level):
 
 
 def cell_state(patch, i, j, pops):
-    """what the spawn makes in cell (i, j) of a patch of the MHD state: n, V, Pi"""
+    """what the spawn makes in cell (i, j) of a patch of the MHD state: n, V, Pi, and rho"""
     rho = patch["rho"].at(i, j)
     V = np.array([patch["rhoV" + c].at(i, j) for c in "xyz"]) / rho
     B = np.array(
@@ -252,11 +261,15 @@ def cell_state(patch, i, j, pops):
             patch["Bz"].at(i, j),
         ]
     )
-    P = (gamma - 1) * (patch["Etot1"].at(i, j) - 0.5 * rho * V @ V - 0.5 * B @ B)
+    thermal = patch["Etot1"].at(i, j) - 0.5 * rho * V @ V - 0.5 * B @ B
     mbar = sum(pop["fraction"] * pop["mass"] for pop in pops.values())
     n = rho / mbar
     ne = n * sum(pop["fraction"] * pop["charge"] for pop in pops.values())
-    return n, V, P - ne * Te, rho
+    if global_vars.sim.Te:  # the electrons apart in the energy
+        Pi = (gamma - 1) * (thermal - Te * ne * np.log(ne))
+    else:
+        Pi = (gamma - 1) * thermal - ne * Te
+    return n, V, Pi, rho
 
 
 def particles_by_cell(patch_datas):

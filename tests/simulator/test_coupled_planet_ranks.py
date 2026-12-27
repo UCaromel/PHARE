@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 time_step_nbr = 20
-floors = {"mass_density_floor": 0.9, "pressure_floor": 0.9}
+floors = {"mass_density_floor": 0.9, "pressure_floor": 0.8}
 moments = ("getDensity", "getVix", "getViy", "getViz")
 
 

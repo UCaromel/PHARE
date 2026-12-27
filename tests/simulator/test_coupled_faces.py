@@ -24,7 +24,8 @@ from pyphare.pharein import global_vars
 from pyphare.simulator.simulator import Simulator, startMPI
 from tests.simulator import coupled_utils as cu
 
-wind = {"density": 1.0, "velocity": (4.0, 0.0, 0.0), "B": (0.5, 0.4, 0.3), "pressure": 1.0}
+# the pressures of this file are those of the ions: 1 with the electrons, of Te = 0.1
+wind = {"density": 1.0, "velocity": (4.0, 0.0, 0.0), "B": (0.5, 0.4, 0.3), "pressure": 0.9}
 inflow = {"type": "super-magnetofast-inflow", **wind}
 is_open = {"type": "open"}
 wind_faces = {"xlower": inflow, "xupper": is_open}
@@ -101,7 +102,7 @@ def body_at(x):
         "center": (x, 6.0),
         "radius": 2.0,
         "density": 1.0,
-        "pressure": 1.0,
+        "pressure": 0.9,
     }
 
 
@@ -230,7 +231,7 @@ class CoupledFacesTest(unittest.TestCase):
     def test_the_floors_hold_after_the_step_is_redone(self):
         """level 0 redoes its step from the state saved before it: the floors, above the initial
         state here, must be in the state the step ends with, next to a body or not"""
-        rest = {"density": 1.0, "velocity": (0.0, 0.0, 0.0), "B": (0.5, 0.4, 0.3), "pressure": 1.0}
+        rest = {"density": 1.0, "velocity": (0.0, 0.0, 0.0), "B": (0.5, 0.4, 0.3), "pressure": 0.9}
         for name, body in (("no body", {}), ("body", {"inner_boundary": body_at(12.0)})):
             with self.subTest(name):
                 sim = config(
@@ -271,7 +272,7 @@ class CoupledFacesTest(unittest.TestCase):
     def test_a_dipole_in_a_box_with_faces_in_every_direction(self):
         """a plasma at rest between open faces; a wind entering at the lower x face, which the
         dipole deflects: finite only"""
-        rest = {"density": 1.0, "velocity": (0.0, 0.0, 0.0), "B": (0.0, 0.0, 0.0), "pressure": 1.0}
+        rest = {"density": 1.0, "velocity": (0.0, 0.0, 0.0), "B": (0.0, 0.0, 0.0), "pressure": 0.9}
         dipole = {"position": (8.06, 5.93), "moment": (3.0, -4.0), "radius": 1.0}
         for name, faces, state in (
             ("at rest", open_faces, rest),

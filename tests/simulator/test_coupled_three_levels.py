@@ -79,7 +79,7 @@ def periodic_wrap(interp):
         bx=lambda x, y: 1.0 + 0 * x,
         by=lambda x, y: 0.0 * x,
         bz=lambda x, y: bump(x, y, 0.0, 0.0),
-        p=cu.pressure,
+        p=cu.ion_pressure,
         **cu.populations(20),
     )
     ph.ElectronModel(closure="isothermal", Te=cu.Te)

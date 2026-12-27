@@ -151,7 +151,10 @@ How it works
   that wrote the restart: ``cells``, ``dl`` and ``max_nbr_levels`` are compared, and
   so are the models, ``max_mhd_level`` and, with the MHD model, the electron temperature
   ``Te`` of ``Simulation``: PHARE stops if one differs. A file written before ``Te``
-  existed counts as ``Te=0``. Nothing else is compared: keep every other
+  existed counts as ``Te=0``. A run with both models takes the ``Te`` of its
+  ``ElectronModel`` unless told otherwise: to go on from a file written with ``Te=0``, or
+  before this was the default, give ``Simulation(Te=0)``, else PHARE stops and says so.
+  Nothing else is compared: keep every other
   setting identical too (model, populations, ``interp_order``, scheme options,
   ``time_step``); only ``final_time`` (or ``time_step_nbr``), the diagnostics
   and the restart options should change.
