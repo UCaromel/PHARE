@@ -10,6 +10,7 @@
 #include "core/numerics/ampere/ampere.hpp"
 #include "core/numerics/godunov_fluxes/godunov_utils.hpp"
 #include "core/numerics/interpolator/interpolator.hpp"
+#include "core/numerics/moments/closed_cell_deposit.hpp"
 #include "core/numerics/moments/fluid_flux_from_moments.hpp"
 #include "core/numerics/moments/moments.hpp"
 #include "core/numerics/primite_conservative_converter/to_conservative_converter.hpp"
@@ -515,6 +516,10 @@ namespace amr
                 refiner.removeLevel(levelNumber);
             for (auto& refiner : depositVecBorderSums_)
                 refiner.removeLevel(levelNumber);
+            for (auto& refiner : crossingBorderSums_)
+                refiner.removeLevel(levelNumber);
+            for (auto& refiner : crossingVecBorderSums_)
+                refiner.removeLevel(levelNumber);
             chargeDensityPatchGhostsRefiners_.removeLevel(levelNumber);
             chargeFluxPatchGhostsRefiners_.removeLevel(levelNumber);
         }
@@ -550,7 +555,9 @@ namespace amr
 
             spawn_->domainFillsAreRegrids(false);
             {
-                SpawnTarget target{*spawn_, SpawnSet::domain, mhdStateIndex_, initDataTime, ions};
+                SpawnTarget target{*spawn_,        SpawnSet::domain,
+                                   mhdStateIndex_, initDataTime,
+                                   ions,           periodicCellsFor<dimension>(*hierarchy, level)};
                 shadowInitRefiners_.fillTransient(hierarchy, levelPh, initDataTime);
             }
             copyShadowB_(level, hybridModel.state.electromag.B, /*onlyNaN=*/false);
@@ -569,12 +576,10 @@ namespace amr
          * it (B, E, domain particles), the rest refined or made from the MHD level, as for a new
          * level; the level ghost particles are made again over the whole new border.
          *
-         * Mass is conserved one way only. Cells that become hybrid receive particles whose
-         * weights sum to rho dV: exact. Cells that return to MHD keep the density of the last
-         * synchronisation (the coarsened node deposit of the particles, coarsenStateOntoMHD_),
-         * not the mass of the particles they held: each regrid that removes hybrid cells changes
-         * the total mass by a zero-mean amount of the size of the particle noise, measured at
-         * about 0.6 / sqrt(number of particles in the MHD cell) of the mass of each such cell.
+         * Mass is conserved. Cells that become hybrid receive particles whose weights sum to
+         * rho dV; their momentum and energy are those of the MHD state in the mean only, the
+         * velocities being drawn at random. Cells that return to MHD take the mass, momentum and
+         * energy of the particles they lose (giveParticlesToMHD_).
          */
         void regrid(hierarchy_ptr const& hierarchy, int const levelNumber,
                     level_ptr const& oldLevel, IPhysicalModel& model,
@@ -585,6 +590,8 @@ namespace amr
             auto& ions        = hybridModel.state.ions;
             auto& B           = hybridModel.state.electromag.B;
             auto level        = hierarchy->getPatchLevel(levelNumber);
+
+            giveParticlesToMHD_(*hierarchy, oldLevel, *level, ions, initDataTime);
 
             // the old shadow takes the old hybrid B: the copy into the new level carries it, and
             // the divergence-preserving refinement of the new faces matches it at the interface
@@ -597,7 +604,9 @@ namespace amr
 
             spawn_->domainFillsAreRegrids(true);
             {
-                SpawnTarget target{*spawn_, SpawnSet::domain, mhdStateIndex_, initDataTime, ions};
+                SpawnTarget target{*spawn_,        SpawnSet::domain,
+                                   mhdStateIndex_, initDataTime,
+                                   ions,           periodicCellsFor<dimension>(*hierarchy, *level)};
                 shadowInitRefiners_.regrid(hierarchy, levelNumber, oldLevel, initDataTime);
             }
             copyShadowB_(*level, B, /*onlyNaN=*/false);
@@ -961,6 +970,8 @@ namespace amr
                 return nullptr;
             auto& crossings    = crossings_[patch.getGlobalId()];
             crossings.velocity = crossingVelocity_;
+            if (crossings.levelBoxes.empty())
+                crossings.levelBoxes = inLevelBoxes_.at(patch.getGlobalId());
             return &crossings;
         }
 
@@ -1052,12 +1063,13 @@ namespace amr
         {
             SpawnTarget(
                 SpawnStrategy& spawn, SpawnSet const set, std::uint64_t const stateIndex,
-                double const time, IonsT& ions,
+                double const time, IonsT& ions, PeriodicCells<dimension> const& periodicCells,
                 std::map<SAMRAI::hier::GlobalId, core::LevelGhostCells<dimension>> levelGhostCells
                 = {})
                 : spawn_{spawn}
             {
-                spawn_.setTarget(set, stateIndex, time, &ions, std::move(levelGhostCells));
+                spawn_.setTarget(set, stateIndex, time, &ions, periodicCells,
+                                 std::move(levelGhostCells));
             }
             ~SpawnTarget() { spawn_.clearTarget(); }
 
@@ -1437,10 +1449,16 @@ namespace amr
 
             inLevelBoxes_.clear();
             crossings_.clear();
-            auto const sameLevel = makeSameLevelNeighbors(*hierarchy, levelNumber);
+            auto const levelBoxes = periodicImagesOfLevelBoxes<dimension>(*hierarchy, *level);
             for (auto const& patch : *level)
-                inLevelBoxes_.emplace(patch->getGlobalId(),
-                                      makeNonLevelGhostBoxFor<GridLayoutT>(*patch, sameLevel));
+            {
+                auto const around = core::grow(phare_box_from<dimension>(patch->getBox()),
+                                               core::BorderFaceChooser<dimension>::levelWidth);
+                auto& inLevel     = inLevelBoxes_[patch->getGlobalId()];
+                for (auto const& [box, _] : levelBoxes)
+                    if (auto const near = around * box)
+                        inLevel.push_back(*near);
+            }
             PHARE_DEBUG_DO(checkLevelGhostOwnership<GridLayoutT>(
                                *hierarchy, *level, [&](auto const& patch) -> auto const& {
                                    return levelGhostOwnership_.at(patch.getGlobalId());
@@ -1455,6 +1473,10 @@ namespace amr
             for (auto& refiner : depositBorderSums_)
                 refiner.registerLevel(hierarchy, level);
             for (auto& refiner : depositVecBorderSums_)
+                refiner.registerLevel(hierarchy, level);
+            for (auto& refiner : crossingBorderSums_)
+                refiner.registerLevel(hierarchy, level);
+            for (auto& refiner : crossingVecBorderSums_)
                 refiner.registerLevel(hierarchy, level);
             chargeDensityPatchGhostsRefiners_.registerLevel(hierarchy, level);
             chargeFluxPatchGhostsRefiners_.registerLevel(hierarchy, level);
@@ -1509,7 +1531,13 @@ namespace amr
                         .clear();
 
             prepareShadowGhostFill_(level, model.state.electromag.B);
-            SpawnTarget target{*spawn_, set, mhdStateIndex_, time, ions, levelGhostCells_(level)};
+            SpawnTarget target{*spawn_,
+                               set,
+                               mhdStateIndex_,
+                               time,
+                               ions,
+                               periodicCellsFor<dimension>(levelHierarchy_(level), level),
+                               levelGhostCells_(level)};
             if (transient)
                 shadowGhostRefiners_.fillTransient(hierarchy, hierarchy->getPatchLevel(ln), time);
             else
@@ -1799,10 +1827,11 @@ namespace amr
                 auto& m = messenger_;
                 if (!m.hierarchy_)
                     throw std::runtime_error("MHD-hybrid messenger: no hierarchy registered");
-                auto const clip = physicalDomainClipFor<dimension>(
-                    *m.hierarchy_, *m.hierarchy_->getPatchLevel(m.firstLevel_));
-                m.spawn_->setRecursionFrameTarget(m.mhdStateIndex_, time, m.firstLevel_,
-                                                  destinationLevel, clip);
+                auto const& level = *m.hierarchy_->getPatchLevel(m.firstLevel_);
+                auto const clip   = physicalDomainClipFor<dimension>(*m.hierarchy_, level);
+                m.spawn_->setRecursionFrameTarget(
+                    m.mhdStateIndex_, time, m.firstLevel_, destinationLevel, clip,
+                    periodicCellsFor<dimension>(*m.hierarchy_, level));
             }
 
             void endFill() override { messenger_.spawn_->clearTarget(); }
@@ -2053,6 +2082,34 @@ namespace amr
                     vecfield->name(), nullptr, vecfield->name(),
                     std::make_shared<
                         TensorFieldGhostInterpOverlapFillPattern<GridLayoutT, /*rank_=*/1>>());
+
+            // the moments of the particles of cells that leave the level (giveParticlesToMHD_)
+            cellBorderSums_.clear();
+            cellVecBorderSums_.clear();
+            for (auto const* field : {&cellRho_, &cellNe_})
+                cellBorderSums_.emplace_back(mhdRM_).addStaticRefiner(
+                    field->name(), nullptr, field->name(),
+                    std::make_shared<FieldGhostInterpOverlapFillPattern<MHDLayout>>());
+            for (auto const* vecfield : {&cellMassFlux_, &cellMomentumX_, &cellMomentumY_})
+                cellVecBorderSums_.emplace_back(mhdRM_).addStaticRefiner(
+                    vecfield->name(), nullptr, vecfield->name(),
+                    std::make_shared<
+                        TensorFieldGhostInterpOverlapFillPattern<MHDLayout, /*rank_=*/1>>());
+
+            // the fluxes of the particles crossing the border on the face of a neighbour patch
+            crossingBorderSums_.clear();
+            crossingVecBorderSums_.clear();
+            core::for_N<dimension>([&](auto const direction) {
+                auto const flux = fluxOf_<direction>(pointFlux_);
+                for (auto const* field : {&flux.rho, &flux.Etot})
+                    crossingBorderSums_.emplace_back(mhdRM_).addStaticRefiner(
+                        field->name(), nullptr, field->name(),
+                        std::make_shared<FieldGhostInterpOverlapFillPattern<MHDLayout>>());
+                crossingVecBorderSums_.emplace_back(mhdRM_).addStaticRefiner(
+                    flux.rhoV.name(), nullptr, flux.rhoV.name(),
+                    std::make_shared<
+                        TensorFieldGhostInterpOverlapFillPattern<MHDLayout, /*rank_=*/1>>());
+            });
 
             // as HybridHybridMessengerStrategy, after a finer hybrid level synchronized
             chargeDensityPatchGhostsRefiners_.addStaticRefiner(hybridInfo.modelIonDensity, nullptr,
@@ -2376,7 +2433,8 @@ namespace amr
 
         /**
          * @brief Adds to the flux sums, on the border faces of the level, the fluxes of the
-         * particles that crossed them during the MHD step: a crossing of m w (w the weight, the
+         * particles that crossed them during the MHD step, those a patch counted on the face of
+         * a neighbour included (addNeighbourCrossings_): a crossing of m w (w the weight, the
          * density per particle) through a face of normal d moves m w dV, dV the cell volume,
          * through dV / dl_d of face area over the duration dt of the step: m w dl_d / dt for the
          * mass, times v for the momentum, times v^2 / 2 for the energy (crossings only). The
@@ -2387,20 +2445,34 @@ namespace amr
         void addCrossingFluxes_(level_t& level)
         {
             double const dt = afterPushCoarseTime_ - beforePushCoarseTime_;
-            auto& sum       = *fluxSum_;
-            for (auto& patch : mhdRM_->enumerate(level, sum))
+            // pointFlux_ is free until the next evaluation of the fluxes
+            auto& sum = *fluxSum_;
+            for (auto& patch : mhdRM_->enumerate(level, sum, pointFlux_))
             {
+                pointFlux_.zero();
                 auto const it = crossings_.find(patch->getGlobalId());
                 if (it == crossings_.end())
                     continue;
                 auto const layout = layoutFromPatch<MHDLayout>(*patch);
                 auto const dl     = layout.meshSize();
+                auto const domain   = layout.AMRBox();
+                auto const& inLevel = inLevelBoxes_.at(patch->getGlobalId());
                 for (auto const& crossing : it->second.crossings)
                     core::for_N<dimension>([&](auto const direction) {
                         constexpr std::size_t d = direction;
                         if (crossing.direction != d)
                             return;
-                        auto f           = fluxOf_<d>(sum);
+                        // the cell of the level beside the face: of this patch alone, or not
+                        // (patches may overlap)
+                        auto inside = crossing.face;
+                        if (!core::isIn(inside, inLevel))
+                            inside[d] -= 1;
+                        bool const ofThisPatchOnly
+                            = core::isIn(inside, domain)
+                              and std::ranges::count_if(inLevel, [&](auto const& box) {
+                                      return core::isIn(inside, box);
+                                  }) == 1;
+                        auto f           = fluxOf_<d>(ofThisPatchOnly ? sum : pointFlux_);
                         auto const local = layout.AMRToLocal(crossing.face);
                         double const m   = crossing.mass * dl[d] / dt;
                         f.rho(local) += m;
@@ -2411,6 +2483,35 @@ namespace amr
                             f.rhoV(components_[c])(local) += m * v[c];
                         f.Etot(local) += 0.5 * m * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
                     });
+            }
+            addNeighbourCrossings_(level);
+        }
+
+
+        // pointFlux_ holds on each patch the fluxes of the particles it counted on faces that are
+        // not its own only, most in its ghosts, and zero elsewhere: their sum over the patches is
+        // added to the flux sums of those with these faces in their domain.
+        void addNeighbourCrossings_(level_t& level)
+        {
+            for (auto& border : crossingBorderSums_)
+                border.fill(level.getLevelNumber(), afterPushCoarseTime_);
+            for (auto& border : crossingVecBorderSums_)
+                border.fill(level.getLevelNumber(), afterPushCoarseTime_);
+
+            for (auto& patch : mhdRM_->enumerate(level, *fluxSum_, pointFlux_))
+            {
+                auto const layout = layoutFromPatch<MHDLayout>(*patch);
+                core::for_N<dimension>([&](auto const direction) {
+                    constexpr std::size_t d = direction;
+                    auto to                 = fluxOf_<d>(*fluxSum_);
+                    auto const from         = fluxOf_<d>(pointFlux_);
+                    layout.evalOnBox(to.rho, [&](auto const&... ijk) {
+                        to.rho(ijk...) += from.rho(ijk...);
+                        for (auto const c : components_)
+                            to.rhoV(c)(ijk...) += from.rhoV(c)(ijk...);
+                        to.Etot(ijk...) += from.Etot(ijk...);
+                    });
+                });
             }
         }
 
@@ -2539,7 +2640,6 @@ namespace amr
                                   double const time)
         {
             using HQ = core::HybridQuantity::Scalar;
-            using MQ = core::MHDQuantity::Scalar;
 
             depositFluidMoments_(model, level, time);
 
@@ -2563,7 +2663,16 @@ namespace amr
                 });
             }
 
-            // the cells the coarsening writes are those the hybrid level covers
+            coarsenCellMoments_(*syncSchedule_, mhdLevel, time);
+            takeCellMoments_(mhdLevel, [](double const rho) { return !std::isnan(rho); });
+        }
+
+
+        // the cell moments of a hybrid level coarsened onto mhdLevel, NaN in the cells it does not
+        // cover
+        void coarsenCellMoments_(SAMRAI::xfer::CoarsenSchedule& schedule, level_t& mhdLevel,
+                                 double const time)
+        {
             for (auto& patch : mhdLevel)
                 allocateCellMoments_(*patch, time);
             auto const nan = std::numeric_limits<double>::quiet_NaN();
@@ -2576,7 +2685,15 @@ namespace amr
                     for (auto& field : *vecfield)
                         std::fill(field.data(), field.data() + field.size(), nan);
             }
-            syncSchedule_->coarsenData();
+            schedule.coarsenData();
+        }
+
+
+        // the cells of mhdLevel whose coarsened density satisfies `taken` take the state of the
+        // coarsened cell moments, see coarsenStateOntoMHD_; B1 is not changed
+        void takeCellMoments_(level_t& mhdLevel, auto&& taken)
+        {
+            using MQ = core::MHDQuantity::Scalar;
 
             for (auto& patch :
                  mhdRM_->enumerate(mhdLevel, cellRho_, cellNe_, cellMassFlux_, cellMomentumX_,
@@ -2584,7 +2701,7 @@ namespace amr
             {
                 auto const layout = layoutFromPatch<MHDLayout>(*patch);
                 layout.domain_amr_lcl_idx(cellRho_, [&](auto const& /*amr*/, auto const& lcl) {
-                    if (std::isnan(cellRho_(lcl)))
+                    if (!taken(cellRho_(lcl)))
                         return;
                     auto const index = lcl.template as<std::size_t>();
                     double const r   = cellRho_(lcl);
@@ -2610,6 +2727,108 @@ namespace amr
                                                     b1y, b1z, Pi + Pe);
                 });
             }
+        }
+
+        /**
+         * @brief The cells of the old hybrid level the new one does not cover give their particles
+         * to the MHD level, at a regrid.
+         *
+         * These MHD cells hold the moments of the last synchronization: averages of the node
+         * deposit, in which each particle is spread over the cells around its own, on both sides
+         * of the edge of the block of cells that leave. Once its particles are gone the block
+         * would keep what came in through its edge and lack what went out. The same spread
+         * is therefore made again with nothing going through the edge (core::forEachShareInBlock):
+         * the mass, momentum and kinetic energy of the block are those of its own particles, to
+         * round-off.
+         *
+         * Pe, a function of the density, follows from the new one, and B1 is not changed. Without
+         * a cell that leaves, nothing is done. A cell with no particle in reach keeps its state,
+         * and so do the cells that leave the last MHD level at the same regrid.
+         */
+        void giveParticlesToMHD_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                 level_ptr const& oldLevel, level_t const& newLevel, IonsT& ions,
+                                 double const time)
+        {
+            auto const mhdLevel = mhdLevel_(hierarchy);
+            auto const leaving  = cellsLeaving_(hierarchy, *oldLevel, newLevel, *mhdLevel);
+            if (leaving.empty())
+                return;
+
+            for (auto& patch : hybRM_->enumerate(*oldLevel, ions))
+            {
+                auto const onPatch = mhdRM_->setOnPatch(*patch, cellRho_, cellNe_, cellMassFlux_,
+                                                        cellMomentumX_, cellMomentumY_);
+                for (auto* field : {&cellRho_, &cellNe_})
+                    field->zero();
+                for (auto* vecfield : {&cellMassFlux_, &cellMomentumX_, &cellMomentumY_})
+                    vecfield->zero();
+
+                auto const layout = layoutFromPatch<MHDLayout>(*patch);
+                auto const around
+                    = core::grow(layout.AMRBox(), core::nbrPointsSupport(interpOrder));
+                std::vector<core::Box<int, dimension>> near;
+                for (auto const& box : leaving)
+                    if (auto const overlap = around * box)
+                        near.push_back(*overlap);
+                auto const inBlock = [&](auto const& cell) { return core::isIn(cell, near); };
+
+                for (auto& pop : ions)
+                    for (auto const& particle : pop.domainParticles())
+                        if (inBlock(core::Point{particle.iCell}))
+                            core::forEachShareInBlock<interpOrder>(
+                                particle, inBlock, [&](auto const& cell, double const share) {
+                                    addToCell_(layout.AMRToLocal(cell), particle.v,
+                                               pop.mass() * particle.weight * share,
+                                               pop.charge() * particle.weight * share);
+                                });
+            }
+
+            // what the particles of a patch give to the cells of its neighbours
+            for (auto& sum : cellBorderSums_)
+                sum.fillTransient(hierarchy_, oldLevel, time);
+            for (auto& sum : cellVecBorderSums_)
+                sum.fillTransient(hierarchy_, oldLevel, time);
+
+            coarsenCellMoments_(*syncAlgo_.createSchedule(mhdLevel, oldLevel), *mhdLevel, time);
+            takeCellMoments_(*mhdLevel, [](double const rho) { return rho > 0; });
+            mhdMessenger_->refillStateGhostsAtRegrid(mhdState_, *mhdLevel, time);
+        }
+
+        // a particle of momentum flux trace m v^2, all takeCellMoments_ needs of this tensor
+        void addToCell_(auto const& index, std::array<double, 3> const& v, double const mass,
+                        double const charge)
+        {
+            cellRho_(index) += mass;
+            cellNe_(index) += charge;
+            for (std::size_t c = 0; c < 3; ++c)
+                cellMassFlux_(components_[c])(index) += mass * v[c];
+            cellMomentumX_(components_[0])(index) += mass * v[0] * v[0];
+            cellMomentumY_(components_[0])(index) += mass * v[1] * v[1];
+            cellMomentumY_(components_[2])(index) += mass * v[2] * v[2];
+        }
+
+        // the cells of oldLevel newLevel does not cover, in mhdLevel, periodic images included:
+        // the same boxes on every rank
+        static auto cellsLeaving_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                  level_t const& oldLevel, level_t const& newLevel,
+                                  level_t const& mhdLevel)
+        {
+            auto const boxesOf = [&](level_t const& level) {
+                SAMRAI::hier::BoxContainer boxes;
+                for (auto const& [box, _] : periodicImagesOfLevelBoxes<dimension>(hierarchy, level))
+                    boxes.pushBack(samrai_box_from(box));
+                return boxes;
+            };
+            auto leaving = boxesOf(oldLevel);
+            leaving.removeIntersections(boxesOf(newLevel));
+            auto mhdBoxes = boxesOf(mhdLevel);
+            mhdBoxes.refine(newLevel.getRatioToCoarserLevel());
+            leaving.intersectBoxes(mhdBoxes);
+
+            std::vector<core::Box<int, dimension>> cells;
+            for (auto const& box : leaving)
+                cells.push_back(phare_box_from<dimension>(box));
+            return cells;
         }
 
         using MHDFieldStrategy    = FieldRefinePatchStrategy<MHDFieldData, MHDBoundaryMan>;
@@ -2794,8 +3013,8 @@ namespace amr
         SAMRAI::xfer::RefineAlgorithm domainParticlesCopy_;
 
         std::map<SAMRAI::hier::GlobalId, core::LevelGhostOwnership<dimension>> levelGhostOwnership_;
-        //! per patch, its box and the parts of its particle ghost box in the level (the
-        //! ion updater's, amr::makeNonLevelGhostBoxFor): a cell outside them is outside the level
+        //! per patch, the cells of the level up to BorderFaceChooser::levelWidth cells from it,
+        //! periodic images included: there, a cell outside these boxes is outside the level
         std::map<SAMRAI::hier::GlobalId, std::vector<core::Box<int, dimension>>> inLevelBoxes_;
         //! per patch, the particles crossing the border of the level since the MHD step start
         std::map<SAMRAI::hier::GlobalId, Crossings> crossings_;
@@ -2828,6 +3047,13 @@ namespace amr
         std::vector<RefinerPool<HybResMan, RefinerType::PatchFieldBorderSum>> depositBorderSums_;
         std::vector<RefinerPool<HybResMan, RefinerType::PatchVecFieldBorderSum>>
             depositVecBorderSums_;
+        // the cell moments over the patch borders of a level being replaced (giveParticlesToMHD_)
+        std::vector<RefinerPool<MHDResMan, RefinerType::PatchFieldBorderSum>> cellBorderSums_;
+        std::vector<RefinerPool<MHDResMan, RefinerType::PatchVecFieldBorderSum>> cellVecBorderSums_;
+        // the fluxes of the crossings counted on faces of neighbour patches (addCrossingFluxes_)
+        std::vector<RefinerPool<MHDResMan, RefinerType::PatchFieldBorderSum>> crossingBorderSums_;
+        std::vector<RefinerPool<MHDResMan, RefinerType::PatchVecFieldBorderSum>>
+            crossingVecBorderSums_;
 
         // fluxes at the last and at the previous evaluation, the MHD solver's flux sums and E
         // sum (on this level, see registerReturnComms_), the hybrid solver's E and E sum

@@ -105,7 +105,8 @@ struct SpawnCellState
  * In each cell, every population gets nbrPartPerCell particles of weight f_s n / nbrPartPerCell,
  * uniform positions and an isotropic Maxwellian of thermal velocity sqrt(T / m_s), as
  * MaxwellianParticleInitializer does. A cell draws from its own generator, keyed by the
- * population seed and name, the level, the AMR cell (core::cell_key), the index of the MHD state
+ * population seed and name, the level, the AMR cell (core::cell_key; the one inside the domain for
+ * a cell seen across a periodic border), the index of the MHD state
  * (the number of MHD steps whose end state it is, see setTarget) and whether the particles are
  * domain or level ghost ones: two patches holding the same cell hold the same particles whatever
  * the patch layout and the number of ranks, successive coarse steps draw independently, and the old
@@ -129,10 +130,11 @@ class MHDHybridSpawnPatchStrategy : public SAMRAI::xfer::RefinePatchStrategy
 
     static constexpr std::size_t dimension = MHDLayout::dimension;
 
-    using Box_t          = core::Box<int, dimension>;
-    using LevelGhosts_t  = core::LevelGhostCells<dimension>;
-    using ParticleT      = core::Particle<dimension>;
-    using ElectronClosed = std::function<double(double)>;
+    using Box_t           = core::Box<int, dimension>;
+    using LevelGhosts_t   = core::LevelGhostCells<dimension>;
+    using ParticleT       = core::Particle<dimension>;
+    using ElectronClosed  = std::function<double(double)>;
+    using PeriodicCells_t = PeriodicCells<dimension>;
 
 public:
     struct ShadowNames
@@ -178,11 +180,12 @@ public:
     /**
      * @brief What the next fills make: `set`, in the particles of `ions`, from the MHD state of
      * index `stateIndex` (the end state of the stateIndex-th MHD step, which keys the
-     * generators) at `time` (for the error messages). levelGhostCells gives, per patch, the
-     * level ghost cells (needed for the level ghost sets only).
+     * generators) at `time` (for the error messages). periodicCells are those of the level the
+     * particles are made on. levelGhostCells gives, per patch, the level ghost cells (needed for
+     * the level ghost sets only).
      */
     void setTarget(SpawnSet const set, std::uint64_t const stateIndex, double const time,
-                   IonsT* ions,
+                   IonsT* ions, PeriodicCells_t const& periodicCells,
                    std::map<SAMRAI::hier::GlobalId, LevelGhosts_t> levelGhostCells = {})
     {
         if (set != SpawnSet::none and set != SpawnSet::recursionFrame and !ions)
@@ -193,6 +196,7 @@ public:
         stateIndex_      = stateIndex;
         time_            = time;
         ions_            = ions;
+        periodicCells_   = periodicCells;
         levelGhostCells_ = std::move(levelGhostCells);
     }
 
@@ -206,15 +210,15 @@ public:
      */
     void setRecursionFrameTarget(std::uint64_t const stateIndex, double const time,
                                  int const frameLevel, int const destinationLevel,
-                                 Box_t const& domainClip)
+                                 Box_t const& domainClip, PeriodicCells_t const& periodicCells)
     {
-        setTarget(SpawnSet::recursionFrame, stateIndex, time, nullptr);
+        setTarget(SpawnSet::recursionFrame, stateIndex, time, nullptr, periodicCells);
         frameLevel_       = frameLevel;
         destinationLevel_ = destinationLevel;
         domainClip_       = domainClip;
     }
 
-    void clearTarget() { setTarget(SpawnSet::none, 0, 0, nullptr); }
+    void clearTarget() { setTarget(SpawnSet::none, 0, 0, nullptr, {}); }
 
     SpawnSet target() const { return set_; }
 
@@ -378,6 +382,9 @@ private:
         }
 
         auto const iCell = core::for_N_make_array<dimension>([&](auto i) { return int{cell[i]}; });
+        // two patches on either side of a periodic border see one cell under two indices: they
+        // must make the same particles in it
+        auto const keyCell = periodicCells_.inDomain(iCell);
 
         for (std::size_t ipop = 0; ipop < populations_.size(); ++ipop)
         {
@@ -388,7 +395,7 @@ private:
 
             auto const key = core::hash_combine(
                 core::hash_combine(
-                    core::cell_key(spawnPop.seed, populationKeys_[ipop], level, iCell),
+                    core::cell_key(spawnPop.seed, populationKeys_[ipop], level, keyCell),
                     stateIndex_),
                 static_cast<std::uint64_t>(isDomain ? 0 : 1));
             core::SplitMix64 randGen{key};
@@ -552,6 +559,7 @@ private:
     int frameLevel_       = -1;
     int destinationLevel_ = -1;
     Box_t domainClip_;
+    PeriodicCells_t periodicCells_;
     std::uint64_t stateIndex_ = 0;
     double time_              = 0;
     std::map<SAMRAI::hier::GlobalId, LevelGhosts_t> levelGhostCells_;

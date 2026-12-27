@@ -111,7 +111,9 @@ the solution over time.
 Concretely, regridding means removing an entire level from the AMR hierarchy
 and replacing it by a new one. The so-called "new" level is initialized by
 copying values from the old level wherever they overlap, and by refining
-values from coarser levels where they do not.
+values from coarser levels where they do not. In a run with both models,
+cells that leave the hybrid level hand their ions to the MHD level below, see
+:ref:`cells-that-stop-being-hybrid`.
 
 Technically, regridding involves different methods depending on whether
 particle data or field data is refined. The specific operation performed also
@@ -312,6 +314,84 @@ What refluxing keeps, with a fixed or an adaptive time step:
 With an adaptive time step in MHD the fine sub-steps need not be four, nor all equal: each
 is weighted by its share of the coarse step, so the sum is still the time average
 (:doc:`/dev/refluxing`).
+
+
+.. _cells-that-stop-being-hybrid:
+
+Cells that stop being hybrid
+----------------------------
+
+In a run with both models the first hybrid level lies on an MHD level. At a regrid some cells
+may leave the hybrid level: their ions are deleted and only the MHD cell below remains. Other
+cells may join it: ions are made there from the MHD state.
+
+**Why the values already in the MHD cells are not enough.** After each coarse step the MHD cells
+under the hybrid level take the density, momentum and pressure of the ions. These are averages of
+the values deposited on the nodes, and a deposit is a smoothing: it spreads each ion over its own
+cell and the cells around it. As long as the ions exist this only makes the MHD values less noisy.
+When a block of cells loses its ions, what the smoothing carried through the edge of the block
+counts: the ions next to the edge had given a part of their mass to the other side, where it is
+not kept, and the block had received a part of ions that still exist elsewhere. The mass in the
+box changed at each move of the level, up or down, by about 1e-4 of the total in the
+test runs with 30 ions per cell and population.
+
+**What is done.** When cells leave, their ions are smoothed once more, with the same weights but
+with the edge of the block closed: the part of an ion that would go to a cell outside the block
+stays in the ion's own cell, and nothing comes in from outside. The MHD cells of the block take
+the result.
+
+.. plot::
+   :include-source: False
+   :alt: Four cells in one dimension, two of which leave the hybrid level. With the values of the smoothing over all the ions the two cells hold a mass of 2.5 for two ions; with the closed smoothing they hold 2.
+   :caption: One dimension, ions of mass 1 at the centre of their cell: half of each stays there, a quarter goes to each side. The two middle cells leave the hybrid level with one ion each. Smoothed over all the ions they hold 2.5; with their edge closed, 2.
+
+   import matplotlib.pyplot as plt
+   from phare_draw import C
+
+   ions = [3, 1, 1, 1]              # cells A B C D, B and C leave
+   block = (1, 2)
+   smoothed = [0.0] * 6             # one more cell on each side
+   closed = [0.0] * 6
+   for i, n in enumerate(ions):
+       for to, share in ((i - 1, 0.25), (i, 0.5), (i + 1, 0.25)):
+           smoothed[to + 1] += n * share
+           if i in block:
+               closed[(to if to in block else i) + 1] += n * share
+   smoothed, closed = smoothed[1:5], closed[1:5]
+   assert abs(smoothed[1] + smoothed[2] - 2.5) < 1e-12 and abs(closed[1] + closed[2] - 2.0) < 1e-12
+   rows = [("ions", ions, range(4)), ("smoothed over all ions", smoothed, block), ("smoothed, edge closed", closed, block)]
+   fig, axes = plt.subplots(3, 1, figsize=(4.4, 5.4), sharex=True)
+   for ax, (title, values, shown) in zip(axes, rows):
+       for i in shown:
+           fc, ec = (C["patch"], C["L1"]) if title == "ions" else ("white", C["L0"])
+           ax.add_patch(plt.Rectangle((i, 0), 1, values[i], fc=fc, ec=ec, lw=1.8))
+           ax.text(i + 0.5, values[i] + 0.12, f"{values[i]:g}", ha="center", fontsize=9)
+       for x in (1, 3):
+           ax.plot([x, x], [0, 3.4], color=C["ink"], lw=1.6 if title.endswith("closed") else 0.8, ls="-" if title.endswith("closed") else ":")
+       ax.set_title(title + ("" if title == "ions" else f": the block holds {values[1] + values[2]:g}"), fontsize=9, loc="left")
+       ax.set_xlim(-0.1, 4.1); ax.set_ylim(0, 3.7); ax.set_axis_off()
+   for i, t in enumerate(("stays", "leaves", "leaves", "stays")):
+       axes[2].text(i + 0.5, -0.45, t, ha="center", fontsize=8, color=C["grey"])
+   fig.tight_layout()
+
+**What this keeps.** The mass, the momentum and the kinetic energy of the ions of the block pass
+to the MHD cells to round-off. The kinetic energy of the ions becomes the bulk kinetic energy and
+the ion pressure of the MHD state. The electrons are not conserved separately: as at every
+coarsening their pressure is that of the electron closure at the density of the cell, and it
+enters the total energy with it, so the electron energy of the block changes a little when the
+density does. The magnetic field is not touched. If no cell leaves the hybrid level nothing is
+done, and the MHD cells in use at every other time are the smoothed ones.
+
+**Its price.** Near the edge of the block an ion is spread over fewer cells, so the density there
+is less smooth: in the cells that leave, the noise of the density was 8 to 11 % larger (relative
+to the noise it had: 2.7 % of the density instead of 2.4 %, for example), once, at the moment they
+leave.
+
+**What is still not kept:** the momentum and energy where cells *become* hybrid. The ions made there
+have exactly the mass of the MHD cell, but their velocities are drawn at random, so their momentum
+and energy are those of the MHD state only on average. The error of one regrid is random, shrinks
+like one over the square root of the number of ions made, and was as large as or larger than the
+one described above.
 
 
 Fields at level boundaries
