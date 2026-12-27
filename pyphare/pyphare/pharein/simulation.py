@@ -639,7 +639,7 @@ def check_regrid(**kwargs):
 
 
 def check_regrid_margin(**kwargs):
-    margin, tag_buffer = kwargs.get("regrid_margin", 0), kwargs["tag_buffer"]
+    margin, tag_buffer = kwargs.get("regrid_margin", 0), int(kwargs["tag_buffer"])
     if not isinstance(margin, numbers.Integral) or not 0 <= margin <= max(tag_buffer, 0):
         raise ValueError(
             f"Error: regrid_margin must be an integer between 0 and tag_buffer ({tag_buffer}),"
