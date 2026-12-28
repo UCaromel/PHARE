@@ -215,6 +215,18 @@ through :math:`x = 2` is the mass the fine cells received.
 
 .. claim C-rx-08 C-fr-12
 
+An MHD level under a hybrid level
+---------------------------------
+
+In a run with both models the first hybrid level hands back its summed fluxes and E, and the MHD
+level under it redoes its step with them as above. With ``mass_density_floor`` or
+``pressure_floor``, the redone state takes its floors first in ``synchronize``, before the hybrid
+level makes its level ghost particles from it: an ion needs a positive ion pressure. They are applied
+again in ``postSynchronize``, where the cells the hybrid level covers have their new state. An MHD
+level under another MHD level takes them in ``postSynchronize`` only
+(:src:`src/amr/messengers/mhd_hybrid_messenger_strategy.hpp`,
+:src:`src/amr/messengers/mhd_messenger.hpp`).
+
 What it guarantees
 ------------------
 

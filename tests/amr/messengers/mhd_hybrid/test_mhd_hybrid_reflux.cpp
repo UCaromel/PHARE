@@ -32,6 +32,8 @@
  *   Faraday law set over the substeps: (E x B)_d for uniform fields, the midpoint rule in time,
  *   exact at the face centres for fields linear in space, and the Poynting part of the MHD
  *   energy flux for the ideal E of a uniform state;
+ * - the cells of level 0 have their floors before the level ghost particles of level 1 are made
+ *   from them, at the end of the step;
  * - the level ghosts of the total ion charge density and flux of level 1 are those of level 0 (the
  *   mirror) refined, linearly interpolated in time over the MHD step.
  */
@@ -669,6 +671,66 @@ TEST(MHDHybridReflux, PoyntingFluxIsThePoyntingPartOfTheMHDEnergyFlux)
     EXPECT_GT(std::abs(mhd[0]), 1e-2);
     EXPECT_GT(std::abs(mhd[1]), 1e-2);
     EXPECT_LT(maxError, 1e-14);
+}
+
+
+/*
+ * At the end of the step an MHD cell beside level 1 has a pressure below the floor. The level ghost
+ * particles made from it by synchronize take the floor: no cell without a positive ion pressure
+ * is met, which would stop the run.
+ */
+TEST(MHDHybridReflux, TheFloorsActBeforeTheLevelGhostParticlesAreMade)
+{
+    CoupledSimulator sim{PHARE_TEST_JOB};
+    auto& hyb = *sim.getHybridModel();
+    auto& mhd = *sim.getMHDModel();
+    auto& s   = mhd.state;
+    auto& l0  = *sim.hierarchy->getPatchLevel(0);
+    auto& l1  = *sim.hierarchy->getPatchLevel(1);
+    auto& messenger
+        = dynamic_cast<HybMessenger&>(sim.getMultiPhysicsIntegrator()->messengerWithCoarser(1));
+    double const t0 = sim.currentTime(), t1 = t0 + sim.timeStep();
+
+    double const floor            = 0.2; // above Te n: the ion pressure is positive with it
+    mhd.positivityFloors.pressure = floor;
+
+    stampMHDStep(sim, t0, t1);
+    messenger.firstStep(hyb, l1, t0, t0, t1);
+    messenger.prepareStep(hyb, l1, t0);
+    messenger.reflux(0, 1, t1);
+
+    Index const cell{lo / 2 - 1, 12};
+    double const drop = 3.; // the pressure of the state is at most 1.25, over gamma - 1: 1.9
+    std::array<double, 4> before{};
+    for (auto& patch : mhd.resourcesManager->enumerate(l0, s.rho, s.rhoV, s.Etot1))
+        PHARE::amr::layoutFromPatch<MHDLayout>(*patch).domain_amr_lcl_idx(
+            s.rho, [&](auto const& amr, auto const& l) {
+                if (amr[0] != cell[0] or amr[1] != cell[1])
+                    return;
+                s.Etot1(l) -= drop;
+                before = {s.rho(l), s.rhoV(components[0])(l), s.rhoV(components[1])(l),
+                          s.rhoV(components[2])(l)};
+            });
+
+    ASSERT_NO_THROW(messenger.synchronize(l1));
+
+    std::size_t found = 0;
+    for (auto& patch : mhd.resourcesManager->enumerate(l0, s))
+    {
+        auto const layout = PHARE::amr::layoutFromPatch<MHDLayout>(*patch);
+        PHARE::core::ToPrimitiveConverter<MHDLayout>{layout}(mhd.gamma_, mhd.te_, s.rho, s.rhoV,
+                                                             s.B1, s.Etot1, s.V, s.P);
+        layout.domain_amr_lcl_idx(s.rho, [&](auto const& amr, auto const& l) {
+            if (amr[0] != cell[0] or amr[1] != cell[1])
+                return;
+            ++found;
+            EXPECT_NEAR(s.P(l), floor, 1e-14);
+            EXPECT_EQ(s.rho(l), before[0]);
+            for (std::size_t c = 0; c < 3; ++c)
+                EXPECT_EQ(s.rhoV(components[c])(l), before[1 + c]);
+        });
+    }
+    EXPECT_EQ(found, 1u);
 }
 
 

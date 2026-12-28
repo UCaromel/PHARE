@@ -368,6 +368,7 @@ namespace amr
                                core::HybridQuantity::Vector::V}
             , gamma_{mhdModel.gamma_}
             , te_{mhdModel.te_}
+            , mhdFloors_{mhdModel.positivityFloors}
             , mhdState_{mhdModel.state}
             , mhdExternalField_{mhdModel.externalFieldManager.state()}
         {
@@ -889,11 +890,12 @@ namespace amr
         /**
          * @brief The cells of the MHD level the hybrid level covers take its state, at the end of
          * the MHD step, after the MHD step is redone with the fluxes of the hybrid level (the
-         * integrator calls reflux first). Then the ghosts of the MHD state are refilled, the
-         * mirror at the end of the step is computed again from the new state, the old level
-         * ghost particles of the next step are made again from it, and with them the moments of
-         * the hybrid level are deposited again where these particles reach, and the level ghosts
-         * of its B, E and total ion charge density and flux filled again.
+         * integrator calls reflux first). The redone state takes its floors before anything is made
+         * from it: a level ghost particle needs a positive ion pressure. Then the ghosts of the MHD
+         * state are refilled, the mirror at the end of the step is computed again from the new
+         * state, the old level ghost particles of the next step are made again from it, and with
+         * them the moments of the hybrid level are deposited again where these particles reach, and
+         * the level ghosts of its B, E and total ion charge density and flux filled again.
          */
         void synchronize(level_t& level) final
         {
@@ -904,6 +906,7 @@ namespace amr
             auto const time = afterPushCoarseTime_;
             auto& mhdLevel  = *mhdLevel_(levelHierarchy_(level));
 
+            mhdMessenger_->applyFloors(mhdState_, mhdLevel, gamma_, te_, mhdFloors_);
             coarsenStateOntoMHD_(model, level, mhdLevel, time);
 
             mhdMessenger_->fillStateGhosts(mhdState_, mhdLevel, time);
@@ -3104,6 +3107,7 @@ namespace amr
         double const gamma_; //!< the MHD model's, which coupled runs require to be the particles'
         //! temperature of the isothermal electrons the MHD energy carries apart, 0 if it does not
         double const te_;
+        core::PositivityFloors const& mhdFloors_; //!< of the MHD model
         MHDStateT mhdState_; //!< views of the MHD model's state, for the ghost fills of its level
         core::ExternalFieldState<MHDVecField> mhdExternalField_; //!< same, for the mirror
         VecFieldT mirrorJ_{stratName + "_mirrorJ", core::HybridQuantity::Vector::J};

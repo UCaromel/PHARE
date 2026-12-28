@@ -431,8 +431,9 @@ namespace amr
          * the correction is lost at every step, and the density sinks below its floor.
          *
          * A finer level of the hybrid model has no MHD state to average. Its messenger has
-         * already written the covered cells and refilled the ghosts (synchronize): only the
-         * body's cells are left to do.
+         * already applied the floors to the redone state, to make ions from it, written the
+         * covered cells and refilled the ghosts (synchronize): the floors of the covered cells and
+         * the body's cells are left to do.
          */
         void postSynchronize(IPhysicalModel& model, level_t& coarseLevel,
                              double const time) override
@@ -445,12 +446,7 @@ namespace amr
             if (average)
                 averageFinerState_(mhdModel, coarseLevel);
 
-            // on the ghosts too: a ghost takes the correction of the cell it copies
-            if (mhdModel.positivityFloors.any())
-                for (auto& patch : resourcesManager_->enumerate(coarseLevel, mhdModel.state))
-                    core::ToPrimitiveConverter<GridLayoutT>{layoutFromPatch<GridLayoutT>(*patch)}(
-                        mhdModel.gamma_, mhdModel.te_, mhdModel.state.rho, mhdModel.state.rhoV,
-                        mhdModel.state.B1, mhdModel.state.Etot1, mhdModel.state.V, mhdModel.state.P,
+            applyFloors(mhdModel.state, coarseLevel, mhdModel.gamma_, mhdModel.te_,
                         mhdModel.positivityFloors);
 
             if (average)
@@ -469,6 +465,19 @@ namespace amr
                                        state, state, time, 0.,
                                        ext.isEnabled() ? &ext.B0() : nullptr});
             exchangeInnerBoundaryMoments(mhdModel, state, coarseLevel, time);
+        }
+
+        //! the floors on the conservative state, and its V and P; on the ghosts too: a ghost takes
+        //! the correction of the cell it copies. Without floors, nothing.
+        void applyFloors(MHDStateT& state, level_t& level, double const gamma, double const te,
+                         core::PositivityFloors const& floors)
+        {
+            if (!floors.any())
+                return;
+            for (auto& patch : resourcesManager_->enumerate(level, state))
+                core::ToPrimitiveConverter<GridLayoutT>{layoutFromPatch<GridLayoutT>(*patch)}(
+                    gamma, te, state.rho, state.rhoV, state.B1, state.Etot1, state.V, state.P,
+                    floors);
         }
 
         void averageFinerState_(MHDModel& mhdModel, level_t& coarseLevel)
