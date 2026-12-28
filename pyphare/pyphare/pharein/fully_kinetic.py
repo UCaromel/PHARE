@@ -116,6 +116,13 @@ def check_fully_kinetic_simulation(**kwargs):
             " two levels"
         )
 
+    if kwargs["max_nbr_levels"] > 1 and np.ptp(dl) > 1e-12 * dl.max():
+        # the fills of E on coarse edges next to a border assume it (border_maps.hpp)
+        raise ValueError(
+            f"Error: FullyKineticModel needs equal cells in all directions with several levels,"
+            f" got dl = {dl.tolist()}"
+        )
+
     if kwargs["ecsim"] is not None and kwargs["max_nbr_levels"] > 1:
         # one path, whatever the number of levels at a given time
         kwargs["ecsim"]["composite"] = True

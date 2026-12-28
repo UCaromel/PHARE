@@ -127,6 +127,16 @@ class TestFullyKineticChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs ecsim"):
             make_sim(refinement_boxes={"L0": {"B0": [(10,), (20,)]}})
 
+    def test_several_levels_need_equal_cells(self):
+        square = {"cells": [64, 64], "largest_patch_size": 32, "ecsim": True}
+        boxes = {"L0": {"B0": [(10, 10), (29, 29)]}}
+        make_sim(**square, dl=[dl, 1.25 * dl])
+        global_vars.sim = None
+        make_sim(**square, dl=[dl, dl], refinement_boxes=boxes)
+        global_vars.sim = None
+        with self.assertRaisesRegex(ValueError, "equal cells"):
+            make_sim(**square, dl=[dl, 1.25 * dl], refinement_boxes=boxes)
+
     def test_the_finest_cells_limit_the_speed(self):
         # crosses 0.6 cell of level 0, 1.2 of level 1
         boxes = {"L0": {"B0": [(10,), (29,)]}}
