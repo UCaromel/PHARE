@@ -74,9 +74,10 @@ namespace amr
                                level_t& level, double const initDataTime)
             = 0;
 
-        // fully kinetic only: of all that initLevel does, B alone. Particles are not split
+        // fully kinetic only: of all that initLevel or regrid does, B alone. Particles are not
+        // split. oldLevel: the one replaced, or null
         virtual void initLevelMagnetic(hierarchy_ptr const& /*hierarchy*/, level_t& /*level*/,
-                                       double const /*initDataTime*/)
+                                       level_ptr const& /*oldLevel*/, double const /*initDataTime*/)
         {
             throw std::runtime_error(stratname_ + " does not initialize B alone");
         }

@@ -64,6 +64,10 @@ if(HighFive)
   # the same solver on several levels, in vacuum
   phare_python3_exec(9       ecsim_levels test_ecsim_levels.py ${CMAKE_CURRENT_BINARY_DIR} 1)
   phare_python3_exec(9       ecsim_levels_2d test_ecsim_levels.py ${CMAKE_CURRENT_BINARY_DIR} 2)
+  # the same, with levels that move, appear and disappear
+  add_subdirectory(scheduled_boxes)
+  phare_python3_exec(9       ecsim_regrid test_ecsim_regrid.py ${CMAKE_CURRENT_BINARY_DIR} 1)
+  phare_python3_exec(9       ecsim_regrid_2d test_ecsim_regrid.py ${CMAKE_CURRENT_BINARY_DIR} 2)
   # must fail: NaN in a ghost layer the filter reads
   phare_python3_exec(9       ecsim_ghosts_two_pass test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2 two_pass)
   phare_python3_exec(9       ecsim_ghosts_binomial test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2 binomial)
@@ -88,6 +92,7 @@ if(HighFive)
     phare_mpi_python3_exec(9 4 fully_kinetic_2d test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR} 2 1)
     phare_mpi_python3_exec(9 4 ecsim_2d test_ecsim.py ${CMAKE_CURRENT_BINARY_DIR} 2)
     phare_mpi_python3_exec(9 4 ecsim_levels_2d test_ecsim_levels.py ${CMAKE_CURRENT_BINARY_DIR} 2)
+    phare_mpi_python3_exec(9 4 ecsim_regrid_2d test_ecsim_regrid.py ${CMAKE_CURRENT_BINARY_DIR} 2)
     phare_mpi_python3_exec(9 4 fully_kinetic_2d_filter test_fully_kinetic.py ${CMAKE_CURRENT_BINARY_DIR} 2 1 --filter-passes 1)
     phare_mpi_python3_exec(9 4 mhd_shared_faces test_mhd_shared_faces.py ${CMAKE_CURRENT_BINARY_DIR})
 

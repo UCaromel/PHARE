@@ -150,11 +150,24 @@ namespace solver
         NO_DISCARD virtual bool advancesAllLevels() const { return false; }
 
         /**
-         * @brief for solvers that advance all the levels: called when levels were created, once the
-         * whole hierarchy exists
+         * @brief for solvers that advance all the levels: called before each change of the
+         * hierarchy, a level being created, replaced or removed. At the first call since the last
+         * step, all the levels that were advanced are still there. MPI collective.
          */
-        virtual void onNewLevels(hierarchy_t const& /*hierarchy*/, IPhysicalModel_t& /*model*/,
-                                 double const /*time*/)
+        virtual void beforeLevelChange(hierarchy_t const& /*hierarchy*/,
+                                       IPhysicalModel_t& /*model*/)
+        {
+        }
+
+        /**
+         * @brief for solvers that advance all the levels: called when the hierarchy may have
+         * changed, once all its levels exist. MPI collective.
+         *
+         * @param nbrLevels the levels that remain, from level 0. The hierarchy may have one more,
+         * about to be removed.
+         */
+        virtual void onNewLevels(hierarchy_t const& /*hierarchy*/, int const /*nbrLevels*/,
+                                 IPhysicalModel_t& /*model*/, double const /*time*/)
         {
         }
 

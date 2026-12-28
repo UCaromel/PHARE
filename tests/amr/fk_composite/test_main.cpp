@@ -25,6 +25,8 @@
 #include "amr/fk/composite_operator.hpp"
 #include "amr/fk/composite_step.hpp"
 #include "amr/fk/composite_volumes.hpp"
+#include "amr/fk/new_level_fill.hpp"
+#include "amr/fk/particle_regrid.hpp"
 #include "amr/fk/particle_transfer.hpp"
 
 #include "tests/core/data/vecfield/test_vecfield_fixtures.hpp"
@@ -1028,6 +1030,278 @@ TYPED_TEST(FKComposite, coarseParticleIsIdenticalAfterAVisitToTheFinerLevel)
         }
     }
     EXPECT_LE(roundOff, std::numeric_limits<double>::epsilon());
+}
+
+
+// pairs of layouts a regrid goes through: a box that moves, grows, splits, disappears, comes back
+template<std::size_t dim>
+std::vector<std::array<Layout<dim>, 2>> regrids()
+{
+    std::vector<std::array<Layout<dim>, 2>> pairs;
+    auto const all = layouts<dim>();
+    for (auto const& from : all)
+        for (auto const& to : all)
+            if (from.cells == to.cells and from.levels[0].size() == to.levels[0].size())
+                pairs.push_back({from, to});
+    return pairs;
+}
+
+template<std::size_t dim>
+struct ParticlesOfLevels
+{
+    using Particles = core::ParticleArray<dim>;
+
+    explicit ParticlesOfLevels(Composite<dim> const& composite)
+        : arrays(composite.levels.size())
+        , pointers(1)
+    {
+        for (std::size_t l = 0; l < arrays.size(); ++l)
+        {
+            auto const nbrPatches = composite.levels[l].local.size();
+            auto& onLevel         = pointers[0].emplace_back();
+            arrays[l].reserve(nbrPatches);
+            for (std::size_t i = 0; i < nbrPatches; ++i)
+                onLevel.push_back(&arrays[l].emplace_back(grown(composite.box(l, i), 10)));
+        }
+    }
+
+    std::vector<std::vector<Particles>> arrays;
+    std::vector<std::vector<std::vector<Particles*>>> pointers; // of one population
+};
+
+
+// particles down, other levels, particles up: all there, each on the finest level where it is, and
+// the same bits for those that end on the level where they were
+TYPED_TEST(FKComposite, particlesGoThroughARegrid)
+{
+    static constexpr auto dim = TestFixture::dim;
+    using Particle            = core::Particle<dim>;
+    double identical = 0, rounded = 0;
+    for (auto const& [from, to] : regrids<dim>())
+    {
+        SCOPED_TRACE(from.name + " -> " + to.name);
+        Composite<dim> const before{from}, after{to};
+        ParticlesOfLevels<dim> old{before}, now{after};
+
+        // v: a number of its own, the same in both tables below
+        std::map<double, std::pair<std::size_t, Particle>> loaded;
+        std::mt19937_64 gen(3 + mpi::rank());
+        std::uniform_real_distribution<double> uniform;
+        std::array<double, 2> count{};
+        for (std::size_t l = 0; l < before.levels.size(); ++l)
+            for (std::size_t i = 0; i < old.arrays[l].size(); ++i)
+                for (auto const& cells : before.levels.notRefined(l, before.box(l, i)))
+                    forEachPoint(cells, [&](auto const& cell) {
+                        Particle p;
+                        p.weight = std::pow(2., dim * l);
+                        for (std::size_t d = 0; d < dim; ++d)
+                        {
+                            p.iCell[d] = cell[d];
+                            p.delta[d] = uniform(gen);
+                        }
+                        p.v[0] = l;
+                        p.v[1] = p.delta[0]; // to the last bit
+                        p.v[2] = (cell[0] + p.delta[0]) / (1 << l);
+                        old.arrays[l][i].push_back(p);
+                        ++count[0];
+                    });
+
+        ParticleRegrid<dim> waiting;
+        waiting.takeDown(before.levels, old.pointers);
+        for (std::size_t l = 1; l < old.arrays.size(); ++l)
+            for (auto const& array : old.arrays[l])
+                EXPECT_EQ(array.size(), 0u);
+        for (std::size_t i = 0; i < now.arrays[0].size(); ++i) // level 0 stays
+            for (auto const& p : old.arrays[0][i])
+                now.arrays[0][i].push_back(p);
+        waiting.putBack(after.levels, now.pointers);
+        ParticleTransfer<dim> transfer{after.levels};
+        for (std::size_t l = 1; l < after.levels.size(); ++l)
+            transfer(now.pointers[0]);
+
+        double wrong = 0;
+        for (std::size_t l = 0; l < after.levels.size(); ++l)
+            for (std::size_t i = 0; i < now.arrays[l].size(); ++i)
+                for (auto const& p : now.arrays[l][i])
+                {
+                    ++count[1];
+                    Point<dim> const cell{p.iCell};
+                    wrong += !core::isIn(cell, after.box(l, i));
+                    wrong += after.levels.notRefined(l, {cell, cell}).empty();
+                    wrong += p.weight != std::pow(2., dim * l);
+                    wrong += std::abs((cell[0] + p.delta[0]) / (1 << l) - p.v[2]) > 1e-14;
+                    if (p.v[0] == l)
+                    {
+                        wrong += p.delta[0] != p.v[1];
+                        identical += l > 0;
+                    }
+                    else
+                        ++rounded;
+                }
+        EXPECT_EQ(sumOverRanks(wrong), 0);
+        EXPECT_EQ(sumOverRanks(count[0]), sumOverRanks(count[1]));
+
+        // nothing waits any more
+        waiting.putBack(after.levels, now.pointers);
+        double again = 0;
+        for (auto const& level : now.arrays)
+            for (auto const& array : level)
+                again += array.size();
+        EXPECT_EQ(again, count[1]);
+    }
+    EXPECT_GT(sumOverRanks(identical), 0);
+    EXPECT_GT(sumOverRanks(rounded), 0);
+}
+
+
+// E of a new level: the gradient of the fill of the nodes, the old values where the old level was,
+// and the same bits on all the patches holding a sample
+TYPED_TEST(FKComposite, newLevelGetsEOfTheOldOneThenOfTheCoarser)
+{
+    static constexpr auto dim = TestFixture::dim;
+    auto constexpr E          = Quantity::electric;
+    double kept = 0, refinedOnes = 0;
+    for (auto const& [from, to] : regrids<dim>())
+    {
+        if (from.levels.size() != 2 or to.levels.size() != 2)
+            continue;
+        SCOPED_TRACE(from.name + " -> " + to.name);
+        Composite<dim> const before{from}, after{to};
+
+        // everywhere on both levels, copies equal: a gradient on the coarse one
+        auto const node
+            = [&](std::size_t const l, Point<dim> const& s) { return before.noise(l, 7, s); };
+        auto const gradient = [&](std::size_t const l, std::size_t const c, Point<dim> const& s) {
+            if (c >= dim)
+                return node(l, s);
+            auto next = s;
+            ++next[c];
+            return (node(l, next) - node(l, s)) / before.cell(l);
+        };
+        auto const set = [&](auto const& composite, std::size_t const l, auto& f, auto&& value) {
+            for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                for (std::size_t c = 0; c < 3; ++c)
+                    forEachPoint(Centering<dim>{E, c}.samplesOf(composite.box(l, i)),
+                                 [&](auto const& s) { f.views[l][i][c](s) = value(c, s); });
+        };
+        auto old = before.make(E, nan_), now = after.make(E, nan_);
+        set(after, 0, now, [&](auto c, auto const& s) { return gradient(0, c, s); });
+        set(before, 1, old, [&](auto c, auto const& s) { return before.noise(1, c, s); });
+
+        fillElectricFromCoarser(after.levels, 1, now.views[0], now.views[1]);
+        copyFromOldLevel(after.levels, before.levels, 1, E, old.views[1], now.views[1]);
+
+        double worst = 0;
+        // bilinear in the coarse nodes
+        auto const fineNode = [&](Point<dim> const& s) {
+            std::array<std::vector<std::pair<int, double>>, dim> stencils;
+            for (std::size_t d = 0; d < dim; ++d)
+                if (s[d] % 2 == 0)
+                    stencils[d] = {{s[d] / 2, 1.}};
+                else
+                    stencils[d] = {{s[d] >> 1, 0.5}, {(s[d] >> 1) + 1, 0.5}};
+            double sum = 0;
+            forEachProduct<dim>(stencils,
+                                [&](auto const& at, double const w) { sum += w * node(0, at); });
+            return sum;
+        };
+        for (std::size_t i = 0; i < after.levels[1].local.size(); ++i)
+            for (std::size_t c = 0; c < 3; ++c)
+            {
+                Centering<dim> const centering{E, c};
+                forEachPoint(centering.samplesOf(after.box(1, i)), [&](auto const& s) {
+                    auto const value = now.views[1][i][c](s);
+                    if (before.nbrHolders(E, 1, c, s) > 0)
+                    {
+                        ++kept;
+                        worst += value != before.noise(1, c, s);
+                        return;
+                    }
+                    ++refinedOnes;
+                    auto expected = fineNode(s);
+                    if (c < dim)
+                    {
+                        auto next = s;
+                        ++next[c];
+                        expected = (fineNode(next) - expected) / after.cell(1);
+                    }
+                    worst = std::max(worst, std::abs(value - expected));
+                });
+            }
+        EXPECT_LT(maxOverRanks(worst), 1e-13);
+    }
+    EXPECT_GT(sumOverRanks(kept), 0);
+    EXPECT_GT(sumOverRanks(refinedOnes), 0);
+}
+
+
+// the lists of neighbors against loops over all the patches: the same boxes in the same order
+TYPED_TEST(FKComposite, neighborsAreThoseOfALoopOverAllPatches)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const&) {
+        auto const& levels = composite.levels;
+        auto const loop    = [&](std::size_t const l, Box<dim> const& window, bool const coarse) {
+            Boxes<dim> left{window};
+            auto const& shifts = levels[l - coarse].shifts;
+            for (auto const& patch : levels[l].patches)
+                for (auto const& shift : shifts)
+                    left = without(left,
+                                      core::shift(coarse ? coarsened(patch.box) : patch.box, shift));
+            return left;
+        };
+        auto const ownedByLoop = [&](std::size_t const l, std::size_t const p,
+                                     Centering<dim> const& centering, auto const& shifts,
+                                     auto&& cells) {
+            auto const& patches = levels[l].patches;
+            Boxes<dim> mine{centering.samplesOf(cells(patches[p].box))};
+            for (std::size_t q = 0; q <= p; ++q)
+                for (auto const& shift : shifts)
+                {
+                    auto const first = std::ranges::find_if(shift, [](auto s) { return s != 0; });
+                    if (q == p and (first == shift.end() or *first < 0))
+                        continue;
+                    mine = without(mine,
+                                   core::shift(centering.samplesOf(cells(patches[q].box)), shift));
+                }
+            return mine;
+        };
+
+        std::size_t compared = 0;
+        for (std::size_t l = 0; l < levels.size(); ++l)
+            for (std::size_t p = 0; p < levels[l].patches.size(); ++p)
+            {
+                for (int const reach : {-1, 0, 1, 4, 9, 40})
+                {
+                    auto const window = grown(levels[l].patches[p].box, reach);
+                    if (window.upper[0] < window.lower[0])
+                        continue;
+                    if (l > 0)
+                    {
+                        EXPECT_EQ(levels.outside(l, window), loop(l, window, false));
+                    }
+                    if (l + 1 < levels.size())
+                    {
+                        EXPECT_EQ(levels.notRefined(l, window), loop(l + 1, window, true));
+                    }
+                    ++compared;
+                }
+                for (auto const quantity : {Quantity::electric, Quantity::magnetic, Quantity::node})
+                    for (std::size_t c = 0; c < nbrComponents(quantity); ++c)
+                    {
+                        Centering<dim> const centering{quantity, c};
+                        auto const same = [](auto const& box) { return box; };
+                        EXPECT_EQ(levels.owned(l, p, centering, levels[l].shifts, same),
+                                  ownedByLoop(l, p, centering, levels[l].shifts, same));
+                        if (l == 0)
+                            continue;
+                        auto const coarse = [](auto const& box) { return coarsened(box); };
+                        EXPECT_EQ(levels.owned(l, p, centering, levels[l - 1].shifts, coarse),
+                                  ownedByLoop(l, p, centering, levels[l - 1].shifts, coarse));
+                    }
+            }
+        EXPECT_GT(compared, 0u);
+    });
 }
 
 

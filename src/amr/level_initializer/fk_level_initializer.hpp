@@ -7,6 +7,7 @@
 #include "amr/fk/composite_levels.hpp"
 #include "amr/fk/composite_operator.hpp"
 #include "amr/fk/hierarchy_levels.hpp"
+#include "amr/fk/new_level_fill.hpp"
 #include "amr/messengers/messenger.hpp"
 #include "amr/messengers/hybrid_messenger.hpp"
 #include "amr/resources_manager/amr_utils.hpp"
@@ -40,6 +41,9 @@ namespace PHARE::solver
  * Once all the levels exist (SolverEcsim::onNewLevels) the solver makes their fields agree, and
  * moves the particles of level 0 to the finest level where they are: positions and velocities at
  * t = 0 do not depend on the levels.
+ *
+ * During the run a new level gets E and B from the level it replaces, where that one was, and from
+ * the coarser one elsewhere: B as at t = 0, E as on the borders. The solver keeps the particles.
  */
 template<typename FKModel>
 class FKLevelInitializer : public LevelInitializer<typename FKModel::amr_types>
@@ -64,21 +68,16 @@ public:
     {
     }
 
-    void initialize(hierarchy_ptr const& hierarchy, int levelNumber, level_ptr const& /*oldLevel*/,
+    void initialize(hierarchy_ptr const& hierarchy, int levelNumber, level_ptr const& oldLevel,
                     IPhysicalModelT& model, amr::IMessenger<IPhysicalModelT>& messenger,
                     double initDataTime, bool isRegridding) override
     {
         PHARE_LOG_SCOPE(1, "FKLevelInitializer::initialize");
 
-        if (isRegridding)
-            throw std::runtime_error("FKLevelInitializer: regrids are not supported yet");
+        if (isRegridding and levelNumber == 0)
+            throw std::runtime_error("FKLevelInitializer: level 0 cannot be rebalanced yet");
         if (levelNumber != 0 and explicit_)
             throw std::runtime_error("FKLevelInitializer: several levels need ECsim");
-        // E would be the one of the start, or 0. Restarts are not supported: runs start at 0
-        if (levelNumber != 0 and initDataTime != 0.)
-            throw std::runtime_error("FKLevelInitializer: level " + std::to_string(levelNumber)
-                                     + " appears at time " + std::to_string(initDataTime)
-                                     + ", levels created after the start are not supported yet");
 
         auto& fkModel     = static_cast<FKModel&>(model);
         auto& fkMessenger = dynamic_cast<Messenger&>(messenger);
@@ -93,8 +92,12 @@ public:
             auto& level = *hierarchy->getPatchLevel(levelNumber);
             for (auto& patch : rm.enumerate(level, ions))
                 core::resetMoments(ions);
-            fkMessenger.initLevelMagnetic(hierarchy, level, initDataTime);
-            fkModel.initializeElectric(level);
+            fkMessenger.initLevelMagnetic(hierarchy, level, oldLevel, initDataTime);
+            // restarts are not supported: runs start at 0
+            if (initDataTime == 0.)
+                fkModel.initializeElectric(level);
+            else
+                regridElectric_(*hierarchy, levelNumber, oldLevel, fkModel);
             for (auto const quantity : {amr::fk::Quantity::electric, amr::fk::Quantity::magnetic})
                 copyFromOwners_(*hierarchy, levelNumber, fkModel, quantity);
             TimeSetter{level, fkModel, initDataTime}(fkModel.state.electromag);
@@ -144,6 +147,28 @@ public:
     }
 
 private:
+    static void regridElectric_(auto const& hierarchy, int const levelNumber,
+                                level_ptr const& oldLevel, FKModel& model)
+    {
+        auto const l       = static_cast<std::size_t>(levelNumber);
+        auto const viewsOf = [&](auto const& levels, std::size_t const k, auto& level) {
+            return amr::fk::levelViews<GridLayoutT>(levels, k, level, *model.resourcesManager,
+                                                    model.state.electromag.E,
+                                                    amr::fk::Quantity::electric);
+        };
+        auto const level  = hierarchy.getPatchLevel(levelNumber);
+        auto const levels = amr::fk::compositeLevelsOf<dimension>(hierarchy, level);
+        auto const E      = viewsOf(levels, l, *level);
+        amr::fk::fillElectricFromCoarser(
+            levels, l, viewsOf(levels, l - 1, *hierarchy.getPatchLevel(levelNumber - 1)), E);
+
+        if (!oldLevel)
+            return;
+        auto const oldLevels = amr::fk::compositeLevelsOf<dimension>(hierarchy, oldLevel);
+        amr::fk::copyFromOldLevel(levels, oldLevels, l, amr::fk::Quantity::electric,
+                                  viewsOf(oldLevels, l, *oldLevel), E);
+    }
+
     // the same bits on all the patches holding a sample
     static void copyFromOwners_(auto const& hierarchy, int const levelNumber, FKModel& model,
                                 amr::fk::Quantity const quantity)

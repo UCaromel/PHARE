@@ -112,6 +112,10 @@ def check_fully_kinetic_simulation(**kwargs):
             " two levels"
         )
 
+    if kwargs["ecsim"] is not None and kwargs["max_nbr_levels"] > 1:
+        # one path, whatever the number of levels at a given time
+        kwargs["ecsim"]["composite"] = True
+
     if kwargs["restart_options"] is not None:
         raise ValueError("Error: FullyKineticModel does not support restarts yet")
 

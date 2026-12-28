@@ -363,11 +363,12 @@ namespace amr
             strat_->fillCurrentGhosts(J, level, fillTime);
         }
 
-        // fully kinetic only: a new level gets B from the coarser one
+        // fully kinetic only: a new level gets B from the one it replaces, if any, and from the
+        // coarser one elsewhere
         void initLevelMagnetic(hierarchy_ptr const& hierarchy, level_t& level,
-                               double const initDataTime)
+                               level_ptr const& oldLevel, double const initDataTime)
         {
-            strat_->initLevelMagnetic(hierarchy, level, initDataTime);
+            strat_->initLevelMagnetic(hierarchy, level, oldLevel, initDataTime);
         }
 
         // fully kinetic only: the same two for a scalar on primal nodes

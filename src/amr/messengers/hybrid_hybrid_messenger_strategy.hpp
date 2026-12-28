@@ -275,7 +275,7 @@ namespace amr
 
             bool const isRegriddingL0 = levelNumber == 0 and oldLevel;
 
-            magneticRegriding_(hierarchy, level, oldLevel, hybridModel, initDataTime);
+            magneticRegriding_(hierarchy, level, oldLevel, initDataTime);
             electricInitRefiners_.regrid(hierarchy, levelNumber, oldLevel, initDataTime);
             domainParticlesRefiners_.regrid(hierarchy, levelNumber, oldLevel, initDataTime);
 
@@ -336,7 +336,7 @@ namespace amr
 
             auto const levelPtr = hierarchy->getPatchLevel(levelNumber);
 
-            initLevelMagnetic(hierarchy, level, initDataTime);
+            initLevelMagnetic(hierarchy, level, /*oldLevel=*/nullptr, initDataTime);
             electricInitRefiners_.fillTransient(hierarchy, levelPtr, initDataTime);
 
             // no need to call these :
@@ -361,9 +361,13 @@ namespace amr
 
 
         void initLevelMagnetic(hierarchy_ptr const& hierarchy, level_t& level,
-                               double const initDataTime) override
+                               level_ptr const& oldLevel, double const initDataTime) override
         {
             auto const levelNumber = level.getLevelNumber();
+            if (oldLevel)
+                return magneticRegriding_(hierarchy, hierarchy->getPatchLevel(levelNumber),
+                                          oldLevel, initDataTime);
+
             // init-only schedules are used once, so they are built at fill time, not stored
             BalgoInit
                 .createSchedule(hierarchy->getPatchLevel(levelNumber), nullptr, levelNumber - 1,
@@ -1063,8 +1067,7 @@ namespace amr
 
 
         void magneticRegriding_(hierarchy_ptr const& hierarchy, level_ptr const& level,
-                                level_ptr const& oldLevel, HybridModel& hybridModel,
-                                double const initDataTime)
+                                level_ptr const& oldLevel, double const initDataTime)
         {
             auto magSchedule = BregridAlgo.createSchedule(
                 level, oldLevel, level->getNextCoarserHierarchyLevelNumber(), hierarchy,

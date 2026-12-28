@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,15 +25,22 @@
 // CompositeLevels and its arrays from a SAMRAI hierarchy
 namespace PHARE::amr::fk
 {
-// MPI collective. To be made again after a regrid
+/** MPI collective. To be made again after a regrid.
+ *
+ * finest: if given, only up to this one of the levels that are or were in the hierarchy, on top of
+ * the coarser ones of the hierarchy */
 template<std::size_t dim>
-CompositeLevels<dim> compositeLevelsOf(SAMRAI::hier::PatchHierarchy const& hierarchy)
+CompositeLevels<dim> compositeLevelsOf(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                       std::shared_ptr<SAMRAI::hier::PatchLevel> const& finest
+                                       = nullptr)
 {
+    int const nbrLevels = finest ? finest->getLevelNumber() + 1 : hierarchy.getNumberOfLevels();
     std::vector<std::vector<typename CompositeLevels<dim>::Patch>> levels;
-    for (int l = 0; l < hierarchy.getNumberOfLevels(); ++l)
+    for (int l = 0; l < nbrLevels; ++l)
     {
         auto& level         = levels.emplace_back();
-        auto const boxLevel = hierarchy.getPatchLevel(l)->getBoxLevel();
+        bool const isGiven  = finest and l == nbrLevels - 1;
+        auto const boxLevel = (isGiven ? finest : hierarchy.getPatchLevel(l))->getBoxLevel();
         for (auto const& box : boxLevel->getGlobalizedVersion().getGlobalBoxes())
             if (!box.isPeriodicImage())
                 level.push_back({phare_box_from<dim>(box), box.getOwnerRank()});

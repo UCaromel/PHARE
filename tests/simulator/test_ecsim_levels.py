@@ -381,6 +381,8 @@ class Plasma:
         rows = []
         for ilvl, level in self._levels(f"ions_pop_{pop}_domain").items():
             for patch in level.patches:
+                if f"{pop}_domain" not in patch.patch_datas:
+                    continue  # no particle there
                 p = patch.patch_datas[f"{pop}_domain"].dataset
                 x = (p.iCells.reshape(-1, ndim) + p.deltas.reshape(-1, ndim)) / 2**ilvl
                 w = p.weights.reshape(-1, 1) / 2 ** (ndim * ilvl)

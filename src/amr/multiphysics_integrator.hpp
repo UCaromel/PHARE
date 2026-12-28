@@ -23,6 +23,7 @@
 #include "load_balancing/load_balancer_manager.hpp"
 
 #include "SAMRAI/algs/TimeRefinementLevelStrategy.h"
+#include "SAMRAI/hier/BoxLevel.h"
 #include "SAMRAI/mesh/StandardTagAndInitStrategy.h"
 #include "SAMRAI/tbox/RestartManager.h"
 
@@ -419,6 +420,44 @@ namespace solver
 
 
 
+        /**
+         * @brief Called by SAMRAI before it creates level levelNumber, the one it replaces, if any,
+         * still being in the hierarchy.
+         *
+         * A regrid goes from the finest level to the coarsest: level l + 1 is replaced, its data
+         * coming from the old level l, then level l. So the first of these calls, or of those of
+         * processLevelBeforeRemoval, sees the hierarchy as the last step left it.
+         */
+        void processHierarchyBeforeAddingNewLevel(
+            std::shared_ptr<SAMRAI::hier::PatchHierarchy> const& hierarchy,
+            int const /*levelNumber*/,
+            std::shared_ptr<SAMRAI::hier::BoxLevel> const& /*newBoxLevel*/) override
+        {
+            if (oneStepForAllLevels_())
+                getSolver_(0).beforeLevelChange(*hierarchy, getModel_(0));
+        }
+
+        /**
+         * @brief Called by SAMRAI before it removes level levelNumber, the finest, without a new
+         * one. If only level 0 remains, SAMRAI calls nothing after that: neither
+         * resetHierarchyConfiguration nor synchronizeNewLevels.
+         */
+        void
+        processLevelBeforeRemoval(std::shared_ptr<SAMRAI::hier::PatchHierarchy> const& hierarchy,
+                                  int const levelNumber,
+                                  std::shared_ptr<SAMRAI::hier::PatchLevel> const& /*oldLevel*/
+                                  = std::shared_ptr<SAMRAI::hier::PatchLevel>()) override
+        {
+            if (!oneStepForAllLevels_())
+                return;
+            getSolver_(0).beforeLevelChange(*hierarchy, getModel_(0));
+            if (levelNumber == 1)
+                getSolver_(0).onNewLevels(*hierarchy, levelNumber, getModel_(0),
+                                          subcycleEndTimes_.at(0));
+        }
+
+
+
         void applyGradientDetector(std::shared_ptr<SAMRAI::hier::PatchHierarchy> const& hierarchy,
                                    int const levelNumber, double const error_data_time,
                                    int const tag_index, bool const /*initialTime*/,
@@ -754,7 +793,8 @@ namespace solver
                                   double const syncTime, bool const /*initialTime*/) override
         {
             if (oneStepForAllLevels_())
-                getSolver_(0).onNewLevels(*hierarchy, getModel_(0), syncTime);
+                getSolver_(0).onNewLevels(*hierarchy, hierarchy->getNumberOfLevels(), getModel_(0),
+                                          syncTime);
         }
 
 
