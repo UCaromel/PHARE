@@ -26,6 +26,7 @@
  *   the error of the trapezoid rule;
  * - with injected fluxes, the mass, momentum and energy of the cells of level 0 not under
  *   level 1 change by the injected fluxes through the border of level 1, to round-off;
+ * - the fluxes of the faces inside level 1 change nothing, to the bit;
  * - after the step, the B of level 0 on and under the border of level 1 is the coarsened B of
  *   level 1, and B of level 0 is divergence free to round-off;
  * - the Poynting flux added to the energy flux sums, with the B of level 1 and the E of its
@@ -199,6 +200,26 @@ std::map<Index, std::array<double, 5>> level0State(CoupledSimulator& sim)
 bool underLevel1(Index const& cell)
 {
     return cell[0] >= lo / 2 and cell[0] <= hi / 2 and cell[1] >= lo / 2 and cell[1] <= hi / 2;
+}
+
+
+// The cells on both sides of a face inside level 1 take the state of level 1 after their step is
+// redone: these fluxes may be anything, and are not computed (BoundaryFlux::crossings).
+TEST(MHDHybridReflux, TheFluxesInsideLevel1ChangeNothing)
+{
+    auto const run = [](double const inside) {
+        CoupledSimulator sim{PHARE_TEST_JOB};
+        coupledStrategy(sim).setFluxInjection([=](std::size_t const d, auto const& face, double) {
+            if (face[d] == lo or face[d] == hi + 1)
+                return baseFlux(d, face);
+            double const v = (face[0] / 2 + face[1] / 2) % 2 ? inside : -inside;
+            return std::array<double, 5>{v, -v, v, -v, 10 * v};
+        });
+        sim.advance();
+        return level0State(sim);
+    };
+    auto const zero = run(0.);
+    EXPECT_EQ(run(1e3), zero);
 }
 
 
@@ -439,9 +460,9 @@ struct Face
 };
 
 /*
- * The energy flux sums of the faces of level 1 after one MHD step of n substeps driven as the
- * integrator does: firstStep, prepareStep at the start of the step and at the end of each
- * substep but the last, reflux at the end of the step, with B of level 1 := B(k) at the end of
+ * The energy flux sums of the faces of the border of level 1 after one MHD step of n substeps
+ * driven as the integrator does: firstStep, prepareStep at the start of the step and at the end of
+ * each substep but the last, reflux at the end of the step, with B of level 1 := B(k) at the end of
  * substep k and the E of the Faraday law of level 1 := E(k) during substep k.
  */
 std::vector<Face> energyFluxSums(int const n, History const& E, History const& B)
@@ -495,6 +516,8 @@ std::vector<Face> energyFluxSums(int const n, History const& E, History const& B
         {
             auto& e = d == 0 ? ex : ey;
             layout.domain_amr_lcl_idx(e, [&](auto const& amr, auto const& l) {
+                if (amr[d] != lo and amr[d] != hi + 1)
+                    return;
                 faces.push_back({d, {amr[0], amr[1]}, positionOf(layout, e, amr), e(l)});
             });
         }
@@ -514,24 +537,17 @@ std::vector<Face> poyntingSums(int const n, History const& E, History const& B)
         EXPECT_TRUE(faces[i].d == without[i].d and faces[i].amr == without[i].amr);
         faces[i].value -= without[i].value;
     }
-    // faces of both orientations, those of the border of level 1 among them
-    std::array<std::size_t, 2> count{}, border{};
+    // both faces of each orientation
+    std::array<std::size_t, 2> count{};
     for (auto const& f : faces)
-    {
         ++count[f.d];
-        if (f.amr[f.d] == lo or f.amr[f.d] == hi + 1)
-            ++border[f.d];
-    }
     for (std::size_t d = 0; d < 2; ++d)
-    {
-        EXPECT_GT(count[d], 0u);
-        EXPECT_GE(border[d], 2u * (hi - lo + 1));
-    }
+        EXPECT_EQ(count[d], 2u * (hi - lo + 1));
     return faces;
 }
 
 
-TEST(MHDHybridReflux, PoyntingFluxOfUniformFieldsIsExBThroughEveryFace)
+TEST(MHDHybridReflux, PoyntingFluxOfUniformFieldsIsExBThroughTheBorder)
 {
     int const n = substepsPerMHDStep();
     std::cout << "substeps of level 1 per MHD step: " << n << "\n";

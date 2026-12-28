@@ -15,6 +15,7 @@
 #include "core/numerics/moments/moments.hpp"
 #include "core/numerics/primite_conservative_converter/to_conservative_converter.hpp"
 #include "core/numerics/ohm/ohm_from_fluid.hpp"
+#include "core/utilities/box/box_spans.hpp"
 #include "core/utilities/logic.hpp"
 #include "core/utilities/random.hpp"
 
@@ -82,7 +83,9 @@ namespace amr
      * - crossings, the default: the mass, the ion momentum (bulk and pressure) and the ion
      *   kinetic energy (bulk, enthalpy and heat flux) the crossing particles carry.
      * The field parts (electron pressure, magnetic stress, electron enthalpy flux, Poynting
-     * flux) are those of moments in every case, and so are the faces inside the level.
+     * flux) are those of moments in every case. The faces inside the level have the fluxes of
+     * moments with the first two, and zero with crossings: they are between MHD cells that take the
+     * state of the hybrid level whatever their fluxes.
      */
     enum class BoundaryFlux { moments, crossingsMass, crossings };
 
@@ -280,8 +283,9 @@ namespace amr
      * - mass, momentum and total energy fluxes: built from the ion moments deposited at the
      *   substep ends and the fields there (core::fluidFluxFromMoments), at the faces of the
      *   hybrid level, integrated in time by the trapezoid rule over the substeps; the Poynting
-     *   flux, built with the E of each substep, by the midpoint rule. On the border of the
-     *   level the ion part is, by default, that of the particles crossing it (BoundaryFlux);
+     *   flux, built with the E of each substep, by the midpoint rule. By default they are built
+     *   on the border of the level only, and their ion part is that of the particles crossing it
+     *   (BoundaryFlux);
      * - covered cells: rho, rhoV and Etot1 from the coarsened deposited moments
      *   (coarsenStateOntoMHD_).
      */
@@ -547,6 +551,7 @@ namespace amr
             // same level, what buildSameLevelSchedules_ made
             levelGhostOwnership_.clear();
             inLevelBoxes_.clear();
+            borderFaces_.clear();
             crossings_.clear();
             magPatchGhostsRefiners_.removeLevel(levelNumber);
             domainGhostPartRefiners_.removeLevel(levelNumber);
@@ -1042,8 +1047,9 @@ namespace amr
 
         /**
          * @brief For tests: fn(direction, face, mass, momentum, energy) at each domain face of
-         * each patch of `level`, the fluxes handed back at the last reflux (the time averages
-         * over the MHD step the MHD level redid its step with), `face` its AMR index.
+         * each patch of `level` (inside it zero with BoundaryFlux::crossings), the fluxes handed
+         * back at the last reflux (the time averages over the MHD step the MHD level redid its step
+         * with), `face` its AMR index.
          */
         template<typename Fn>
         void forEachHandedFlux(level_t& level, Fn&& fn)
@@ -1546,6 +1552,7 @@ namespace amr
                     makeLevelGhostOwnershipFor<GridLayoutT>(*patch, neighbors));
 
             inLevelBoxes_.clear();
+            borderFaces_.clear();
             crossings_.clear();
             auto const levelBoxes = periodicImagesOfLevelBoxes<dimension>(*hierarchy, *level);
             for (auto const& patch : *level)
@@ -1556,6 +1563,7 @@ namespace amr
                 for (auto const& [box, _] : levelBoxes)
                     if (auto const near = around * box)
                         inLevel.push_back(*near);
+                borderFaces_[patch->getGlobalId()] = borderFacesOf_(*patch);
             }
             PHARE_DEBUG_DO(checkLevelGhostOwnership<GridLayoutT>(
                                *hierarchy, *level, [&](auto const& patch) -> auto const& {
@@ -2489,14 +2497,7 @@ namespace amr
                         auto const Mx  = toFace3_<HQ::Vx, HQ::Vy, HQ::Vz, d>(depMomentumX_, i);
                         auto const My  = toFace3_<HQ::Vx, HQ::Vy, HQ::Vz, d>(depMomentumY_, i);
                         p.momentumFlux = {Mx[0], Mx[1], Mx[2], My[0], My[1], My[2]};
-                        p.B1           = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B1, i);
-                        if (externalField.isEnabled())
-                            p.B0 = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(externalField.B0(), i);
-                        p.J            = toFace3_<HQ::Jx, HQ::Jy, HQ::Jz, d>(depJ_, i);
-                        p.Pe           = electrons_.pressureAt(p.ne);
-                        auto const b   = p.B();
-                        p.nHall        = electrons_.hallDensity()(
-                            p.ne, std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]));
+                        setFieldsOf_<d>(p, B1, externalField, i);
                         fn(*patch, direction, amr, local, p);
                     });
                 });
@@ -2535,6 +2536,12 @@ namespace amr
                 return;
             }
 
+            if (borderFluxesOnly_())
+            {
+                evaluateBorderFluxes_(model, level);
+                return;
+            }
+
             depositFluidMoments_(model, level, time);
             forEachFacePoint_(model, level,
                               [&](auto const& patch, auto const direction, auto const& amr,
@@ -2559,6 +2566,97 @@ namespace amr
         }
 
 
+        // the crossings give the ion part of the fluxes of the border: what is left takes only
+        // the densities, the charge flux and the fields
+        bool borderFluxesOnly_() const
+        {
+            return boundaryFlux_ == BoundaryFlux::crossings and !fluxInjection_;
+        }
+
+        /**
+         * @brief pointFlux_ := the fluxes at the border faces of the level, less the terms of the
+         * crossings and the Poynting flux. The faces inside the level stay at zero: they are
+         * between MHD cells that take the state of the hybrid level (synchronize) whatever their
+         * redone step gave. The densities and charge flux are those of the populations, complete
+         * at the end of a substep, and not deposited again.
+         */
+        void evaluateBorderFluxes_(HybridModel& model, level_t& level)
+        {
+            using HQ            = core::HybridQuantity::Scalar;
+            auto& ions          = model.state.ions;
+            auto& B1            = model.state.electromag.B;
+            auto& externalField = model.externalFieldManager.state();
+
+            for (auto& patch : hybRM_->enumerate(level, ions, B1, externalField, depJ_))
+            {
+                auto const onPatch   = mhdRM_->setOnPatch(*patch, pointFlux_, pointEnthalpy_);
+                auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
+                auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
+                if (te_ == 0)
+                    core::Ampere<GridLayoutT>{hybLayout}(B1, depJ_);
+
+                forEachBorderFace_(
+                    patch->getGlobalId(), [&](auto const direction, auto const& amr) {
+                        constexpr std::size_t d = direction;
+                        auto const i     = hybLayout.AMRToLocal(amr).template as<std::size_t>();
+                        auto const local = mhdLayout.AMRToLocal(amr);
+
+                        core::HybridFluidPoint p;
+                        for (auto const& pop : ions)
+                        {
+                            auto const n = toFace_<HQ::rho, d>(pop.particleDensity(), i);
+                            p.rho += pop.mass() * n;
+                            p.ne += pop.charge() * n;
+                            if (te_ > 0)
+                                continue;
+                            auto const F = toFace3_<HQ::Vx, HQ::Vy, HQ::Vz, d>(pop.flux(), i);
+                            for (std::size_t c = 0; c < 3; ++c)
+                                p.chargeFlux[c] += pop.charge() * F[c];
+                        }
+                        setFieldsOf_<d>(p, B1, externalField, i);
+
+                        auto terms = core::fluidFluxFromMoments<d>(p, gamma_, te_);
+                        dropCrossingTerms_(terms);
+                        if (te_ > 0)
+                            pointEnthalpy_.faces[d](local)
+                                = core::isothermalElectronEnthalpy(te_, p.rho);
+                        auto const momentum = terms.momentum();
+                        auto f              = fluxOf_<d>(pointFlux_);
+                        for (std::size_t c = 0; c < 3; ++c)
+                            f.rhoV(components_[c])(local) = momentum[c];
+                        f.Etot(local) = terms.energy();
+                    });
+            }
+        }
+
+        // fn(direction, face) at each face of the patch on the border of the level
+        template<typename Fn>
+        void forEachBorderFace_(SAMRAI::hier::GlobalId const& id, Fn&& fn) const
+        {
+            auto const& faces = borderFaces_.at(id);
+            core::for_N<dimension>([&](auto const direction) {
+                for (auto const& face : faces[direction])
+                    fn(direction, face);
+            });
+        }
+
+        // B1, B0, J, Pe and nHall of the point p of density p.ne, at the face of index i
+        template<std::size_t d>
+        void setFieldsOf_(core::HybridFluidPoint& p, auto const& B1, auto const& externalField,
+                          core::MeshIndex<dimension> const& i) const
+        {
+            using HQ = core::HybridQuantity::Scalar;
+            p.B1     = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(B1, i);
+            if (externalField.isEnabled())
+                p.B0 = toFace3_<HQ::Bx, HQ::By, HQ::Bz, d>(externalField.B0(), i);
+            p.J          = toFace3_<HQ::Jx, HQ::Jy, HQ::Jz, d>(depJ_, i);
+            p.Pe         = electrons_.pressureAt(p.ne);
+            auto const b = p.B();
+            p.nHall      = electrons_.hallDensity()(p.ne,
+                                               std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]));
+        }
+
+
         void clearCrossings_()
         {
             for (auto& [_, crossings] : crossings_)
@@ -2577,6 +2675,24 @@ namespace amr
                 above[i] = below[i] = face[i];
             below[d] -= 1;
             return core::isIn(above, inLevel) != core::isIn(below, inLevel);
+        }
+
+
+        // the faces of the domain of the patch on the border of the level, per normal direction
+        auto borderFacesOf_(patch_t const& patch) const
+        {
+            BorderFaces faces;
+            auto const box = phare_box_from<dimension>(patch.getBox());
+            core::for_N<dimension>([&](auto const direction) {
+                constexpr std::size_t d = direction;
+                auto facesOfPatch       = box;
+                facesOfPatch.upper[d] += 1;
+                core::for_each_point(facesOfPatch, [&](auto const& face) {
+                    if (onLevelBorder_<d>(patch.getGlobalId(), face))
+                        faces[d].push_back(core::Point<int, dimension>{face});
+                });
+            });
+            return faces;
         }
 
 
@@ -2771,7 +2887,7 @@ namespace amr
                 core::for_N<dimension>([&](auto const direction) {
                     constexpr std::size_t d = direction;
                     auto& Etot              = fluxOf_<d>(sum).Etot;
-                    mhdLayout.domain_amr_lcl_idx(Etot, [&](auto const& amr, auto const& local) {
+                    auto const addAt        = [&](auto const& amr, auto const& local) {
                         auto const i  = hybLayout.AMRToLocal(amr).template as<std::size_t>();
                         auto e        = toFace3_<HQ::Ex, HQ::Ey, HQ::Ez, d>(E, i);
                         if (pressureTermE_)
@@ -2787,7 +2903,12 @@ namespace amr
                                                       0.5 * (start[1] + end[1]),
                                                       0.5 * (start[2] + end[2])};
                         Etot(local) += weight * core::poyntingFlux<d>(e, b);
-                    });
+                    };
+                    if (borderFluxesOnly_())
+                        for (auto const& face : borderFaces_.at(patch->getGlobalId())[d])
+                            addAt(face, mhdLayout.AMRToLocal(face));
+                    else
+                        mhdLayout.domain_amr_lcl_idx(Etot, addAt);
                 });
             }
         }
@@ -3248,6 +3369,9 @@ namespace amr
         //! per patch, the cells of the level up to BorderFaceChooser::levelWidth cells from it,
         //! periodic images included: there, a cell outside these boxes is outside the level
         std::map<SAMRAI::hier::GlobalId, std::vector<core::Box<int, dimension>>> inLevelBoxes_;
+        //! per patch, the faces of its domain on the border of the level, per normal direction
+        using BorderFaces = std::array<std::vector<core::Point<int, dimension>>, dimension>;
+        std::map<SAMRAI::hier::GlobalId, BorderFaces> borderFaces_;
         //! per patch, the particles crossing the border of the level since the MHD step start
         std::map<SAMRAI::hier::GlobalId, Crossings> crossings_;
 

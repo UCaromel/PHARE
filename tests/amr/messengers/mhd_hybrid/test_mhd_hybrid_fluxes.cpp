@@ -504,6 +504,57 @@ TEST(MHDHybridFluxes, CoveredCellsTakeTheCoarsenedMomentsAndTheRoundTripGivesBac
 }
 
 
+// The fluxes of the border take the densities and the charge flux of the hybrid solver, not of a
+// deposit: the same at the end of a step, the level ghost particles having the same weights.
+TEST(MHDHybridFluxes, TheMomentsOfTheSolverAreThoseOfTheDepositOnTheBorder)
+{
+    setNbrPartPerCell(nbrPartPerCell[0]);
+    CoupledSimulator sim{PHARE_TEST_JOB};
+    auto& hyb    = *sim.getHybridModel();
+    auto& level1 = *sim.hierarchy->getPatchLevel(1);
+    auto& ions   = hyb.state.ions;
+    sim.advance();
+
+    std::array<double, 5> error{}; // rho, ne, charge flux
+    auto const check = [&] {
+        auto const names = coupledStrategy(sim).depositNames();
+        HybField rho{names.rho, PHARE::core::HybridQuantity::Scalar::rho};
+        HybField ne{names.ne, PHARE::core::HybridQuantity::Scalar::rho};
+        HybVecField chargeFlux{names.chargeFlux, PHARE::core::HybridQuantity::Vector::V};
+        std::size_t nodes = 0;
+        for (auto& patch : hyb.resourcesManager->enumerate(level1, ions, rho, ne, chargeFlux))
+        {
+            auto const layout = PHARE::amr::layoutFromPatch<HybridLayout>(*patch);
+            layout.domain_amr_lcl_idx(rho, [&](auto const& amr, auto const& l) {
+                if (amr[0] != lo and amr[0] != hi + 1 and amr[1] != lo and amr[1] != hi + 1)
+                    return;
+                ++nodes;
+                std::array<double, 5> solver{};
+                for (auto const& pop : ions)
+                {
+                    solver[0] += pop.mass() * pop.particleDensity()(l);
+                    solver[1] += pop.charge() * pop.particleDensity()(l);
+                    for (std::size_t c = 0; c < 3; ++c)
+                        solver[2 + c] += pop.charge() * pop.flux()(components[c])(l);
+                }
+                std::array<double, 5> const deposit{rho(l), ne(l), chargeFlux(components[0])(l),
+                                                    chargeFlux(components[1])(l),
+                                                    chargeFlux(components[2])(l)};
+                for (std::size_t k = 0; k < 5; ++k)
+                    error[k] = std::max(error[k], std::abs(solver[k] - deposit[k]));
+            });
+        }
+        EXPECT_GE(nodes, 4u * (hi - lo + 1));
+    };
+
+    coupledStrategy(sim).forEachFacePoint(hyb, level1, sim.currentTime(),
+                                          [](auto const, auto const&, auto const&) {});
+    check();
+    for (auto const e : error)
+        EXPECT_LT(e, 1e-13);
+}
+
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

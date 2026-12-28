@@ -206,6 +206,9 @@ TEST(MHDHybridExternalField, AUniformExternalFieldIsTheSameFieldHeldInB1)
         {
             auto const& s       = split.fluxes.at(face);
             std::size_t const d = face[0];
+            // inside the level these fluxes are not built
+            if (boundaryFlux == "crossings" and face[1 + d] != lo and face[1 + d] != hi + 1)
+                continue;
             error[0]            = std::max(error[0], std::abs(t[0] - s[0]));
             for (std::size_t j = 0; j < 3; ++j)
             {
