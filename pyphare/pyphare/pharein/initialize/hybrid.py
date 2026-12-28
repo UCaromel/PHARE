@@ -1,9 +1,7 @@
 from .dict_populator import DictPopulator
 
 
-def populateDict(sim):
-    dp = DictPopulator()
-
+def populate_tagging(dp, sim):
     if sim.refinement == "tagging":
         dp.add_string(
             "simulation/AMR/refinement/tagging/hybrid_method", sim.tagging.method
@@ -12,6 +10,12 @@ def populateDict(sim):
             "simulation/AMR/refinement/tagging/hybrid_denoise",
             sim.tagging.denoise_for("hybrid", sim.ndim),
         )
+
+
+def populateDict(sim):
+    dp = DictPopulator()
+
+    populate_tagging(dp, sim)
 
     dp.add_string("simulation/algo/ion_updater/pusher/name", sim.particle_pusher)
 

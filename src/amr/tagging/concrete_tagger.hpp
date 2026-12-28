@@ -13,6 +13,7 @@
 #include <SAMRAI/pdat/CellData.h>
 
 #include <memory>
+#include <string>
 #include <utility>
 #include <stdexcept>
 
@@ -32,7 +33,7 @@ class ConcreteTagger : public Tagger<typename Model::amr_types>
 
 public:
     ConcreteTagger(std::unique_ptr<TaggerStrategy<Model>> strat, int minTaggedAround = 0)
-        : Super{Model::model_name == "HybridModel" ? "HybridTagger" : "MHDTagger", minTaggedAround}
+        : Super{taggerName_(), minTaggedAround}
         , strat_{std::move(strat)}
     {
     }
@@ -40,6 +41,13 @@ public:
     void tag(IPhysicalModel& model, patch_t& patch, int tag_index);
 
 private:
+    static std::string taggerName_()
+    {
+        if (Model::model_name == "HybridModel")
+            return "HybridTagger";
+        return Model::model_name == "MHDModel" ? "MHDTagger" : "FullyKineticTagger";
+    }
+
     std::unique_ptr<TaggerStrategy<Model>> strat_;
 };
 

@@ -5,6 +5,7 @@ import numpy as np
 
 from pyphare.pharein import global_vars, simulation
 from pyphare.pharein.fully_kinetic import check_fully_kinetic
+from pyphare.pharein.initialize.general import populate_load_balancer
 from pyphare.pharein.maxwellian_fluid_model import MaxwellianFluidModel
 
 cells = 64
@@ -120,12 +121,42 @@ class TestFullyKineticChecks(unittest.TestCase):
                 final_time=0.02,
             )
 
-    def test_refinement_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "tagging"):
-            make_sim(refinement="tagging", max_nbr_levels=2)
-        global_vars.sim = None
+    def test_refinement_needs_ecsim(self):
         with self.assertRaisesRegex(ValueError, "needs ecsim"):
             make_sim(refinement_boxes={"L0": {"B0": [(10,), (20,)]}})
+
+    def test_tagging_needs_a_buffer_that_light_does_not_cross(self):
+        # c dt / finest cell = 1 with two levels, 2 with three
+        tagging = {
+            "refinement": "tagging",
+            "ecsim": True,
+            "nesting_buffer": 4,
+            "smallest_patch_size": 8,
+        }
+        make_sim(**tagging, max_nbr_levels=2, tag_buffer=1)
+        global_vars.sim = None
+        with self.assertRaisesRegex(ValueError, "tag_buffer >= 2"):
+            make_sim(**tagging, max_nbr_levels=3, tag_buffer=1)
+        global_vars.sim = None
+        make_sim(**tagging, max_nbr_levels=3, tag_buffer=2)
+
+    def test_tagging_makes_the_speed_limit_an_error(self):
+        # 4 v_th,e dt = 0.08, more than a cell
+        tagging = {"refinement": "tagging", "max_nbr_levels": 2}
+        sim = make_sim(**tagging, ecsim={"shift_passes": 0})
+        make_model(Te=4.0)
+        with self.assertRaisesRegex(ValueError, "tail particles"):
+            check_fully_kinetic(sim)
+
+    def test_tagging_does_not_turn_load_balancing_on(self):
+        class Dict(dict):
+            def __getattr__(self, name):
+                return self.__setitem__
+
+        sim = make_sim(refinement="tagging", max_nbr_levels=2, ecsim=True)
+        filled = Dict()
+        populate_load_balancer(filled, sim)
+        self.assertIs(filled["simulation/AMR/loadbalancing/active"], False)
 
     def test_several_levels_need_equal_cells(self):
         square = {"cells": [64, 64], "largest_patch_size": 32, "ecsim": True}

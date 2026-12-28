@@ -370,13 +370,9 @@ void Simulator<opts>::fk_init(initializer::PHAREDict const& dict)
     using FKModel  = PHARETypes::FK::Model_t;
     using SolverFK = PHARETypes::FK::Solver_t;
 
-    // periodic, no tagging and no restarts; several levels in vacuum only, with ECsim
+    // periodic, no restarts; several levels with ECsim only
     if (maxLevelNumber_ != 1 and !dict["simulation"].contains("ecsim"))
         throw std::runtime_error("FullyKineticModel: several levels need ECsim");
-    if (dict["simulation"]["AMR"]["refinement"].contains("tagging")
-        and dict["simulation"]["AMR"]["refinement"]["tagging"]["method"].template to<std::string>()
-                != "none")
-        throw std::runtime_error("FullyKineticModel: tagging is not supported yet");
     if (dict["simulation"].contains("restarts"))
         throw std::runtime_error("FullyKineticModel: restarts are not supported yet");
 
@@ -399,6 +395,12 @@ void Simulator<opts>::fk_init(initializer::PHAREDict const& dict)
         multiphysInteg_->registerAndInitSolver(0, maxLevelNumber_ - 1,
                                                std::make_unique<SolverFK>(dict["simulation"]));
     multiphysInteg_->registerAndSetupMessengers(messengerFactory_);
+
+    if (auto const& refinement = dict["simulation"]["AMR"]["refinement"];
+        refinement.contains("tagging")
+        and refinement["tagging"]["method"].template to<std::string>() != "none")
+        multiphysInteg_->registerTagger(0, maxLevelNumber_ - 1,
+                                        amr::TaggerFactory<FKModel>::make(refinement["tagging"]));
 
     if (dict["simulation"].contains("diagnostics"))
         diagnostics_init(dict["simulation"]["diagnostics"], *fk_.model_);

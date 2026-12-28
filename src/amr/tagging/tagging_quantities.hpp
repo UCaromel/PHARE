@@ -5,6 +5,7 @@
 
 #include "amr/physical_models/mhd_model.hpp"
 #include "amr/physical_models/hybrid_model.hpp"
+#include "amr/physical_models/fully_kinetic_model.hpp"
 
 #include "initializer/data_provider.hpp"
 
@@ -70,7 +71,7 @@ inline std::map<std::string, QuantitySpec> parseQuantities(initializer::PHAREDic
 template<typename Model>
 auto& magneticField(Model& model)
 {
-    if constexpr (solver::is_hybrid_model_v<Model>)
+    if constexpr (solver::is_particle_model_v<Model>)
         return model.state.electromag.B;
     else if constexpr (solver::is_mhd_model_v<Model>)
         return model.state.B;
@@ -111,7 +112,7 @@ using quantity_accessor_t = std::vector<tagged_component_t<Model>> (*)(Model&);
  * @brief The quantities available for tagging in the model, each name mapped to the accessor of its
  * components.
  *
- * B, Bx, By and Bz for both models, plus rho (or density), rhoV (or momentum), rhoVx, rhoVy, rhoVz
+ * B, Bx, By and Bz for all models, plus rho (or density), rhoV (or momentum), rhoVx, rhoVy, rhoVz
  * and Etot for the MHD model.
  *
  * @tparam Model The physical model
@@ -169,7 +170,7 @@ auto taggableQuantities()
 template<typename Model>
 constexpr auto notAvailableQuantities()
 {
-    if constexpr (solver::is_hybrid_model_v<Model>)
+    if constexpr (solver::is_particle_model_v<Model>)
         return std::array<std::string_view, 15>{"J",
                                                 "Jx",
                                                 "Jy",

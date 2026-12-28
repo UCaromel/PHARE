@@ -1,6 +1,10 @@
 from ..fully_kinetic import check_fully_kinetic
 from .dict_populator import DictPopulator
-from .hybrid import _populate_electromagnetic, _populate_populations
+from .hybrid import (
+    _populate_electromagnetic,
+    _populate_populations,
+    populate_tagging,
+)
 
 
 def populateDict(sim):
@@ -9,6 +13,7 @@ def populateDict(sim):
     check_fully_kinetic(sim)
     dp = DictPopulator()
 
+    populate_tagging(dp, sim)
     dp.add_bool("simulation/fully_kinetic", True)
     dp.add_double("simulation/c_over_va", sim.c_over_va)
     dp.add_int("simulation/current_filter_passes", sim.current_filter_passes)

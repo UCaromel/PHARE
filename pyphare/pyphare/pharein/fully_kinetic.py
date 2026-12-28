@@ -103,8 +103,6 @@ def check_fully_kinetic_simulation(**kwargs):
             f"Error: FullyKineticModel light CFL c dt sqrt(sum 1/dx^2) = {light:.3f} >= 1"
         )
 
-    if kwargs["refinement"] == "tagging":
-        raise ValueError("Error: FullyKineticModel does not support tagging yet")
     if kwargs["max_nbr_levels"] != 1 and kwargs["ecsim"] is None:
         raise ValueError("Error: FullyKineticModel needs ecsim to have several levels")
     if (
@@ -122,6 +120,17 @@ def check_fully_kinetic_simulation(**kwargs):
             f"Error: FullyKineticModel needs equal cells in all directions with several levels,"
             f" got dl = {dl.tolist()}"
         )
+
+    if kwargs["refinement"] == "tagging" and kwargs["max_nbr_levels"] > 1:
+        # between two regrid offers, light goes 2 c dt and an electron 2 of the finest cells at
+        # most: they must not cross the buffer around the finest level, in cells twice as large
+        finest = dl.min() / 2 ** (kwargs["max_nbr_levels"] - 1)
+        least = max(1, int(np.ceil(c * dt / finest - 1e-9)))
+        if kwargs["tag_buffer"] < least:
+            raise ValueError(
+                f"Error: FullyKineticModel needs tag_buffer >= {least}: light crosses"
+                f" {c * dt / finest:.2f} finest cells per step"
+            )
 
     if kwargs["ecsim"] is not None and kwargs["max_nbr_levels"] > 1:
         # one path, whatever the number of levels at a given time
@@ -247,10 +256,14 @@ def check_fully_kinetic(sim):
                 )
             fastest = (np.abs(vbulk[name][k]) + tail * vth[name][k]).max()
             if fastest * dt >= finest_dl[d]:
-                problems.append(
+                problem = (
                     f"{name} thermal velocity: (|v_bulk| + {tail:.1f} v_th) dt ="
                     f" {fastest * dt:.3g} >= finest d{k}, tail particles will stop the run"
                 )
+                # the finest cells may then be anywhere
+                if sim.refinement == "tagging" and sim.max_nbr_levels > 1:
+                    raise ValueError(f"Error: {problem}")
+                problems.append(problem)
 
         speed = max(np.abs(vbulk[name][k]).max() for k in "xyz") + 3 * max(
             vth[name][k].max() for k in "xyz"

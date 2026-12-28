@@ -5,6 +5,7 @@
 
 #include "amr/physical_models/mhd_model.hpp"
 #include "amr/physical_models/hybrid_model.hpp"
+#include "amr/physical_models/fully_kinetic_model.hpp"
 
 #include "initializer/data_provider.hpp"
 
@@ -57,7 +58,7 @@ TaggerFactory<Model>::make(PHARE::initializer::PHAREDict const& dict)
         return nullptr;
     };
 
-    if constexpr (solver::is_hybrid_model_v<Model>)
+    if constexpr (solver::is_particle_model_v<Model>)
     {
         return makeTagger(dict["hybrid_method"].template to<std::string>(),
                           cppdict::get_value(dict, "hybrid_denoise", 0));
