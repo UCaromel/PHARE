@@ -16,6 +16,7 @@ stay the same. Command line: dimension (1 if omitted), names of schedules (all i
 """
 
 import json
+import os
 import sys
 import unittest
 
@@ -23,6 +24,7 @@ import numpy as np
 
 import pyphare.pharein as ph
 from pyphare import cpp
+from pyphare.simulator.simulator import startMPI
 from tests.simulator import SimulatorTest
 from tests.simulator import test_ecsim_levels as levels
 from tests.simulator.utilities.scheduled_boxes import scheduled_simulator
@@ -275,4 +277,9 @@ class EcsimRegridTest(SimulatorTest):
 
 
 if __name__ == "__main__":
+    # PHARE logs in .log, read above: not with the other tests of the directory, run meanwhile
+    startMPI()
+    directory = f"ecsim_regrid_{ndim}d_{cpp.mpi_size()}"
+    os.makedirs(directory, exist_ok=True)
+    os.chdir(directory)
     unittest.main(argv=sys.argv[:1])
