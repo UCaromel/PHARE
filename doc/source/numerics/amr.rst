@@ -263,7 +263,8 @@ coarsens:
   :term:`refluxing <reflux>`). The magnetic flux through a coarse face then
   changes by the sum of the changes through the fine faces it contains.
 
-**MHD** does not coarsen its state. At the same moment, the fine fluxes and electric field
+**MHD** does not coarsen its state (it does with a body, or in a run with a hybrid level: the
+covered cells then take the average of the fine ones). At the same moment, the fine fluxes and electric field
 summed over the sub-steps replace the coarse fluxes on the coarse faces they cover,
 and the coarse level redoes its step with them (again refluxing). Details:
 :doc:`/dev/refluxing` and :doc:`/dev/coarsening`.

@@ -454,7 +454,11 @@ namespace amr
 
 
         //! the messenger of the MHD levels, which fills the ghosts of the last MHD level
-        void setMHDMessenger(MHDMessengerT& messenger) { mhdMessenger_ = &messenger; }
+        void setMHDMessenger(MHDMessengerT& messenger)
+        {
+            mhdMessenger_ = &messenger;
+            mhdMessenger_->averageCoveredCells();
+        }
 
 
         void registerQuantities(std::unique_ptr<IMessengerInfo> fromCoarserInfo,

@@ -421,10 +421,13 @@ namespace amr
         }
 
         /**
-         * @brief The redone step filled every ghost of the level: without a body nor floors
-         * nothing is left to do. Next to a body, the covered cells keep a state of their own,
-         * evolved with other fluxes than the finer level's: they take the average of the finer
-         * cells that are not inside the body, and the body's own cells follow.
+         * @brief The redone step filled every ghost of the level: without a body, a hybrid level
+         * nor floors nothing is left to do. Next to a body, the covered cells keep a state of their
+         * own, evolved with other fluxes than the finer level's: they take the average of the finer
+         * cells that are not inside the body, and the body's own cells follow. In a run with a
+         * hybrid level too (averageCoveredCells): the MHD cells it covers have the moments of its
+         * ions, not a state that follows from fluxes, and every coarser MHD level the average of
+         * these.
          *
          * The step is redone from the state saved before it, not from the one its floors
          * corrected. The floors must hold in the state the next step saves: without them here
@@ -441,7 +444,7 @@ namespace amr
             auto& mhdModel = dynamic_cast<MHDModel&>(model);
 
             // only the MHD levels are registered here
-            bool const average = mhdModel.hasInnerBoundary()
+            bool const average = (mhdModel.hasInnerBoundary() or averageCoveredCells_)
                                  and sameLevelBuiltOn_.contains(coarseLevel.getLevelNumber() + 1);
             if (average)
                 averageFinerState_(mhdModel, coarseLevel);
@@ -480,9 +483,16 @@ namespace amr
                     floors);
         }
 
+        /**
+         * @brief From now on the MHD cells a finer MHD level covers take the average of its rho,
+         * rhoV and Etot1 at the end of each step, without a body too: for a run with a hybrid
+         * level. B1 needs no average, it follows from the E of the finer level.
+         */
+        void averageCoveredCells() { averageCoveredCells_ = true; }
+
         void averageFinerState_(MHDModel& mhdModel, level_t& coarseLevel)
         {
-            auto& ibm                   = *mhdModel.innerBoundaryManager;
+            bool const hasBody          = mhdModel.hasInnerBoundary();
             auto& state                 = mhdModel.state;
             auto& rm                    = *resourcesManager_;
             auto const fineNumber       = coarseLevel.getLevelNumber() + 1;
@@ -500,20 +510,25 @@ namespace amr
                                       [&](auto&... args) { syncActive_(args...) = 1.; });
             }
 
-            for (auto& patch :
-                 rm.enumerate(fineLevel, syncRho_, syncRhoV_, syncEtot1_, syncActive_, ibm))
+            if (hasBody)
             {
-                auto const layout      = layoutFromPatch<GridLayoutT>(*patch);
-                auto const& cellStatus = ibm.getMeshData().cellStatusField();
-                layout.evalOnGhostBox(syncActive_, [&](auto&... args) {
-                    if (cellStatus(args...) != core::toDouble(core::ElemStatus::Inactive))
-                        return;
-                    syncActive_(args...) = 0.;
-                    syncRho_(args...)    = 0.;
-                    syncEtot1_(args...)  = 0.;
-                    for (auto const c : {core::Component::X, core::Component::Y, core::Component::Z})
-                        syncRhoV_(c)(args...) = 0.;
-                });
+                auto& ibm = *mhdModel.innerBoundaryManager;
+                for (auto& patch :
+                     rm.enumerate(fineLevel, syncRho_, syncRhoV_, syncEtot1_, syncActive_, ibm))
+                {
+                    auto const layout      = layoutFromPatch<GridLayoutT>(*patch);
+                    auto const& cellStatus = ibm.getMeshData().cellStatusField();
+                    layout.evalOnGhostBox(syncActive_, [&](auto&... args) {
+                        if (cellStatus(args...) != core::toDouble(core::ElemStatus::Inactive))
+                            return;
+                        syncActive_(args...) = 0.;
+                        syncRho_(args...)    = 0.;
+                        syncEtot1_(args...)  = 0.;
+                        for (auto const c :
+                             {core::Component::X, core::Component::Y, core::Component::Z})
+                            syncRhoV_(c)(args...) = 0.;
+                    });
+                }
             }
 
             for (auto& patch : rm.enumerate(coarseLevel, syncActive_))
@@ -540,6 +555,16 @@ namespace amr
                 });
             };
 
+            if (!hasBody)
+            {
+                for (auto& patch :
+                     rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_, syncActive_))
+                    copyCovered(layoutFromPatch<GridLayoutT>(*patch),
+                                [](auto const&) { return true; });
+                return;
+            }
+
+            auto& ibm = *mhdModel.innerBoundaryManager;
             for (auto& patch : rm.enumerate(coarseLevel, state, syncRho_, syncRhoV_, syncEtot1_,
                                             syncActive_, ibm))
             {
@@ -1035,6 +1060,7 @@ namespace amr
         VecFieldT syncRhoV_{stratName + "syncRhoV", core::MHDQuantity::Vector::rhoV};
         FieldT syncEtot1_{stratName + "syncEtot1", core::MHDQuantity::Scalar::Etot1};
         FieldT syncActive_{stratName + "syncActive", core::MHDQuantity::Scalar::rho};
+        bool averageCoveredCells_ = false;
         hierarchy_ptr hierarchy_;
 
         VecFieldT Bold_{BOldName, core::MHDQuantity::Vector::B1};

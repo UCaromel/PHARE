@@ -136,7 +136,8 @@ What is coarsened
 
 .. claim C-co-06 C-rx-08
 
-* **MHD**: the state is never coarsened: ``synchronize`` is empty. ``reflux``
+* **MHD**: the state is not coarsened (``synchronize`` is empty), except with a body or a
+  hybrid level: ``postSynchronize`` then averages it onto the covered cells. ``reflux``
   coarsens the time-summed fine fluxes and E, and the coarse level redoes its update
   (:src:`src/amr/messengers/mhd_messenger.hpp#L365-L372`,
   :src:`src/amr/messengers/mhd_messenger.hpp#L608-L620`,

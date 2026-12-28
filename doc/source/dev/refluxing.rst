@@ -211,7 +211,10 @@ through :math:`x = 2` is the mass the fine cells received.
   fine level are *recomputed* by the redo, from the coarsened fine fluxes on
   every covered face; they equal the mean of their fine cells only because the
   fine level started from a refinement that keeps the coarse average
-  (:doc:`field_refinement`).
+  (:doc:`field_refinement`). With a body, or with a hybrid level, this does not hold and
+  ``postSynchronize`` averages :math:`\rho`, :math:`\rho\mathbf v` and :math:`E_\text{tot}` of the
+  fine cells onto the covered ones: next to a body the levels use different fluxes, and
+  the MHD cells under a hybrid level have the moments of its ions.
 
 .. claim C-rx-08 C-fr-12
 
