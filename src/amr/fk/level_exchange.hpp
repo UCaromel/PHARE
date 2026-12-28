@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <map>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -87,15 +88,30 @@ public:
             return regions;
         };
 
+        // for the patches of the other ranks, only the local sources matter
+        Boxes<dim> srcBoxes, localBoxes;
+        std::vector<std::size_t> all(src.size()), local;
+        std::iota(all.begin(), all.end(), 0);
+        for (auto const q : all)
+        {
+            srcBoxes.push_back(src[q].box);
+            if (src[q].rank == rank)
+            {
+                localBoxes.push_back(src[q].box);
+                local.push_back(q);
+            }
+        }
+        PatchFinder<dim> const findAll{std::move(srcBoxes)}, findLocal{std::move(localBoxes)};
+
         for (std::size_t p = 0; p < dst.size(); ++p)
         {
+            bool const isLocal  = dst[p].rank == rank;
+            auto const& finder  = isLocal ? findAll : findLocal;
+            auto const& indexes = isLocal ? all : local;
             std::vector<std::pair<Box<dim>, std::pair<std::size_t, Point<dim>>>> sources;
-            for (std::size_t q = 0; q < src.size(); ++q)
-                if (dst[p].rank == rank or src[q].rank == rank)
-                    for (auto const& shift : shifts)
-                        if (auto const box = core::shift(src[q].box, shift);
-                            grown(box, maxReach) * dst[p].box)
-                            sources.push_back({box, {q, shift}});
+            for (auto const& [i, s] : finder.near(grown(dst[p].box, maxReach), shifts))
+                sources.push_back(
+                    {core::shift(src[indexes[i]].box, shifts[s]), {indexes[i], shifts[s]}});
             if (sources.empty())
                 continue;
             std::ranges::sort(sources, [](auto const& a, auto const& b) {

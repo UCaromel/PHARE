@@ -80,9 +80,20 @@ public:
     {
         std::vector<std::size_t> holders;
         forEachArray(levels_, quantity_, [&](auto, auto, auto) { indexes_.emplace_back(); });
+        std::vector<Boxes<dim>> samplesAround; // those of the patches around, for each array
+        forEachArray(levels_, quantity_, [&](auto l, auto i, auto c) {
+            auto& around    = samplesAround.emplace_back();
+            auto const& box = levels_[l].patches[levels_[l].local[i]].box;
+            for (auto const& [q, s] : levels_.near(l, grown(box, 1)))
+                around.push_back(
+                    core::shift(Centering<dim>{quantity_, c}.samplesOf(levels_[l].patches[q].box),
+                                levels_[l].shifts[s]));
+        });
         forEachSample([&](auto const l, auto const i, auto const c, auto const& sample) {
-            indexes_[array_(l, i, c)].push_back(scratch[l][i][c].index(sample));
-            holders.push_back(nbrHolders_(l, Centering<dim>{quantity_, c}, sample));
+            auto const array = array_(l, i, c);
+            indexes_[array].push_back(scratch[l][i][c].index(sample));
+            holders.push_back(std::ranges::count_if(
+                samplesAround[array], [&](auto const& box) { return core::isIn(sample, box); }));
         });
 
         setAll(scratch, 0.);
@@ -155,16 +166,6 @@ private:
         for (std::size_t k = 0; k < l; ++k)
             patches += levels_[k].local.size();
         return patches * nbrComponents(quantity_) + c;
-    }
-
-    std::size_t nbrHolders_(std::size_t const l, Centering<dim> const& centering,
-                            Point<dim> const& sample) const
-    {
-        std::size_t n = 0;
-        for (auto const& patch : levels_[l].patches)
-            for (auto const& shift : levels_[l].shifts)
-                n += core::isIn(sample, core::shift(centering.samplesOf(patch.box), shift));
-        return n;
     }
 
     CompositeLevels<dim> const& levels_;

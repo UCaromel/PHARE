@@ -178,6 +178,113 @@ struct Centering
 
 
 /**
+ * @brief PatchFinder lists the boxes near a window without a loop over all of them: they are
+ * sorted in bins as large as the largest box, by their lower corner. For boxes that do not overlap,
+ * as those of the patches of a level.
+ */
+template<std::size_t dim>
+class PatchFinder
+{
+public:
+    struct Near
+    {
+        std::size_t patch, shift; // indexes
+
+        auto operator<=>(Near const&) const = default;
+    };
+
+    PatchFinder() = default;
+
+    explicit PatchFinder(Boxes<dim> boxes)
+        : boxes_{std::move(boxes)}
+    {
+        if (boxes_.empty())
+            return;
+
+        around_ = boxes_[0];
+        for (auto const& box : boxes_)
+            for (std::size_t d = 0; d < dim; ++d)
+            {
+                around_.lower[d] = std::min(around_.lower[d], box.lower[d]);
+                around_.upper[d] = std::max(around_.upper[d], box.upper[d]);
+                binSize_[d]      = std::max(binSize_[d], box.upper[d] - box.lower[d] + 1);
+            }
+
+        bins_ = {around_.lower, around_.lower};
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            bins_.lower[d] = 0;
+            bins_.upper[d] = (around_.upper[d] - around_.lower[d]) / binSize_[d];
+        }
+
+        std::vector<std::size_t> binOf;
+        first_.assign(bins_.size() + 1, 0);
+        for (auto const& box : boxes_)
+            ++first_[binOf.emplace_back(index_(bin_(box.lower))) + 1];
+        for (std::size_t b = 1; b < first_.size(); ++b)
+            first_[b] += first_[b - 1];
+        inBins_.resize(boxes_.size());
+        auto next = first_;
+        for (std::size_t p = 0; p < boxes_.size(); ++p)
+            inBins_[next[binOf[p]]++] = p;
+    }
+
+    /** the boxes that meet the window once shifted, by box then by shift */
+    std::vector<Near> near(Box<dim> const& window, std::vector<Point<dim>> const& shifts) const
+    {
+        std::vector<Near> found;
+        if (boxes_.empty())
+            return found;
+        for (std::size_t s = 0; s < shifts.size(); ++s)
+        {
+            auto back = window;
+            for (std::size_t d = 0; d < dim; ++d)
+            {
+                back.lower[d] -= shifts[s][d];
+                back.upper[d] -= shifts[s][d];
+            }
+            auto const inside = back * around_;
+            if (!inside)
+                continue;
+            // a box starts in the bin of any of its cells, or in the one before
+            Box<dim> bins{bin_(inside->lower), bin_(inside->upper)};
+            for (std::size_t d = 0; d < dim; ++d)
+                bins.lower[d] = std::max(bins.lower[d] - 1, 0);
+            forEachPoint(bins, [&](auto const& bin) {
+                auto const b = index_(bin);
+                for (auto i = first_[b]; i < first_[b + 1]; ++i)
+                    if (boxes_[inBins_[i]] * back)
+                        found.push_back({inBins_[i], s});
+            });
+        }
+        std::ranges::sort(found);
+        return found;
+    }
+
+private:
+    Point<dim> bin_(Point<dim> cell) const
+    {
+        for (std::size_t d = 0; d < dim; ++d)
+            cell[d] = (cell[d] - around_.lower[d]) / binSize_[d];
+        return cell;
+    }
+
+    std::size_t index_(Point<dim> const& bin) const
+    {
+        std::size_t i = 0;
+        for (std::size_t d = 0; d < dim; ++d)
+            i = i * (bins_.upper[d] + 1) + bin[d];
+        return i;
+    }
+
+    Boxes<dim> boxes_;
+    Box<dim> around_, bins_;
+    Point<dim> binSize_;                      // in cells
+    std::vector<std::size_t> first_, inBins_; // those of bin b: inBins_[first_[b], first_[b + 1])
+};
+
+
+/**
  * @brief CompositeLevels knows the patch boxes of all the levels, on all ranks, sorted by position
  * so that nothing below depends on how patches are spread over ranks. Level 0 covers a periodic
  * domain. Patches of a level do not overlap.
@@ -198,6 +305,7 @@ public:
         Point<dim> period;              // in cells
         std::vector<Point<dim>> shifts; // 0 and the periodic images around
         std::vector<std::size_t> local; // the patches of this rank
+        PatchFinder<dim> finder;        // of the boxes of the patches
     };
 
 
@@ -209,16 +317,21 @@ public:
             std::ranges::sort(patches, [](auto const& a, auto const& b) {
                 return core::lexicographicLess(a.box, b.box);
             });
-            Level level{std::move(patches), period, {}, {}};
+            Level level{std::move(patches), period, {}, {}, {}};
             forEachPoint(Box<dim>{core::ConstArray<int, dim>(-1), core::ConstArray<int, dim>(1)},
                          [&](auto const& s) {
                              auto& shift = level.shifts.emplace_back(s);
                              for (std::size_t d = 0; d < dim; ++d)
                                  shift[d] *= period[d];
                          });
+            Boxes<dim> boxes;
             for (std::size_t p = 0; p < level.patches.size(); ++p)
+            {
+                boxes.push_back(level.patches[p].box);
                 if (level.patches[p].rank == rank)
                     level.local.push_back(p);
+            }
+            level.finder = PatchFinder<dim>{std::move(boxes)};
             levels_.push_back(std::move(level));
             for (std::size_t d = 0; d < dim; ++d)
                 period[d] *= 2;
@@ -234,7 +347,13 @@ public:
     // cells of the window that are not in level l
     Boxes<dim> outside(std::size_t const l, Box<dim> const& window) const
     {
-        return l == 0 ? Boxes<dim>{} : without_(l, window, [](auto const& box) { return box; });
+        if (l == 0)
+            return {};
+        Boxes<dim> cells{window};
+        for (auto const& [patch, shift] : near(l, window))
+            cells = without(cells,
+                            core::shift(levels_[l].patches[patch].box, levels_[l].shifts[shift]));
+        return cells;
     }
 
     // cells of the window, on level l, that level l + 1 does not refine
@@ -243,10 +362,17 @@ public:
         if (l + 1 >= size())
             return {window};
         Boxes<dim> cells{window};
-        for (auto const& patch : levels_[l + 1].patches)
-            for (auto const& shift : levels_[l].shifts)
-                cells = without(cells, core::shift(coarsened(patch.box), shift));
+        for (auto const& [patch, shift] : near(l + 1, refined(window)))
+            cells = without(cells, core::shift(coarsened(levels_[l + 1].patches[patch].box),
+                                               levels_[l].shifts[shift]));
         return cells;
+    }
+
+    /** the patches of level l, or periodic images of them, that meet a window: indexes in `patches`
+     * and in `shifts`. The shifts have the same order on all the levels */
+    auto near(std::size_t const l, Box<dim> const& window) const
+    {
+        return levels_[l].finder.near(window, levels_[l].shifts);
     }
 
 
@@ -273,28 +399,20 @@ public:
     {
         auto const& patches = levels_[l].patches;
         Boxes<dim> mine{centering.samplesOf(cells(patches[p].box))};
-        for (std::size_t q = 0; q <= p; ++q)
-            for (auto const& shift : shifts)
-            {
-                auto const first = std::ranges::find_if(shift, [](auto s) { return s != 0; });
-                if (q == p and (first == shift.end() or *first < 0))
-                    continue;
-                mine
-                    = without(mine, core::shift(centering.samplesOf(cells(patches[q].box)), shift));
-            }
+        for (auto const& [q, s] : near(l, grown(patches[p].box, 2))) // 1 coarse cell if coarsened
+        {
+            if (q > p)
+                break;
+            auto const& shift = shifts[s];
+            auto const first  = std::ranges::find_if(shift, [](auto x) { return x != 0; });
+            if (q == p and (first == shift.end() or *first < 0))
+                continue;
+            mine = without(mine, core::shift(centering.samplesOf(cells(patches[q].box)), shift));
+        }
         return mine;
     }
 
 private:
-    Boxes<dim> without_(std::size_t const l, Box<dim> const& window, auto&& cells) const
-    {
-        Boxes<dim> left{window};
-        for (auto const& patch : levels_[l].patches)
-            for (auto const& shift : levels_[l].shifts)
-                left = without(left, core::shift(cells(patch.box), shift));
-        return left;
-    }
-
     static Boxes<dim> awayFrom_(Boxes<dim> const& cells, Centering<dim> const& centering,
                                 Box<dim> const& samples)
     {

@@ -196,6 +196,8 @@ private:
     Boxes<dim> strip_(std::size_t const l, std::size_t const c, Box<dim> const& samples) const
     {
         auto left = covered_(l, c, samples);
+        if (widths_.strip >= FillWidths::everywhere)
+            return left;
         Boxes<dim> const all{left};
         for (auto const& cells : needed(l, grown(samples, 1)))
             left = without(left, centerings_[c].samplesOf(cells));

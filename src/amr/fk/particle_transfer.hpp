@@ -51,6 +51,43 @@ Particle toCoarser(Particle particle)
 }
 
 
+/** Sends each vector to its rank, returns all that is received. `sent` has an entry, maybe empty,
+ * for each rank that may send something here: the relation must be symmetric */
+template<typename Leaving>
+std::vector<Leaving> exchangeParticles(std::map<int, std::vector<Leaving>> const& sent,
+                                       int const myRank)
+{
+    static_assert(std::is_trivially_copyable_v<Leaving>);
+    int constexpr tag = 4322;
+
+    std::vector<MPI_Request> requests;
+    for (auto const& [rank, particles] : sent)
+        if (rank != myRank)
+            MPI_Isend(particles.data(), static_cast<int>(particles.size() * sizeof(Leaving)),
+                      MPI_BYTE, rank, tag, MPI_COMM_WORLD, &requests.emplace_back());
+
+    std::vector<Leaving> received;
+    for (auto const& [rank, particles] : sent)
+    {
+        if (rank == myRank)
+        {
+            received.insert(received.end(), particles.begin(), particles.end());
+            continue;
+        }
+        MPI_Status status;
+        int bytes = 0;
+        MPI_Probe(rank, tag, MPI_COMM_WORLD, &status);
+        MPI_Get_count(&status, MPI_BYTE, &bytes);
+        auto const before = received.size();
+        received.resize(before + bytes / sizeof(Leaving));
+        MPI_Recv(received.data() + before, bytes, MPI_BYTE, rank, tag, MPI_COMM_WORLD,
+                 MPI_STATUS_IGNORE);
+    }
+    MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+    return received;
+}
+
+
 /**
  * @brief ParticleTransfer gives each particle to the patch, of the finest level there, that holds
  * its position: a particle is on one level only. It moves, nothing is split nor left behind.
@@ -81,13 +118,13 @@ public:
                 auto& patch      = ofLevel.emplace_back();
                 patch.notRefined = levels.notRefined(l, box);
                 if (l + 1 < levels.size())
-                    addNeighbors_(patch.finer, l + 1, levels[l].shifts, box, 1,
+                    addNeighbors_(patch.finer, l + 1, levels[l].shifts, refined(grown(box, 1)),
                                   [](auto const& b) { return coarsened(b); });
-                addNeighbors_(patch.same, l, levels[l].shifts, box, 1,
+                addNeighbors_(patch.same, l, levels[l].shifts, grown(box, 1),
                               [](auto const& b) { return b; });
                 if (l > 0)
                     // 1 cell of the coarser level, so that both patches are neighbors of the other
-                    addNeighbors_(patch.coarser, l - 1, levels[l].shifts, box, 2,
+                    addNeighbors_(patch.coarser, l - 1, levels[l].shifts, coarsened(grown(box, 2)),
                                   [](auto const& b) { return refined(b); });
             }
         }
@@ -98,7 +135,6 @@ public:
     void operator()(Arrays const& arrays)
     {
         using Particle_t = core::Particle<dim>;
-        static_assert(std::is_trivially_copyable_v<Particle_t>);
         struct Leaving
         {
             std::size_t toLevel, toPatch, fromLevel, fromPatch;
@@ -141,7 +177,7 @@ public:
                 particles.erase(leaving);
             }
 
-        auto received = exchange_(sent);
+        auto received = exchangeParticles(sent, levels_.rank());
         // an order that does not depend on the ranks. On one patch, particles keep theirs
         std::ranges::stable_sort(received, [](auto const& a, auto const& b) {
             return std::pair{a.fromLevel, a.fromPatch} < std::pair{b.fromLevel, b.fromPatch};
@@ -166,21 +202,20 @@ private:
         std::vector<Destination> finer, same, coarser;
     };
 
+    // the patches of `level` in `window`, given in its cells. shifts, cells: for the level of the
+    // source
     void addNeighbors_(std::vector<Destination>& neighbors, std::size_t const level,
-                       std::vector<Point<dim>> const& shifts, Box<dim> const& box, int const reach,
-                       auto&& cells)
+                       std::vector<Point<dim>> const& shifts, Box<dim> const& window, auto&& cells)
     {
         auto const& patches = levels_[level].patches;
-        for (std::size_t q = 0; q < patches.size(); ++q)
-            for (auto const& shift : shifts)
-                if (core::shift(cells(patches[q].box), shift) * grown(box, reach))
-                {
-                    auto back = shift;
-                    for (std::size_t d = 0; d < dim; ++d)
-                        back[d] = -back[d];
-                    neighbors.push_back({level, q, cells(patches[q].box), back});
-                    ranks_.insert(patches[q].rank);
-                }
+        for (auto const& [q, s] : levels_.near(level, window))
+        {
+            auto back = shifts[s];
+            for (std::size_t d = 0; d < dim; ++d)
+                back[d] = -back[d];
+            neighbors.push_back({level, q, cells(patches[q].box), back});
+            ranks_.insert(patches[q].rank);
+        }
     }
 
     Destination const* destinationOf_(Neighbors const& neighbors, std::size_t const l,
@@ -198,38 +233,6 @@ private:
             return to;
         return find(neighbors.coarser);
     }
-
-    template<typename Leaving>
-    std::vector<Leaving> exchange_(std::map<int, std::vector<Leaving>> const& sent) const
-    {
-        std::vector<MPI_Request> requests;
-        for (auto const& [rank, particles] : sent)
-            if (rank != levels_.rank())
-                MPI_Isend(particles.data(), static_cast<int>(particles.size() * sizeof(Leaving)),
-                          MPI_BYTE, rank, tag, MPI_COMM_WORLD, &requests.emplace_back());
-
-        std::vector<Leaving> received;
-        for (auto const& [rank, particles] : sent)
-        {
-            if (rank == levels_.rank())
-            {
-                received.insert(received.end(), particles.begin(), particles.end());
-                continue;
-            }
-            MPI_Status status;
-            int bytes = 0;
-            MPI_Probe(rank, tag, MPI_COMM_WORLD, &status);
-            MPI_Get_count(&status, MPI_BYTE, &bytes);
-            auto const before = received.size();
-            received.resize(before + bytes / sizeof(Leaving));
-            MPI_Recv(received.data() + before, bytes, MPI_BYTE, rank, tag, MPI_COMM_WORLD,
-                     MPI_STATUS_IGNORE);
-        }
-        MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
-        return received;
-    }
-
-    static constexpr int tag = 4322;
 
     CompositeLevels<dim> const& levels_;
     std::vector<std::vector<Neighbors>> neighbors_; // [level][local patch]
