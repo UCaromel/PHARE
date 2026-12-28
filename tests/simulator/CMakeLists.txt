@@ -33,6 +33,7 @@ add_no_mpi_python3_test(coupled_external_field test_coupled_external_field.py ${
 add_no_mpi_python3_test(coupled_faces test_coupled_faces.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_tags test_coupled_tags.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(coupled_planet_ranks test_coupled_planet_ranks.py ${CMAKE_CURRENT_BINARY_DIR})
+add_no_mpi_python3_test(coupled_3d test_coupled_3d.py ${CMAKE_CURRENT_BINARY_DIR})
 add_no_mpi_python3_test(level_ghost_moments test_level_ghost_moments.py ${CMAKE_CURRENT_BINARY_DIR})
 
 if (useExceptionsInsteadOfMPIAbort)

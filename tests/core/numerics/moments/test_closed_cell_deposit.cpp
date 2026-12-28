@@ -9,22 +9,22 @@
 #include <vector>
 
 /*
- * The shares of a particle in the cells around it (forEachShareInBlock), in 2D: at each order,
- * those of the B-spline of its deposit averaged over the corners of the cells, and nothing given
- * outside the block.
+ * The shares of a particle in the cells around it (forEachShareInBlock), in 2D and 3D: at each
+ * order, those of the B-spline of its deposit averaged over the corners of the cells, and nothing
+ * given outside the block.
  */
 
 using namespace PHARE::core;
 
-using Cell   = std::array<int, 2>;
-using Shares = std::map<Cell, double>;
+template<std::size_t dim>
+using Shares = std::map<std::array<int, dim>, double>;
 
-template<std::size_t order>
-Shares sharesOf(Particle<2> const& particle, auto const& inBlock)
+template<std::size_t order, std::size_t dim>
+Shares<dim> sharesOf(Particle<dim> const& particle, auto const& inBlock)
 {
-    Shares shares;
+    Shares<dim> shares;
     forEachShareInBlock<order>(particle, inBlock, [&](auto const& cell, double const share) {
-        shares[{cell[0], cell[1]}] += share;
+        shares[cell.toArray()] += share;
     });
     return shares;
 }
@@ -40,21 +40,33 @@ double bSpline(std::size_t const order, double x)
     return x < 1 ? 2. / 3 - x * x + 0.5 * x * x * x : x < 2 ? (2 - x) * (2 - x) * (2 - x) / 6 : 0.;
 }
 
-std::vector<Particle<2>> const particles{{0.7, {4, -3}, {0.1, 0.8}, {1., 2., 3.}},
-                                         {0.7, {4, -3}, {0.5, 0.5}, {1., 2., 3.}},
-                                         {0.7, {4, -3}, {0., 0.999}, {1., 2., 3.}}};
-
-template<std::size_t order>
-void checkOrder()
+template<std::size_t dim>
+std::vector<Particle<dim>> particles()
 {
-    for (auto const& particle : particles)
+    auto const cutTo = [](std::array<int, 3> const& cell, std::array<double, 3> const& delta) {
+        Particle<dim> particle{0.7, {}, {}, {1., 2., 3.}};
+        for (std::size_t d = 0; d < dim; ++d)
+        {
+            particle.iCell[d] = cell[d];
+            particle.delta[d] = delta[d];
+        }
+        return particle;
+    };
+    return {cutTo({4, -3, 7}, {0.1, 0.8, 0.3}), cutTo({4, -3, 7}, {0.5, 0.5, 0.5}),
+            cutTo({4, -3, 7}, {0., 0.999, 0.6})};
+}
+
+template<std::size_t order, std::size_t dim>
+void checkOrderIn()
+{
+    for (auto const& particle : particles<dim>())
     {
-        auto const open = sharesOf<order>(particle, [](auto const&) { return true; });
+        auto const open = sharesOf<order, dim>(particle, [](auto const&) { return true; });
         double total    = 0;
         for (auto const& [cell, share] : open)
         {
             double expected = 1;
-            for (std::size_t d = 0; d < 2; ++d)
+            for (std::size_t d = 0; d < dim; ++d)
             {
                 double const x = particle.iCell[d] + particle.delta[d];
                 expected *= 0.5 * (bSpline(order, x - cell[d]) + bSpline(order, x - cell[d] - 1));
@@ -66,8 +78,8 @@ void checkOrder()
 
         // the block: the cells from that of the particle on, along x
         auto const inBlock = [](auto const& cell) { return cell[0] >= 4; };
-        auto const closed  = sharesOf<order>(particle, inBlock);
-        Shares expected;
+        auto const closed  = sharesOf<order, dim>(particle, inBlock);
+        Shares<dim> expected;
         for (auto const& [cell, share] : open)
             expected[inBlock(cell) ? cell : particle.iCell] += share;
         ASSERT_EQ(closed.size(), expected.size());
@@ -77,6 +89,13 @@ void checkOrder()
             EXPECT_NEAR(share, expected.at(cell), 1e-15);
         }
     }
+}
+
+template<std::size_t order>
+void checkOrder()
+{
+    checkOrderIn<order, 2>();
+    checkOrderIn<order, 3>();
 }
 
 TEST(ClosedCellDeposit, SharesAreThoseOfTheDepositAndStayInTheBlockAtOrder1)
