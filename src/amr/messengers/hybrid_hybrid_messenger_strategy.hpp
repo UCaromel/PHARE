@@ -10,6 +10,7 @@
 #include "core/numerics/moments/moments.hpp"
 #include "core/utilities/logic.hpp"
 
+#include "coarser_level_border.hpp"
 #include "refiner_pool.hpp"
 #include "synchronizer_pool.hpp"
 
@@ -222,6 +223,7 @@ namespace amr
 
         void registerLevel(hierarchy_ptr const& hierarchy, int const levelNumber) override
         {
+            throwIfTooCloseToCoarserBorder_(*hierarchy, levelNumber);
             // the level is new: drop the schedules of the level it replaces, rebuild same-level
             sameLevelBuiltOn_.erase(levelNumber);
             interLevelBuiltOn_.erase(levelNumber);
@@ -231,6 +233,18 @@ namespace amr
 
             // inter-level schedules read the coarser levels, which may still be replaced before
             // the hierarchy settles (e.g. a level-0 rebalance), so onHierarchyChanged builds them
+        }
+
+
+        // near the border of the coarser hybrid level, in a run with MHD levels below
+        NO_DISCARD ForbiddenBoxes forbiddenBoxes(hierarchy_t const& hierarchy,
+                                                 int const levelNumber) const override
+        {
+            if (!particleSource_)
+                return {};
+            return [border = coarserBorder_(hierarchy, levelNumber)](auto const& box) {
+                return border.tooClose(box);
+            };
         }
 
 
@@ -250,6 +264,7 @@ namespace amr
                 and !builtOnCurrentLevels_(interLevelBuiltOn_, hierarchy, rootLevelNumber,
                                            levelNumber))
             {
+                throwIfTooCloseToCoarserBorder_(*hierarchy, levelNumber);
                 interLevelBuiltOn_.erase(levelNumber);
                 removeInterLevelSchedules_(levelNumber);
                 buildInterLevelSchedules_(hierarchy, levelNumber);
@@ -805,6 +820,21 @@ namespace amr
                 refiner.registerLevel(hierarchy, level);
         }
 
+
+
+        auto coarserBorder_(hierarchy_t const& hierarchy, int const levelNumber) const
+        {
+            return CoarserLevelBorder<dimension>{hierarchy, levelNumber,
+                                                 particleSource_->cellsReadAround()};
+        }
+
+        // hybrid levels alone may be anywhere in one another
+        void throwIfTooCloseToCoarserBorder_(hierarchy_t const& hierarchy,
+                                             int const levelNumber) const
+        {
+            if (particleSource_ and levelNumber != rootLevelNumber)
+                coarserBorder_(hierarchy, levelNumber).throwIfTooClose(hierarchy);
+        }
 
 
         void buildInterLevelSchedules_(hierarchy_ptr const& hierarchy, int const levelNumber)

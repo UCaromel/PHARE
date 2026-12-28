@@ -56,6 +56,9 @@ namespace amr
         //! the hybrid level whose level ghost particle fills need the source
         virtual int levelNumber() const = 0;
 
+        //! cells of the next coarser level that the fills read around a hybrid level
+        virtual int cellsReadAround() const = 0;
+
         //! adds to a level ghost particle fill the data the source reads
         virtual void registerSources(SAMRAI::xfer::RefineAlgorithm& algorithm) const = 0;
 

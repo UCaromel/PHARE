@@ -550,6 +550,25 @@ def check_refinement(**kwargs):
     return kwargs.get("refinement", "boxes")
 
 
+def smallest_nesting_buffer(**kwargs):
+    """
+    In a run with both models, a hybrid level is filled from the next coarser level alone: this one
+    must cover the cells that the fills read around it, ghosts and stencils (CoarserLevelBorder).
+    Level 0 covers the domain.
+    """
+    if not is_coupled(kwargs.get("model_options", "HybridModel")):
+        return 1
+    nbr_levels = (
+        len(kwargs["refinement_boxes"]) + 1
+        if check_refinement(**kwargs) == "boxes"
+        else kwargs["max_nbr_levels"]
+    )
+    max_mhd_level = kwargs.get("max_mhd_level", 0)
+    if nbr_levels > max_mhd_level + 1:  # a hybrid level above a hybrid one
+        return {1: 3, 2: 4, 3: 4}[kwargs["interp_order"]]
+    return 3 if max_mhd_level > 1 else 1
+
+
 def check_nesting_buffer(ndim, **kwargs):
     refinement_boxes = kwargs.get("refinement_boxes")
     has_refinement_boxes = refinement_boxes is not None and len(refinement_boxes) > 0
@@ -572,7 +591,10 @@ def check_nesting_buffer(ndim, **kwargs):
 
     # SAMRAI itself defaults proper_nesting_buffer to 1 and warns when it is 0
     # (subprojects/samrai/source/SAMRAI/hier/PatchHierarchy.cpp)
-    nesting_buffer = phare_utilities.np_array_ify(kwargs.get("nesting_buffer", 1), ndim)
+    smallest = smallest_nesting_buffer(**kwargs)
+    nesting_buffer = phare_utilities.np_array_ify(
+        kwargs.get("nesting_buffer", smallest), ndim
+    )
 
     if nesting_buffer.size != ndim:
         raise ValueError(f"Error: nesting_buffer must be size {ndim}")
@@ -583,7 +605,19 @@ def check_nesting_buffer(ndim, **kwargs):
             + " on a simulation with refinement levels"
         )
 
+    if (nesting_buffer < smallest).any():
+        raise ValueError(
+            f"Error: nesting_buffer({nesting_buffer}) must be at least {smallest} in this run"
+            + " with both models: a hybrid level is filled from the next coarser level alone"
+        )
+
     smallest_patch_size = kwargs["smallest_patch_size"]
+
+    if (smallest_patch_size < 2 * smallest).any():
+        raise ValueError(
+            f"Error: smallest_patch_size({smallest_patch_size}) must be at least {2 * smallest}"
+            + f" in this run with both models, whose nesting_buffer is at least {smallest}"
+        )
 
     if (nesting_buffer > smallest_patch_size / 2).any():
         raise ValueError(
@@ -1463,7 +1497,7 @@ class Simulation:
 
         These parameters are more advanced, modify them at your own risk
 
-        * **nesting_buffer** (``ìnt``), default=1 minimum gap in coarse cells from the border of a level and any refined patch border. Has no effect (and is not sent to SAMRAI) if the simulation has no refinement levels.
+        * **nesting_buffer** (``ìnt``), default=1 minimum gap in coarse cells from the border of a level and any refined patch border. In a run with both models, at least 3 (the default then) if a hybrid level is above level 1, 4 at interp_order 2 and 3 if it is above another hybrid level. Has no effect (and is not sent to SAMRAI) if the simulation has no refinement levels.
         * **refinement_boxes** (``dict``), default=None, used only when `refinement="boxes"`. Explicitly gives the
           fixed refined regions to create, level by level.
 

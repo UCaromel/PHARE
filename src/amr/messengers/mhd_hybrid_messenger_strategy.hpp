@@ -19,6 +19,7 @@
 #include "core/utilities/logic.hpp"
 #include "core/utilities/random.hpp"
 
+#include "amr/messengers/coarser_level_border.hpp"
 #include "amr/messengers/hybrid_messenger_info.hpp"
 #include "amr/messengers/hybrid_messenger_strategy.hpp"
 #include "amr/messengers/mhd_messenger.hpp"
@@ -483,6 +484,7 @@ namespace amr
         {
             assertFirstLevel_(levelNumber);
             throwIfInMHDOnlyZones_(*hierarchy, levelNumber);
+            throwIfTooCloseToCoarserBorder_(*hierarchy, levelNumber);
             hierarchy_ = hierarchy;
             interLevelBuiltOn_.reset();
             removeInterLevelSchedules_(levelNumber);
@@ -493,7 +495,7 @@ namespace amr
         }
 
 
-        // near the physical faces and the body; none if there is neither
+        // near the physical faces, the body and the border of the last MHD level, if it has one
         NO_DISCARD ForbiddenBoxes forbiddenBoxes(SAMRAI::hier::PatchHierarchy const& hierarchy,
                                                  int const levelNumber) const override
         {
@@ -503,11 +505,21 @@ namespace amr
             bool anyFace = false;
             for (int d = 0; d < static_cast<int>(dimension); ++d)
                 anyFace = anyFace or period[d] == 0;
-            if (!anyFace and !mhdInnerBoundary_)
-                return {};
 
-            return [zones = mhdOnlyZones_(hierarchy, levelNumber)](auto const& box) {
-                return zones.closeFace(box).has_value() or zones.closeToBody(box);
+            ForbiddenBoxes nearMHDOnlyZones, nearBorder;
+            if (anyFace or mhdInnerBoundary_)
+                nearMHDOnlyZones = [zones = mhdOnlyZones_(hierarchy, levelNumber)](auto const& b) {
+                    return zones.closeFace(b).has_value() or zones.closeToBody(b);
+                };
+            if (levelNumber > 1)
+                nearBorder = [border = coarserBorder_(hierarchy, levelNumber)](auto const& b) {
+                    return border.tooClose(b);
+                };
+            if (!nearMHDOnlyZones or !nearBorder)
+                return nearBorder ? nearBorder : nearMHDOnlyZones;
+
+            return [nearMHDOnlyZones, nearBorder](auto const& box) {
+                return nearMHDOnlyZones(box) or nearBorder(box);
             };
         }
 
@@ -525,6 +537,7 @@ namespace amr
             }
             if (!builtOnCurrentLevels_(interLevelBuiltOn_, hierarchy, 0, levelNumber))
             {
+                throwIfTooCloseToCoarserBorder_(*hierarchy, levelNumber);
                 auto const level = hierarchy->getPatchLevel(levelNumber);
                 removeInterLevelSchedules_(levelNumber);
                 shadowGhostRefiners_.registerLevel(hierarchy, level);
@@ -1257,6 +1270,21 @@ namespace amr
             }
         }
 
+        auto coarserBorder_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                            int const levelNumber) const
+        {
+            return CoarserLevelBorder<dimension>{hierarchy, levelNumber,
+                                                 cellsRead_(refineStencil_())};
+        }
+
+        // level 0 covers the domain
+        void throwIfTooCloseToCoarserBorder_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                             int const levelNumber) const
+        {
+            if (levelNumber > 1)
+                coarserBorder_(hierarchy, levelNumber).throwIfTooClose(hierarchy);
+        }
+
         /**
          * @brief How far from a physical face the first hybrid level must stay, in cells of the
          * last MHD level: the ghosts of the widest field filled on it (the MHD state), in these
@@ -1271,20 +1299,36 @@ namespace amr
          */
         int cellsFromPhysicalFaces_(SAMRAI::hier::PatchHierarchy const& hierarchy) const
         {
+            return cellsRead_(hierarchy.getMaxNumberOfLevels() > firstLevel_ + 1
+                                  ? stencilWithSplit_()
+                                  : refineStencil_());
+        }
+
+        //! the widest stencil of the fills of the first hybrid level
+        int refineStencil_() const
+        {
             SAMRAI::tbox::Dimension const dim{static_cast<unsigned short>(dimension)};
             auto stencil = makeShadowStrategy_()->getRefineOpStencilWidth(dim);
             for (auto const& op :
                  {mhdFieldRefineOp_, mhdVecFieldRefineOp_, mhdBRefineOp_, Etot1RefineOp_,
                   EfieldRefineOp_, chargeDensityRefineOp_, chargeFluxRefineOp_})
                 stencil.max(op->getStencilWidth(dim));
-            int width = stencil.max();
-            if (hierarchy.getMaxNumberOfLevels() > firstLevel_ + 1)
-                width = std::max(width,
-                                 static_cast<int>(core::ghostWidthForParticles<interpOrder>()));
+            return stencil.max();
+        }
 
+        //! the same with the split of the level ghost particles
+        int stencilWithSplit_() const
+        {
+            return std::max(refineStencil_(),
+                            static_cast<int>(core::ghostWidthForParticles<interpOrder>()));
+        }
+
+        //! cells of the coarser level that a fill of the MHD state reads around a level
+        static int cellsRead_(int const stencil)
+        {
             auto constexpr ratio  = static_cast<int>(refinementRatio);
             auto constexpr ghosts = static_cast<int>(MHDLayout::options.field_ghost_width);
-            return (ghosts + ratio - 1) / ratio + width;
+            return (ghosts + ratio - 1) / ratio + stencil;
         }
 
 
@@ -1912,6 +1956,11 @@ namespace amr
             }
 
             int levelNumber() const override { return messenger_.firstLevel_ + 1; }
+
+            int cellsReadAround() const override
+            {
+                return messenger_.cellsRead_(messenger_.stencilWithSplit_());
+            }
 
             void registerSources(SAMRAI::xfer::RefineAlgorithm& algorithm) const override
             {
