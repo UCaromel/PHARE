@@ -16,13 +16,15 @@ With a plasma, at rest or flowing:
 - total energy is constant to the tolerance of the solve;
 - density, flux and momentum tensor have a value on all the nodes, also on the coarse ones where a
   finer level has the particles, and give their density and temperature; inside the finest level the
-  density is the sum over the particles.
+  density is the sum over the particles;
+- next to a plasma 100 times denser, where the shift would move electrons by more than a cell, too.
 
 Any number of ranks for any shape, and the orbits of particles that change level:
 tests/amr/fk_composite. Units: c = 1. Command line: dimension (1 if omitted).
 """
 
 import itertools
+import json
 import sys
 import unittest
 
@@ -273,7 +275,33 @@ charge = {"protons": 1, "electrons": -1}
 ppc = {1: 100, 2: 16}[ndim]
 
 
-def run_plasma(name, boxes, flow, light=2, steps=nbr_steps):
+def slab(*xyz):
+    """100 times denser on one side of planes that cross the refined region"""
+    x = xyz[0] / dl
+    return np.where((x > 4) & (x < 18), 1.0, 0.01)
+
+
+# electrons cross a large part of a cell per step, few of them: a lot of charge noise in the slab
+noisy = {"density": slab, "v_te": 0.08, "ppc": {1: 4, 2: 4}[ndim], "steps": 40}
+
+
+def last_report():
+    """printed by ECsim on rank 0, PHARE sends it to a file"""
+    with open(".log/0.out") as log:
+        lines = [line for line in log if line.startswith("ECSIM ")]
+    return json.loads(lines[-1].removeprefix("ECSIM "))
+
+
+def run_plasma(
+    name,
+    boxes,
+    flow,
+    light=2,
+    steps=nbr_steps,
+    density=uniform(1.0),
+    v_te=v_te,
+    ppc=ppc,
+):
     """flow: bulk velocity along B over v_te"""
     ph.global_vars.sim = None
     nbr_levels = len(boxes) + 1
@@ -287,7 +315,7 @@ def run_plasma(name, boxes, flow, light=2, steps=nbr_steps):
         interp_order=1,
         model_options=["FullyKineticModel"],
         c_over_va=1.0,
-        ecsim={"tolerance": 1e-12},
+        ecsim={"tolerance": 1e-12, "report_every": steps},
         smallest_patch_size=8,
         largest_patch_size=16,
         diag_options={
@@ -305,7 +333,7 @@ def run_plasma(name, boxes, flow, light=2, steps=nbr_steps):
         return {
             "charge": charge[pop],
             "mass": mass[pop],
-            "density": uniform(1.0),
+            "density": density,
             "nbr_part_per_cell": ppc,
             "init": {"seed": seed, "position_seed": 1},
             **bulk,
@@ -441,6 +469,18 @@ class EcsimLevelsTest(SimulatorTest):
                     self._check_moments(plasma)
                     self._check_finest_density(plasma)
 
+    def test_few_electrons_next_to_a_dense_plasma(self):
+        for region, boxes in {"alone": {}, **regions}.items():
+            with self.subTest(region=region):
+                name = f"slab_{region}"
+                dumps = run_plasma(name, boxes, 0, **noisy)
+                if dumps is None:
+                    continue
+                self.assertGreater(last_report()["limited_shifts"], 0)
+                self._check_energy(name, dumps)
+                if boxes:
+                    self._check_particles(dumps, noisy["ppc"])
+
     def _check_loading(self, refined, alone, finer_levels):
         """x is half a step ahead, of steps that differ"""
         step = {True: 2 * dl / 2**finer_levels, False: 2 * dl}
@@ -455,7 +495,7 @@ class EcsimLevelsTest(SimulatorTest):
             away = np.abs(found[0][0] - found[1][0])
             self.assertLess(np.minimum(away, cells - away).max(), 1e-12)
 
-    def _check_particles(self, dumps):
+    def _check_particles(self, dumps, ppc=ppc):
         for pop in mass:
             first, last = [plasma.particles[pop] for plasma in dumps]
             for plasma, p in zip(dumps, (first, last)):

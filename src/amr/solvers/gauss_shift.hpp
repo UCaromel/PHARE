@@ -58,9 +58,13 @@ class GaussShift
     static constexpr auto dimension = FKModel::dimension;
 
 public:
+    // in cells of the level, just below maxFKDisplacement
+    static constexpr double largestShift = maxFKDisplacement * (1. - 1e-6);
+
     struct Counters
     {
         std::size_t iterations = 0, exchanges = 0, reductions = 0;
+        std::size_t limited = 0; // electrons, on this rank
     };
 
     using Filter = core::EcsimFilter<GridLayout>;
@@ -163,7 +167,10 @@ public:
     }
 
 
-    // by displacement(), set on the patch
+    /** By displacement(), set on the patch. Next to a dense plasma, the noise of its charge would
+     * throw the few electrons around over more than a cell, which nothing downstream allows: along
+     * each direction they stop just before. Neither the energy nor the velocities depend on the
+     * shift, only more of the residual is left there. NaN and infinity still stop the run */
     void displaceElectrons(auto const& patch, auto& pop, double const dt)
     {
         if (pop.charge() >= 0)
@@ -171,12 +178,21 @@ public:
         auto const layout = amr::layoutFromPatch<GridLayout>(patch);
         core::HalfStepLeapfrog<dimension> const leapfrog{layout.meshSize(), dt, maxFKDisplacement};
         core::EcsimInterpolator<dimension, FKModel::interp_order> interpolator;
+        auto const meshSize = layout.meshSize();
 
         auto& particles = pop.domainParticles();
         for (std::size_t i = 0; i < particles.size(); ++i)
         {
             interpolator.locate(leapfrog.drifted(particles[i], -0.5 * dt), layout);
-            auto const d = interpolator.template gatherE<GridLayout>(displacement_);
+            auto d         = interpolator.template gatherE<GridLayout>(displacement_);
+            bool isLimited = false;
+            for (std::size_t c = 0; c < dimension; ++c)
+                if (std::isfinite(d[c]) and std::abs(d[c]) / meshSize[c] >= maxFKDisplacement)
+                {
+                    d[c]      = std::copysign(largestShift * meshSize[c], d[c]);
+                    isLimited = true;
+                }
+            counters_.limited += isLimited;
             leapfrog.displace(particles, i, d);
         }
     }

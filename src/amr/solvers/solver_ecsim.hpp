@@ -1039,6 +1039,8 @@ void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKMo
         s = maxOverRanks(s);
     auto const largestMove = maxOverRanks(counters_.largestMove);
     counters_.largestMove  = 0.;
+    std::array<double, 1> limitedShifts{static_cast<double>(shift_.counters().limited)};
+    sumOverRanks(limitedShifts);
 
     // over the volume of a cell of level 0
     std::array<double, 2> energies{0., 0.};
@@ -1097,7 +1099,8 @@ void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKMo
               << ", \"shift_exchanges\": " << shift.exchanges + gaussExchanges
               << ", \"shift_reductions\": " << shift.reductions + gaussReductions
               << ", \"mass_bytes\": " << bytes[0] << ", \"krylov_bytes\": " << bytes[1]
-              << ", \"largest_move\": " << largestMove;
+              << ", \"largest_move\": " << largestMove
+              << ", \"limited_shifts\": " << limitedShifts[0];
     for (std::size_t p = 0; p < nbrParts; ++p)
         std::cout << ", \"" << partNames[p] << "_s\": " << seconds[p];
     if (composite_)
