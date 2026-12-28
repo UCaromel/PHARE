@@ -1841,6 +1841,14 @@ TYPED_TEST(FKComposite, oldBorderBGetsTheSlopeOfTheCoarseOne)
 }
 
 
+TEST(FKParticleTransfer, refusesMessagesLongerThanMpiCounts)
+{
+    std::size_t const largest = std::numeric_limits<int>::max();
+    EXPECT_EQ(messageSize(largest), std::numeric_limits<int>::max());
+    EXPECT_THROW(messageSize(largest + 1), std::runtime_error);
+}
+
+
 // the lists of neighbors against loops over all the patches: the same boxes in the same order
 TYPED_TEST(FKComposite, neighborsAreThoseOfALoopOverAllPatches)
 {

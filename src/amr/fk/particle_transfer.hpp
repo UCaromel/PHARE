@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -51,6 +53,17 @@ Particle toCoarser(Particle particle)
 }
 
 
+// MPI counts in int
+inline int messageSize(std::size_t const bytes)
+{
+    if (bytes > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::runtime_error("ParticleTransfer: a message of " + std::to_string(bytes)
+                                 + " bytes from one rank to another, more than MPI can count: use"
+                                   " more ranks");
+    return static_cast<int>(bytes);
+}
+
+
 /** Sends each vector to its rank, returns all that is received. `sent` has an entry, maybe empty,
  * for each rank that may send something here: the relation must be symmetric */
 template<typename Leaving>
@@ -63,8 +76,8 @@ std::vector<Leaving> exchangeParticles(std::map<int, std::vector<Leaving>> const
     std::vector<MPI_Request> requests;
     for (auto const& [rank, particles] : sent)
         if (rank != myRank)
-            MPI_Isend(particles.data(), static_cast<int>(particles.size() * sizeof(Leaving)),
-                      MPI_BYTE, rank, tag, MPI_COMM_WORLD, &requests.emplace_back());
+            MPI_Isend(particles.data(), messageSize(particles.size() * sizeof(Leaving)), MPI_BYTE,
+                      rank, tag, MPI_COMM_WORLD, &requests.emplace_back());
 
     std::vector<Leaving> received;
     for (auto const& [rank, particles] : sent)
