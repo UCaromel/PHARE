@@ -9,7 +9,8 @@ after each regrid. Against the same run without that regrid, equal until then:
   on another one;
 - div B = 0 and the coarse B is the mean of the fine one on all levels, copies of a sample are
   equal, everything has a value;
-- inside the finest level, where it was already, E and B are the same.
+- inside the finest level, where it was already, E and B are the same, except the normal B next to
+  an old border: there, in a B that varies, it gets the slope of the coarse one.
 
 Between regrids total energy is constant to the tolerance of the solve. In vacuum a uniform E and B
 stay the same. Command line: dimension (1 if omitted), names of schedules (all if omitted).
@@ -69,6 +70,10 @@ if ndim == 2:
 if len(levels.cli) > 1:
     schedules = {name: schedules[name] for name in levels.cli[1:]}
 
+# B with a gradient along the borders, that changes while the box rests
+turning = {0: box, 6: {0: [cube(4, 24)]}}
+turning_three = {0: three, 6: three_grown}
+
 nbr_steps = 8
 v_te = 0.02
 ppc = {1: 100, 2: 16}[ndim]
@@ -76,6 +81,8 @@ ppc = {1: 100, 2: 16}[ndim]
 
 def dumped_steps(name):
     """those of the changes, and the last one"""
+    if name.startswith("turning"):
+        return [6, nbr_steps]
     schedule = max((key for key in schedules if key in name), key=len)
     return [*sorted(schedules[schedule])[1:], nbr_steps]
 
@@ -172,6 +179,36 @@ class Run:
         )
 
 
+def largest_wrong_slope(fields, ilvl, old_box):
+    """of the normal B on the fine faces where the border of old_box was, now inside: between two of
+    the same coarse face, against a third of the distance between those around (linear B: 0)"""
+    n, worst, compared = 2 * cells * 2**ilvl, 0.0, 0
+    lower, upper = old_box  # coarse cells, included
+    for name, normal in (("Bx", 0), ("By", 1)):
+        samples = fields.samples[name, ilvl]
+        along = 1 - normal
+        for s, copies in samples.items():
+            # positions in half cells: 4 to a coarse cell
+            if s[normal] not in (4 * lower[normal], 4 * upper[normal] + 4):
+                continue
+            if s[along] % 4 != 1 or not lower[along] <= s[along] // 4 <= upper[along]:
+                continue
+            if any(
+                cell not in fields.samples["Bz", ilvl] for cell in fields._around(s, n)
+            ):
+                continue
+            line = [list(s) for _ in range(4)]
+            for i, shift in enumerate((-2, 0, 2, 4)):
+                line[i][along] = (s[along] + shift) % n
+            line = [samples.get(tuple(at)) for at in line]
+            if all(line):
+                b = [at[0] for at in line]
+                worst = max(worst, abs((b[2] - b[1]) - (b[3] - b[0]) / 3))
+                compared += 1
+    assert compared > 0
+    return worst
+
+
 def by_velocity(particles):
     """in an order that does not depend on positions nor levels"""
     return particles[np.lexsort(particles[:, ndim : ndim + 3].T)]
@@ -225,6 +262,35 @@ class EcsimRegridTest(SimulatorTest):
                         away = np.abs(found - value[sample.lower()]).max()
                         self.assertLess(away, 1e-13, (sample, step))
 
+    @unittest.skipIf(ndim == 1, "one fine face in a coarse one")
+    def test_old_borders_leave_no_step_in_b(self):
+        k = 2 * np.pi / (cells * dl)
+        wave = {
+            "bx": lambda x, y: np.sin(k * y),
+            "by": lambda x, y: np.cos(k * x),
+            "bz": uniform(0.0),
+        }
+        for name, schedule in (("turning", turning), ("turning_three", turning_three)):
+            with self.subTest(schedule=name):
+                vacuum = run(name, schedule, plasma=False, fields=wave)
+                if vacuum is None:
+                    continue
+                finest = len(schedule[0])
+                for step in (6, nbr_steps):
+                    fields = vacuum.fields(step)
+                    largest_b = fields.largest("B")
+                    self.assertLess(fields.div_b(), 1e-13 * largest_b)
+                    difference, _ = fields.coarse_minus_mean_of_fine()
+                    self.assertLess(difference, 1e-14 * largest_b)
+                    for ilvl in range(1, finest + 1):
+                        old = schedule[0][ilvl - 1][0]
+                        # of the amplitude at the start, 1: B may go through 0
+                        wrong = largest_wrong_slope(fields, ilvl, old)
+                        print(
+                            f"{name} step {step} level {ilvl}: wrong slope {wrong:.1e}"
+                        )
+                        self.assertLess(wrong, 0.01)
+
     def _check_regrid(self, before, after, step):
         self._check_particles(before.plasma(step), after.plasma(step))
         self._check_fields(before, after, step)
@@ -273,6 +339,22 @@ class EcsimRegridTest(SimulatorTest):
                     cell in centers for cell in fields._around(s, 2 * cells * 2**ilvl)
                 )
             ]
+            if name in ("Bx", "By")[:ndim]:
+                # a coarse cell from the old border: test_old_borders_leave_no_step_in_b
+                size, old_centers = (
+                    2 * cells * 2**ilvl,
+                    old.samples.get(("Bz", ilvl), {}),
+                )
+                common = [
+                    s
+                    for s in common
+                    if all(
+                        tuple((i + 2 * j) % size for i, j in zip(cell, shift))
+                        in old_centers
+                        for cell in fields._around(s, size)
+                        for shift in itertools.product(range(-2, 3), repeat=ndim)
+                    )
+                ]
             worst = max((abs(samples[s][0] - was[s][0]) for s in common), default=0.0)
             self.assertLess(worst, 1e-14 * max(largest_b, old.largest("E")), name)
 

@@ -8,6 +8,8 @@
 #include "amr/fk/composite_operator.hpp"
 #include "amr/fk/hierarchy_levels.hpp"
 #include "amr/fk/new_level_fill.hpp"
+#include "amr/data/field/refine/magnetic_refine_patch_strategy.hpp"
+#include "amr/data/tensorfield/tensor_field_data.hpp"
 #include "amr/messengers/messenger.hpp"
 #include "amr/messengers/hybrid_messenger.hpp"
 #include "amr/resources_manager/amr_utils.hpp"
@@ -93,8 +95,10 @@ public:
             auto& level = *hierarchy->getPatchLevel(levelNumber);
             for (auto& patch : rm.enumerate(level, ions))
                 core::resetMoments(ions);
-            fkMessenger.initLevelMagnetic(hierarchy, level, oldLevel, initDataTime);
             // restarts are not supported: runs start at 0
+            if (initDataTime != 0.)
+                rebuildOldBorders_(*hierarchy, levelNumber, oldLevel, fkModel);
+            fkMessenger.initLevelMagnetic(hierarchy, level, oldLevel, initDataTime);
             if (initDataTime == 0.)
                 fkModel.initializeElectric(level);
             else
@@ -148,6 +152,56 @@ public:
     }
 
 private:
+    // The normal B on the borders of the levels a new level reads, where they end inside the new
+    // levels (rebuildOldBorderB), then div B = 0 again in the cells next to them. Those of the
+    // coarser levels, replaced after this one, will hold it with the nesting
+    static void rebuildOldBorders_(auto const& hierarchy, int const levelNumber,
+                                   level_ptr const& oldLevel, FKModel& model)
+    {
+        using VecFieldData = amr::TensorFieldData<1, GridLayoutT, typename FKModel::grid_type,
+                                                  core::HybridQuantity>;
+        using DivergenceFree
+            = amr::MagneticRefinePatchStrategy<VecFieldData,
+                                               typename FKModel::boundary_manager_type>;
+        auto& B  = model.state.electromag.B;
+        auto& rm = *model.resourcesManager;
+        amr::fk::Boxes<dimension> within;
+        for (auto const& patch :
+             amr::fk::patchesOf<dimension>(*hierarchy.getPatchLevel(levelNumber)))
+            within.push_back(patch.box);
+
+        for (int k = levelNumber; k > 0; --k)
+        {
+            auto const old = k == levelNumber ? oldLevel : hierarchy.getPatchLevel(k);
+            if (old)
+            {
+                auto const l       = static_cast<std::size_t>(k);
+                auto const levels  = amr::fk::compositeLevelsOf<dimension>(hierarchy, old);
+                auto const viewsOf = [&](std::size_t const m, auto& level) {
+                    return amr::fk::levelViews<GridLayoutT>(levels, m, level, rm, B,
+                                                            amr::fk::Quantity::magnetic);
+                };
+                auto const corrected = amr::fk::rebuildOldBorderB(
+                    levels, l, within, viewsOf(l - 1, *hierarchy.getPatchLevel(k - 1)),
+                    viewsOf(l, *old));
+
+                typename DivergenceFree::DivScratch scratch;
+                amr::fk::forEachLocalPatch(
+                    levels, l, *old, rm,
+                    [&](auto const i, auto const& patch) {
+                        auto const layout = amr::layoutFromPatch<GridLayoutT>(patch);
+                        for (auto const& cell : corrected[i])
+                            DivergenceFree::touchUpInteriorFaces(
+                                B, layout, amr::samrai_box_from(amr::fk::refined(cell)), scratch);
+                    },
+                    B);
+            }
+            for (auto& box : within)
+                box = amr::fk::grown(amr::fk::coarsened(box),
+                                     amr::fk::CompositeLevels<dimension>::nestingWidth);
+        }
+    }
+
     static void regridElectric_(auto const& hierarchy, int const levelNumber,
                                 level_ptr const& oldLevel, FKModel& model)
     {

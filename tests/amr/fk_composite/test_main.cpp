@@ -1765,6 +1765,82 @@ TYPED_TEST(FKComposite, newLevelGetsEBeyondTheOldCoarserLevel)
 }
 
 
+// on a border that ends inside: the slope of the coarse B between the fine faces of a coarse one,
+// their mean unchanged. Elsewhere, the same bits
+TYPED_TEST(FKComposite, oldBorderBGetsTheSlopeOfTheCoarseOne)
+{
+    static constexpr auto dim = TestFixture::dim;
+    auto constexpr B          = Quantity::magnetic;
+    double rebuilt            = 0;
+    this->onEachLayout([&](auto const& composite, auto const&) {
+        auto const& levels = composite.levels;
+        // B_c linear in the directions along the faces
+        auto const linear = [&](std::size_t const l, std::size_t const c, Point<dim> const& s) {
+            double sum = 0.3;
+            for (std::size_t d = 0; d < dim; ++d)
+                if (d != c)
+                    sum += (0.1 + 0.07 * d) * composite.position({B, c}, l, s, d);
+            return sum;
+        };
+        for (std::size_t l = 1; l < levels.size(); ++l)
+            for (bool const everywhere : {true, false})
+            {
+                auto f         = composite.make(B, nan_);
+                auto const old = [&](std::size_t const c, Point<dim> const& s) {
+                    double alternate = 0.2;
+                    for (std::size_t d = 0; d < dim; ++d)
+                        if (d != c and s[d] % 2 != 0)
+                            alternate = -alternate;
+                    auto coarse = s;
+                    for (std::size_t d = 0; d < dim; ++d)
+                        coarse[d] >>= 1;
+                    return linear(l - 1, c, coarse) + (dim > 1 ? alternate : 0.);
+                };
+                for (std::size_t const k : {l - 1, l})
+                    for (std::size_t i = 0; i < levels[k].local.size(); ++i)
+                        for (std::size_t c = 0; c < 3; ++c)
+                            forEachPoint(Centering<dim>{B, c}.samplesOf(composite.box(k, i)),
+                                         [&](auto const& s) {
+                                             f.views[k][i][c](s)
+                                                 = k == l ? old(c, s) : linear(k, c, s);
+                                         });
+
+                // none of the borders ends inside if only the level itself is
+                Boxes<dim> within;
+                for (auto const& patch : levels[l].patches)
+                    within.push_back(everywhere ? grown(patch.box, 2) : patch.box);
+                auto const corrected
+                    = rebuildOldBorderB(levels, l, within, f.views[l - 1], f.views[l]);
+
+                double worst = 0;
+                for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                    for (std::size_t c = 0; c < 3; ++c)
+                        forEachPoint(
+                            Centering<dim>{B, c}.samplesOf(composite.box(l, i)),
+                            [&](auto const& s) {
+                                Box<dim> const face{s, s};
+                                Centering<dim> const centering{B, c};
+                                auto const value = f.views[l][i][c](s);
+                                bool const onBorder
+                                    = c < dim and levels.inside(l, centering, face).empty();
+                                bool const inDomain = composite.inDomain(centering, l, s);
+                                if (dim == 1 or !everywhere or !onBorder)
+                                    worst += value != old(c, s);
+                                else if (inDomain)
+                                {
+                                    ++rebuilt;
+                                    worst = std::max(worst, std::abs(value - linear(l, c, s)));
+                                }
+                            });
+                EXPECT_LT(maxOverRanks(worst), 1e-14);
+                for (auto const& cells : corrected)
+                    EXPECT_TRUE(everywhere or cells.empty());
+            }
+    });
+    EXPECT_EQ(sumOverRanks(rebuilt) > 0, dim > 1);
+}
+
+
 // the lists of neighbors against loops over all the patches: the same boxes in the same order
 TYPED_TEST(FKComposite, neighborsAreThoseOfALoopOverAllPatches)
 {
