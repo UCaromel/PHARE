@@ -132,8 +132,8 @@ public:
     auto& displacement() { return displacement_; }
 
 
-    /** charge() and electronCharge(): what the particles of each patch give at x^{n+1}, the first
-     * through the transpose of F, not summed on the borders */
+    /** charge() and electronCharge(): what the particles of each patch give at x^{n+1}, not summed
+     * on the borders. The first must then go through the transpose of F */
     void depositOnPatches(level_t& level, FKModel& model, double const dt)
     {
         auto& rm = *model.resourcesManager;
@@ -160,7 +160,12 @@ public:
                 }
             },
             charge_, electronCharge_);
+    }
 
+    // transpose(F) of charge(), on the patches
+    void filterCharge(level_t& level, FKModel& model)
+    {
+        auto& rm = *model.resourcesManager;
         if (filter_.active())
             for (auto& patch : rm.enumerate(level, charge_))
                 filter_.transpose(amr::layoutFromPatch<GridLayout>(*patch), charge_);
@@ -227,6 +232,7 @@ private:
                         double const time)
     {
         depositOnPatches(level, model, dt);
+        filterCharge(level, model);
 
         TimeSetter{level, model, time}(charge_, electronCharge_);
         messenger.fillNodeBorders(charge_, level, time);

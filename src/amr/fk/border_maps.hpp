@@ -40,19 +40,33 @@ public:
     void addTerm(std::vector<View<dim>> const& from, std::size_t const component,
                  Point<dim> const& sample, double const weight)
     {
+        addTerm(component, from[component].index(sample), weight);
+    }
+
+    void addTerm(std::size_t const component, std::size_t const index, double const weight)
+    {
         if (weight == 0.)
             return;
-        terms_.push_back({component, from[component].index(sample), weight});
+        terms_.push_back({component, index, weight});
         rows_.back().end = terms_.size();
     }
 
+    // to = map from, on the samples of the map
     void apply(std::vector<View<dim>> const& from, std::vector<View<dim>> const& to) const
     {
         forEachRow_([&](Row const& row, auto const& terms) {
-            double sum = 0.;
-            for (auto const& term : terms)
-                sum += term.weight * from[term.component].data[term.index];
-            to[row.component].data[row.index] = sum;
+            to[row.component].data[row.index] = sum_(terms, from);
+        });
+    }
+
+    // to = keep to + map from, with a `keep` for each row, in their order
+    void apply(std::vector<View<dim>> const& from, std::vector<View<dim>> const& to,
+               std::vector<double> const& keep) const
+    {
+        auto k = keep.begin();
+        forEachRow_([&](Row const& row, auto const& terms) {
+            auto& value = to[row.component].data[row.index];
+            value       = *k++ * value + sum_(terms, from);
         });
     }
 
@@ -61,13 +75,38 @@ public:
     {
         forEachRow_([&](Row const& row, auto const& terms) {
             auto& value = to[row.component].data[row.index];
-            for (auto const& term : terms)
-                from[term.component].data[term.index] += term.weight * value;
+            give_(terms, value, from);
             value = 0.;
         });
     }
 
+    // the transpose of apply with `keep`: from += transpose(map) to, then to = keep to
+    void moveTransposed(std::vector<View<dim>> const& to, std::vector<View<dim>> const& from,
+                        std::vector<double> const& keep) const
+    {
+        auto k = keep.begin();
+        forEachRow_([&](Row const& row, auto const& terms) {
+            auto& value = to[row.component].data[row.index];
+            give_(terms, value, from);
+            value *= *k++;
+        });
+    }
+
 private:
+    static double sum_(auto const& terms, std::vector<View<dim>> const& from)
+    {
+        double sum = 0.;
+        for (auto const& term : terms)
+            sum += term.weight * from[term.component].data[term.index];
+        return sum;
+    }
+
+    static void give_(auto const& terms, double const value, std::vector<View<dim>> const& from)
+    {
+        for (auto const& term : terms)
+            from[term.component].data[term.index] += term.weight * value;
+    }
+
     void forEachRow_(auto&& fn) const
     {
         std::size_t begin = 0;
@@ -106,11 +145,46 @@ void forEachProduct(std::array<std::vector<std::pair<int, double>>, dim> const& 
 }
 
 
-/**
- * Fine E, or node field, on and beyond the border, from the coarse one: the gradient of the
- * bilinear fill of nodes. A component of E is constant along itself in a coarse cell, linear
- * across. Reads coarse samples of cells that are not refined only.
- */
+/** The coarse samples a fine sample of E, or of a node field, is interpolated from: the gradient of
+ * the bilinear fill of nodes. A component of E is constant along itself in a coarse cell, linear
+ * across. fn(coarse sample, weight) */
+template<std::size_t dim>
+void forEachCoarseOf(Centering<dim> const& centering, Point<dim> const& sample, auto&& fn)
+{
+    std::array<std::vector<std::pair<int, double>>, dim> stencils;
+    for (std::size_t d = 0; d < dim; ++d)
+    {
+        int const below = sample[d] >> 1;
+        if (!centering.primal[d] or sample[d] % 2 == 0)
+            stencils[d] = {{below, 1.}};
+        else
+            stencils[d] = {{below, 0.5}, {below + 1, 0.5}};
+    }
+    forEachProduct<dim>(stencils, fn);
+}
+
+// the same for B, multilinear
+template<std::size_t dim>
+void forEachCoarseOfB(Centering<dim> const& centering, Point<dim> const& sample, auto&& fn)
+{
+    std::array<std::vector<std::pair<int, double>>, dim> stencils;
+    for (std::size_t d = 0; d < dim; ++d)
+    {
+        int const coarse = sample[d] >> 1;
+        bool const odd   = sample[d] % 2 != 0;
+        if (!centering.primal[d]) // a quarter of a coarse cell from the coarse sample
+            stencils[d] = {{coarse, 0.75}, {odd ? coarse + 1 : coarse - 1, 0.25}};
+        else if (odd)
+            stencils[d] = {{coarse, 0.5}, {coarse + 1, 0.5}};
+        else
+            stencils[d] = {{coarse, 1.}};
+    }
+    forEachProduct<dim>(stencils, fn);
+}
+
+
+/** Fine E, or node field, on and beyond the border, from the coarse one. Reads coarse samples of
+ * cells that are not refined only */
 template<std::size_t dim>
 void addFineFromCoarse(LocalMap<dim>& map, Quantity const quantity, std::size_t const component,
                        Boxes<dim> const& samples, std::vector<View<dim>> const& fine,
@@ -119,17 +193,8 @@ void addFineFromCoarse(LocalMap<dim>& map, Quantity const quantity, std::size_t 
     Centering<dim> const centering{quantity, component};
     for (auto const& box : samples)
         forEachPoint(box, [&](auto const& sample) {
-            std::array<std::vector<std::pair<int, double>>, dim> stencils;
-            for (std::size_t d = 0; d < dim; ++d)
-            {
-                int const below = sample[d] >> 1;
-                if (!centering.primal[d] or sample[d] % 2 == 0)
-                    stencils[d] = {{below, 1.}};
-                else
-                    stencils[d] = {{below, 0.5}, {below + 1, 0.5}};
-            }
             map.addRow(fine, component, sample);
-            forEachProduct<dim>(stencils, [&](auto const& coarse, double const weight) {
+            forEachCoarseOf(centering, sample, [&](auto const& coarse, double const weight) {
                 map.addTerm(mirror, component, coarse, weight);
             });
         });
@@ -249,20 +314,8 @@ void addFineBFromCoarse(LocalMap<dim>& map, std::size_t const component, Boxes<d
     Centering<dim> const centering{Quantity::magnetic, component};
     for (auto const& box : samples)
         forEachPoint(box, [&](auto const& sample) {
-            std::array<std::vector<std::pair<int, double>>, dim> stencils;
-            for (std::size_t d = 0; d < dim; ++d)
-            {
-                int const coarse = sample[d] >> 1;
-                bool const odd   = sample[d] % 2 != 0;
-                if (centering.primal[d])
-                    stencils[d] = odd ? std::vector<std::pair<int, double>>{{coarse, 0.5},
-                                                                            {coarse + 1, 0.5}}
-                                      : std::vector<std::pair<int, double>>{{coarse, 1.}};
-                else // a quarter of a coarse cell from the coarse sample
-                    stencils[d] = {{coarse, 0.75}, {odd ? coarse + 1 : coarse - 1, 0.25}};
-            }
             map.addRow(fine, component, sample);
-            forEachProduct<dim>(stencils, [&](auto const& at, double const weight) {
+            forEachCoarseOfB(centering, sample, [&](auto const& at, double const weight) {
                 map.addTerm(mirror, component, at, weight);
             });
         });

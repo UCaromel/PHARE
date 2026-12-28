@@ -18,6 +18,7 @@
 #include "amr/fk/composite_moments.hpp"
 #include "amr/fk/composite_operator.hpp"
 #include "amr/fk/composite_step.hpp"
+#include "amr/fk/filter_bridge.hpp"
 #include "amr/fk/hierarchy_levels.hpp"
 #include "amr/fk/particle_regrid.hpp"
 #include "amr/fk/particle_transfer.hpp"
@@ -70,6 +71,7 @@ struct EcsimOptions
         , poisonGhosts{dict["poison_ghosts"].template to<int>()}
         , filter{dict["filter"].template to<std::string>()}
         , filterBlend{dict["filter_blend"].template to<double>()}
+        , filterBridge{dict["filter_bridge"].template to<int>()}
         , composite{dict["composite"].template to<bool>()}
     {
     }
@@ -83,7 +85,8 @@ struct EcsimOptions
     int poisonGhosts;        // tests: see GhostPoison
     std::string filter;      // see EcsimFilter
     double filterBlend;
-    bool composite; // the path over all the levels with one level too: if there may be more later
+    int filterBridge; // width of FilterBridge, in coarse cells. 0: none
+    bool composite;   // the path over all the levels with one level too: if there may be more later
 
 private:
     static std::size_t size_(PHARE::initializer::PHAREDict const& dict, std::string const& key)
@@ -128,7 +131,8 @@ private:
  * finest one. The equation of E is then solved over all of them at once: CompositeStep does 1.
  * to 4. A particle is on one level only, the finest where it is, and only sees the fields of that
  * level; one that crosses a border changes level, whole (ParticleTransfer). It may cross one cell
- * of its own level per step, so the finest cells set the limit.
+ * of its own level per step, so the finest cells set the limit. Near the border of its level it
+ * reads the filtered field of the coarser one, blended in its own (FilterBridge).
  */
 template<typename FKModel, typename AMR_Types>
 class SolverEcsim : public ISolver<AMR_Types>
@@ -318,16 +322,25 @@ private:
     {
         using Step      = amr::fk::CompositeStep<dimension>;
         using Gauss     = amr::fk::CompositeGauss<dimension>;
+        using Bridge    = amr::fk::FilterBridge<dimension>;
         using Views     = Step::Views;
         using Particles = Ions::particle_array_type;
 
+        // widths: of the fills of what the particles read
         Composite(amr::fk::CompositeLevels<dimension> levels_, Step::Fields fields_,
-                  std::array<double, dimension> const& meshSize, Step::Operator::Work const& work,
-                  Step::Fields const& half, Gauss::Arrays const& gaussArrays, Views moments_)
+                  std::array<double, dimension> const& meshSize, Step::Operator::Work const& work_,
+                  Step::Fields const& half_, Step::Fields const& filtered_,
+                  Gauss::Arrays const& gaussArrays, Views moments_,
+                  amr::fk::FillWidths const widths)
             : levels{std::move(levels_)}
             , fields{std::move(fields_)}
-            , step{levels, typename Step::Operator{levels, meshSize, work}, half, sumOverRanks}
-            , gauss{levels, meshSize, gaussArrays, sumOverRanks, maxOverRanks}
+            , work{work_}
+            , half{half_}
+            , filtered{filtered_}
+            , charge{gaussArrays.charge}
+            , step{levels, typename Step::Operator{levels, meshSize, work, widths}, half,
+                   sumOverRanks, widths}
+            , gauss{levels, meshSize, gaussArrays, sumOverRanks, maxOverRanks, widths}
             , moments{std::move(moments_)}
             , completeMoments{levels, nbrMoments_(moments)}
             , transfer{levels}
@@ -338,11 +351,20 @@ private:
         std::vector<std::weak_ptr<level_t>> hierarchy;
         amr::fk::CompositeLevels<dimension> const levels;
         Step::Fields fields; // of the model
+        Step::Operator::Work work;
+        Step::Fields half, filtered;
+        Views charge;
         Step step;
         Gauss gauss;
         Views moments; // density and flux of each population
         amr::fk::CompositeMoments<dimension> completeMoments;
         amr::fk::ParticleTransfer<dimension> transfer;
+
+        struct Bridges
+        {
+            Bridge E, B, charge;
+        };
+        std::unique_ptr<Bridges> bridges; // none: F alone on each level
 
         std::vector<MassOfLevel> mass;
         std::vector<std::vector<std::vector<Particles*>>> particles; // [population][level][patch]
@@ -415,8 +437,9 @@ private:
             fn(*hierarchy.getPatchLevel(static_cast<int>(l)));
     }
 
-    // Jhat in J and the mass matrix of each patch, with F on what the particles give and read
-    void depositOnPatches_(level_t& level, FKModel& model, VecField& B, VecField& J,
+    // Jhat in J and the mass matrix of each patch, from the B the particles read. J is still to go
+    // through the transpose of F
+    void depositOnPatches_(level_t& level, FKModel& model, VecField& seenB, VecField& J,
                            double const dt);
 
     void deposit_(level_t& level, FKModel& model, Messenger& messenger, VecField& B,
@@ -438,6 +461,14 @@ private:
 
     // F^T of what the particles of each patch deposited, before the sum on borders
     void filterDeposit_(VecField& deposited, level_t& level, FKModel& model);
+
+    // the same over all the levels, bridged at their borders. The views are those of the fields
+    using Views = Composite::Views;
+    VecField& seenOnAllLevels_(hierarchy_t const& hierarchy, FKModel& model, VecField& field,
+                               VecField& filtered, Composite::Bridge Composite::Bridges::* bridge,
+                               Views const& views, Views const& filteredViews);
+    void filterDepositOfAllLevels_(hierarchy_t const& hierarchy, FKModel& model);
+    void depositChargeOfAllLevels_(hierarchy_t const& hierarchy, FKModel& model, double const dt);
 
     void push_(patch_t const& patch, auto& pop, Electromag const& em, double const c,
                double const dt);
@@ -566,6 +597,7 @@ bool SolverEcsim<FKModel, AMR_Types>::setupComposite_(hierarchy_t const& hierarc
     };
     typename Step::Fields const fields = fieldsOf(model.state.electromag);
     typename Step::Fields const half   = fieldsOf(electromagHalf_);
+    typename Step::Fields const seen   = fieldsOf(filtered_);
     typename Step::Operator::Work const work{viewsOf(krylovE_, Quantity::electric),
                                              viewsOf(massE_, Quantity::electric)};
 
@@ -607,8 +639,21 @@ bool SolverEcsim<FKModel, AMR_Types>::setupComposite_(hierarchy_t const& hierarc
             ions);
     }
 
-    composite_ = std::make_unique<Composite>(std::move(levels), fields, meshSize, work, half, gauss,
-                                             std::move(moments));
+    bool const isBridged = options_.filterBridge > 0 and nbrLevels > 1;
+    amr::fk::FillWidths widths;
+    if (isBridged)
+        widths.strip = Composite::Bridge::strip(options_.filterBridge);
+    composite_ = std::make_unique<Composite>(std::move(levels), fields, meshSize, work, half, seen,
+                                             gauss, std::move(moments), widths);
+    if (isBridged)
+    {
+        auto const bridge = [&](Quantity const quantity) {
+            return typename Composite::Bridge{composite_->levels, quantity, filter_.weights(),
+                                              options_.filterBridge, meshSize};
+        };
+        composite_->bridges.reset(new typename Composite::Bridges{
+            bridge(Quantity::electric), bridge(Quantity::magnetic), bridge(Quantity::node)});
+    }
     composite_->particles = std::move(particles);
     for (std::size_t l = 0; l < nbrLevels; ++l)
     {
@@ -626,7 +671,8 @@ void SolverEcsim<FKModel, AMR_Types>::deposit_(level_t& level, FKModel& model, M
                                                VecField& B, double const dt, double const time)
 {
     auto& J = model.state.J;
-    depositOnPatches_(level, model, B, J, dt);
+    depositOnPatches_(level, model, seenByParticles_(B, filtered_.B, level, model), J, dt);
+    filterDeposit_(J, level, model);
 
     TimeSetter{level, model, time}(J);
     messenger.fillCurrentBorders(J, level, time);
@@ -635,10 +681,10 @@ void SolverEcsim<FKModel, AMR_Types>::deposit_(level_t& level, FKModel& model, M
 
 
 template<typename FKModel, typename AMR_Types>
-void SolverEcsim<FKModel, AMR_Types>::depositOnPatches_(level_t& level, FKModel& model, VecField& B,
-                                                        VecField& J, double const dt)
+void SolverEcsim<FKModel, AMR_Types>::depositOnPatches_(level_t& level, FKModel& model,
+                                                        VecField& seenB, VecField& J,
+                                                        double const dt)
 {
-    auto& seenB = seenByParticles_(B, filtered_.B, level, model);
     for (auto& patch : model.resourcesManager->enumerate(level, J))
     {
         J.zero();
@@ -653,7 +699,6 @@ void SolverEcsim<FKModel, AMR_Types>::depositOnPatches_(level_t& level, FKModel&
                                       pop.charge(), 0.5 * pop.charge() * dt / pop.mass());
         },
         seenB, J);
-    filterDeposit_(J, level, model);
 }
 
 
@@ -787,6 +832,51 @@ void SolverEcsim<FKModel, AMR_Types>::filterDeposit_(VecField& deposited, level_
 
 
 template<typename FKModel, typename AMR_Types>
+SolverEcsim<FKModel, AMR_Types>::VecField& SolverEcsim<FKModel, AMR_Types>::seenOnAllLevels_(
+    hierarchy_t const& hierarchy, FKModel& model, VecField& field, VecField& filtered,
+    Composite::Bridge Composite::Bridges::* bridge, Views const& views, Views const& filteredViews)
+{
+    auto const filterLevel = [&](std::size_t const l) {
+        seenByParticles_(field, filtered, *hierarchy.getPatchLevel(static_cast<int>(l)), model);
+    };
+    if (composite_->bridges)
+        ((*composite_->bridges).*bridge).apply(views, filteredViews, filterLevel);
+    else
+        for (std::size_t l = 0; l < composite_->levels.size(); ++l)
+            filterLevel(l);
+    return filter_.active() ? filtered : field;
+}
+
+
+// of massE_, the work array of the solve
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::filterDepositOfAllLevels_(hierarchy_t const& hierarchy,
+                                                                FKModel& model)
+{
+    if (composite_->bridges)
+        composite_->bridges->E.transpose(composite_->work.J, [&](std::size_t const l) {
+            filterDeposit_(massE_, *hierarchy.getPatchLevel(static_cast<int>(l)), model);
+        });
+    else
+        forEachLevel_(hierarchy, [&](auto& level) { filterDeposit_(massE_, level, model); });
+}
+
+
+template<typename FKModel, typename AMR_Types>
+void SolverEcsim<FKModel, AMR_Types>::depositChargeOfAllLevels_(hierarchy_t const& hierarchy,
+                                                                FKModel& model, double const dt)
+{
+    forEachLevel_(hierarchy, [&](auto& level) { shift_.depositOnPatches(level, model, dt); });
+    if (composite_->bridges)
+        composite_->bridges->charge.transpose(composite_->charge, [&](std::size_t const l) {
+            shift_.filterCharge(*hierarchy.getPatchLevel(static_cast<int>(l)), model);
+        });
+    else
+        forEachLevel_(hierarchy, [&](auto& level) { shift_.filterCharge(level, model); });
+}
+
+
+template<typename FKModel, typename AMR_Types>
 void SolverEcsim<FKModel, AMR_Types>::fillB_(VecField& B, level_t& level, FKModel& model,
                                              Messenger& messenger, double const time)
 {
@@ -912,18 +1002,24 @@ void SolverEcsim<FKModel, AMR_Types>::advanceFieldsOfAllLevels_(hierarchy_t cons
         plasma
             = {[&] {
                    timed_(deposit, [&] {
+                       auto& seenB = seenOnAllLevels_(hierarchy, model, electromagHalf_.B,
+                                                      filtered_.B, &Composite::Bridges::B,
+                                                      composite_->half.B, composite_->filtered.B);
                        forEachLevel_(hierarchy, [&](auto& level) {
-                           depositOnPatches_(level, model, electromagHalf_.B, massE_, dt);
+                           depositOnPatches_(level, model, seenB, massE_, dt);
                        });
+                       filterDepositOfAllLevels_(hierarchy, model);
                    });
                },
                [&] {
+                   auto& seenE = seenOnAllLevels_(hierarchy, model, krylovE_, filtered_.E,
+                                                  &Composite::Bridges::E, composite_->work.E,
+                                                  composite_->filtered.E);
                    forEachLevel_(hierarchy, [&](auto& level) {
-                       auto& seenE = seenByParticles_(krylovE_, filtered_.E, level, model);
                        for (auto& patch : model.resourcesManager->enumerate(level, seenE, massE_))
                            massOf_(*patch).apply(seenE, massE_);
-                       filterDeposit_(massE_, level, model);
                    });
+                   filterDepositOfAllLevels_(hierarchy, model);
                }};
 
     timed_(solve, [&] { // with the deposits, also counted on their own
@@ -968,9 +1064,10 @@ void SolverEcsim<FKModel, AMR_Types>::advanceAllLevels_(hierarchy_t const& hiera
     timed_(push, [&] {
         auto& seen   = filter_.active() ? filtered_ : electromagHalf_;
         auto const c = std::sqrt(model.c2());
+        // filtered_.B is up to date since the last deposit
+        seenOnAllLevels_(hierarchy, model, electromagHalf_.E, filtered_.E, &Composite::Bridges::E,
+                         composite_->half.E, composite_->filtered.E);
         forEachLevel_(hierarchy, [&](auto& level) {
-            // filtered_.B is up to date since the last deposit
-            seenByParticles_(electromagHalf_.E, filtered_.E, level, model);
             forEachFKPopulation(
                 level, model, "SolverEcsim::push",
                 [&](auto const& patch, auto& pop) { push_(patch, pop, seen, c, dt); }, seen);
@@ -982,8 +1079,7 @@ void SolverEcsim<FKModel, AMR_Types>::advanceAllLevels_(hierarchy_t const& hiera
     timed_(shift, [&] {
         for (std::size_t pass = 0; pass < shift_.passes(); ++pass)
         {
-            forEachLevel_(hierarchy,
-                          [&](auto& level) { shift_.depositOnPatches(level, model, dt); });
+            depositChargeOfAllLevels_(hierarchy, model, dt);
             counters_.shiftIterations
                 += composite_->gauss(composite_->fields.E, model.c2(), shift_.iterations());
             forEachLevel_(hierarchy, [&](auto& level) {
@@ -1085,7 +1181,7 @@ void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKMo
     std::vector<double> gauss;        // rms: all nodes, then faces and corners of each border
     if (composite_)
     {
-        forEachLevel_(hierarchy, [&](auto& level) { shift_.depositOnPatches(level, model, dt); });
+        depositChargeOfAllLevels_(hierarchy, model, dt);
         for (auto residual : composite_->gauss.squaredResiduals(composite_->fields.E, c2))
         {
             std::array<double, 2> sums{residual.sum, residual.nodes};
@@ -1117,13 +1213,17 @@ void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKMo
 
     auto const& shift = shift_.counters();
     // the counts of CompositeStep start again when the levels change
-    std::size_t compositeExchanges = 0, gaussExchanges = 0, gaussReductions = 0;
+    std::size_t compositeExchanges = 0, gaussExchanges = 0, gaussReductions = 0,
+                bridgeExchanges = 0;
     if (composite_)
     {
         compositeExchanges
             = composite_->step.solveCount().schedules + composite_->step.stepCount().schedules;
         gaussExchanges  = composite_->gauss.count().schedules;
         gaussReductions = composite_->gauss.reductions();
+        if (auto const& bridges = composite_->bridges)
+            bridgeExchanges = bridges->E.count().schedules + bridges->B.count().schedules
+                              + bridges->charge.count().schedules;
     }
     std::cout << "ECSIM {\"steps\": " << counters_.steps
               << ", \"first_iterations\": " << counters_.firstIterations
@@ -1143,6 +1243,7 @@ void SolverEcsim<FKModel, AMR_Types>::report_(hierarchy_t const& hierarchy, FKMo
     {
         auto const precision = std::cout.precision(17);
         std::cout << ", \"solve_exchanges\": " << composite_->step.solveCount().schedules
+                  << ", \"bridge_exchanges\": " << bridgeExchanges
                   << ", \"electric_energy\": " << energies[0] / c2
                   << ", \"magnetic_energy\": " << energies[1] << ", \"kinetic_energy\": " << kinetic
                   << ", \"moment_exchanges\": " << composite_->completeMoments.count().schedules

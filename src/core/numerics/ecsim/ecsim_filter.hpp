@@ -65,6 +65,9 @@ public:
 
     bool active() const { return reach_ > 0; }
 
+    // w_0 to w_maxReach, in one direction, blend included
+    std::array<double, maxReach + 1> const& weights() const { return weights_; }
+
     // ghost layers of a field read by the particles through the filter
     int ghosts() const { return particleReach + static_cast<int>(reach_); }
 

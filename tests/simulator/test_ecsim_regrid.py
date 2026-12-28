@@ -15,6 +15,7 @@ Between regrids total energy is constant to the tolerance of the solve. In vacuu
 stay the same. Command line: dimension (1 if omitted), names of schedules (all if omitted).
 """
 
+import itertools
 import json
 import os
 import sys
@@ -76,7 +77,7 @@ def dumped_steps(name):
     return [*sorted(schedules[schedule])[1:], nbr_steps]
 
 
-def run(name, schedule, plasma=True, fields=None):
+def run(name, schedule, plasma=True, fields=None, filter_bridge=0):
     ph.global_vars.sim = None
     nbr_levels = 1 + max(len(boxes) for boxes in schedule.values())
     time_step = 2 * dl / 2 ** (nbr_levels - 1)
@@ -88,7 +89,11 @@ def run(name, schedule, plasma=True, fields=None):
         interp_order=1,
         model_options=["FullyKineticModel"],
         c_over_va=1.0,
-        ecsim={"tolerance": 1e-13, "report_every": 1},
+        ecsim={
+            "tolerance": 1e-13,
+            "report_every": 1,
+            "filter_bridge": filter_bridge,
+        },
         refinement_boxes={
             f"L{ilvl}": {f"B{i}": b for i, b in enumerate(boxes)}
             for ilvl, boxes in schedule[0].items()
@@ -179,13 +184,18 @@ class EcsimRegridTest(SimulatorTest):
         ph.global_vars.sim = None
 
     def test_plasma(self):
-        for name, schedule in schedules.items():
-            with self.subTest(schedule=name):
+        for (region, schedule), bridge in itertools.product(schedules.items(), [0, 2]):
+            with self.subTest(schedule=region, filter_bridge=bridge):
                 changes = sorted(schedule)[1:]
-                last = run(name, schedule)
+                name = f"{region}_{bridge}"
+                last = run(name, schedule, filter_bridge=bridge)
                 # before each change, the levels it finds
                 before = {
-                    step: run(f"{name}_{step}", without_change_at(schedule, step))
+                    step: run(
+                        f"{name}_{step}",
+                        without_change_at(schedule, step),
+                        filter_bridge=bridge,
+                    )
                     for step in changes
                 }
                 if last is None:

@@ -30,10 +30,10 @@ namespace PHARE::amr::fk
  *     transpose(G Qn) V (G Qn) psi = Vn (r - mean(r))
  *     d = Q [ (G Qn psi) / rho_e ]
  *
- * rho is what the particles of each patch deposited on the nodes it holds, times transpose(F) and
- * the volume of its cells. As F Q grad = grad F Qn for the fills Q of E and Qn, this is the charge
- * whose change the current of the particles puts in E: any other gather of the charge across a
- * border leaves a residual that grows there.
+ * rho is what the particles of each patch deposited on the nodes it holds, times transpose(F) (or
+ * FilterBridge) and the volume of its cells. As F Q grad = grad F Qn for the fills Q of E and Qn,
+ * this is the charge whose change the current of the particles puts in E: any other gather of the
+ * charge across a border leaves a residual that grows there.
  */
 template<std::size_t dim>
 class CompositeGauss
@@ -52,9 +52,10 @@ public:
     };
 
     CompositeGauss(CompositeLevels<dim> const& levels, std::array<double, dim> const& meshSize,
-                   Arrays arrays, Reduce reduce, std::function<double(double)> maxOverRanks)
+                   Arrays arrays, Reduce reduce, std::function<double(double)> maxOverRanks,
+                   FillWidths const widths = {})
         : arrays_{std::move(arrays)}
-        , nodeFill_{levels, Quantity::node}
+        , nodeFill_{levels, Quantity::node, widths}
         , electricFill_{levels, Quantity::electric}
         , nodes_{levels, Quantity::node, nodeFill_, arrays_.psi}
         , dot_{nodes_.weights(), std::move(reduce)}

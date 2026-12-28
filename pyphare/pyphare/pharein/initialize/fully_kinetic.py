@@ -28,6 +28,7 @@ def populateDict(sim):
             "shift_passes",
             "shift_iterations",
             "report_every",
+            "filter_bridge",
         ):
             dp.add_int(path + key, options[key])
 

@@ -301,6 +301,7 @@ def run_plasma(
     density=uniform(1.0),
     v_te=v_te,
     ppc=ppc,
+    filter_bridge=0,
 ):
     """flow: bulk velocity along B over v_te"""
     ph.global_vars.sim = None
@@ -315,7 +316,11 @@ def run_plasma(
         interp_order=1,
         model_options=["FullyKineticModel"],
         c_over_va=1.0,
-        ecsim={"tolerance": 1e-12, "report_every": steps},
+        ecsim={
+            "tolerance": 1e-12,
+            "report_every": steps,
+            "filter_bridge": filter_bridge,
+        },
         smallest_patch_size=8,
         largest_patch_size=16,
         diag_options={
@@ -458,15 +463,16 @@ class EcsimLevelsTest(SimulatorTest):
         alone = {
             flow: run_plasma(f"alone_{flow}", {}, flow, steps=1) for flow in [0, 1]
         }
-        for region, flow in itertools.product(regions, alone):
-            with self.subTest(region=region, flow=flow):
+        for region, flow, bridge in itertools.product(regions, alone, [0, 2]):
+            with self.subTest(region=region, flow=flow, filter_bridge=bridge):
                 boxes = regions[region]
-                refined = run_plasma(f"plasma_{region}_{flow}", boxes, flow)
+                name = f"plasma_{region}_{flow}_{bridge}"
+                refined = run_plasma(name, boxes, flow, filter_bridge=bridge)
                 if refined is None:
                     continue
                 self._check_loading(refined[0], alone[flow][0], len(boxes))
                 self._check_particles(refined)
-                self._check_energy(f"plasma_{region}_{flow}", refined)
+                self._check_energy(name, refined)
                 for plasma in refined:
                     self._check_moments(plasma)
                     self._check_finest_density(plasma)

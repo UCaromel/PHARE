@@ -1229,7 +1229,11 @@ class Simulation:
           damps waves of 8 cells and less more; "none", a plasma flowing through the grid is
           then heated by grid noise), ``filter_blend`` b (default 0.05): the filter F is
           replaced by (1 - b) F + b, because F alone is zero at 2 cells per wave and nothing
-          then restores the density there, ``tolerance`` of the solve, relative, which sets
+          then restores the density there, ``filter_bridge`` (default 0: none), in coarse cells:
+          the width over which, inside each level border, the particles go from the filtered field
+          of the coarser level to that of their own; without it a particle that changes level
+          changes its filtered charge, and the electron shift builds layers of density along the
+          borders, ``tolerance`` of the solve, relative, which sets
           the error on total energy (default 1e-8),
           ``first_tolerance`` of the solve that only gives B at the middle of the step, ``restart`` and ``max_iterations`` of
           GMRES, ``shift_passes`` (0: none) and ``shift_iterations`` of the electron shift that

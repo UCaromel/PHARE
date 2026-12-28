@@ -25,6 +25,7 @@ ecsim_defaults = {
     "rotation": "half_step",
     "filter": "two_pass",
     "filter_blend": 0.05,
+    "filter_bridge": 0,
     "tolerance": 1e-8,
     "first_tolerance": 1e-3,
     "restart": 60,
@@ -67,6 +68,7 @@ def check_ecsim_options(ecsim, model_options, interp_order):
         "shift_passes": 0,
         "shift_iterations": 1,
         "report_every": 0,
+        "filter_bridge": 0,
         "poison_ghosts": 0,
     }.items():
         value = options[key]
@@ -74,6 +76,8 @@ def check_ecsim_options(ecsim, model_options, interp_order):
             continue
         if isinstance(value, bool) or not isinstance(value, int) or value < least:
             raise ValueError(f"Error: ecsim {key} must be an integer >= {least}")
+    if options["filter_bridge"] > 0 and options["filter"] == "none":
+        raise ValueError("Error: ecsim filter_bridge needs a filter")
     if not isinstance(options["composite"], bool):
         raise ValueError("Error: ecsim composite must be True or False")
     return options

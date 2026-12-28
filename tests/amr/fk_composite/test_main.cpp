@@ -25,6 +25,7 @@
 #include "amr/fk/composite_operator.hpp"
 #include "amr/fk/composite_step.hpp"
 #include "amr/fk/composite_volumes.hpp"
+#include "amr/fk/filter_bridge.hpp"
 #include "amr/fk/new_level_fill.hpp"
 #include "amr/fk/particle_regrid.hpp"
 #include "amr/fk/particle_transfer.hpp"
@@ -403,6 +404,20 @@ public:
         return out;
     }
 
+    // the same through a FilterBridge
+    Fields bridged(Quantity const quantity, Fields& f, Filter const& filter, int const width) const
+    {
+        auto out = make(quantity, 0.);
+        FilterBridge<dim>{levels, quantity, filter.weights(), width,
+                          core::ConstArray<double, dim>(H)}
+            .apply(f.views, out.views, [&](std::size_t const l) {
+                for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                    filter.apply(gridLayout(l, i), f.fields[l][i].super(),
+                                 out.fields[l][i].super());
+            });
+        return out;
+    }
+
 
     CompositeLevels<dim> levels;
     int nbrCells;
@@ -765,6 +780,451 @@ TYPED_TEST(FKComposite, transposeIsTheTranspose)
                      / composite.nbrHolders(Quantity::node, l, c, s);
         });
         EXPECT_LT(std::abs(sumOverRanks(left) - sumOverRanks(right)) / sumOverRanks(scale), 1e-14);
+    });
+}
+
+
+// ---- filtered fields joined at the borders (FilterBridge) ----
+
+static std::array<double, 4> const filterWeights{0.95 / 2 + 0.05, 0.95 * 9 / 32, 0., -0.95 / 32};
+
+template<std::size_t dim>
+void forEachFilterNode(auto&& fn)
+{
+    forEachPoint(cube<dim>(-3, 3), [&](auto const& m) {
+        double weight = 1.;
+        for (std::size_t d = 0; d < dim; ++d)
+            weight *= filterWeights[std::abs(m[d])];
+        if (weight != 0.)
+            fn(m, weight);
+    });
+}
+
+// F on arrays of nodes, and its transpose
+template<std::size_t dim>
+void filterNodes(Composite<dim> const& composite, std::size_t const l, LevelViews<dim> const& in,
+                 LevelViews<dim> const& out)
+{
+    for (std::size_t i = 0; i < in.size(); ++i)
+        forEachPoint(grown(Centering<dim>{Quantity::node, 0}.samplesOf(composite.box(l, i)), 1),
+                     [&](auto const& s) {
+                         double sum = 0.;
+                         forEachFilterNode<dim>(
+                             [&](auto const& m, double const w) { sum += w * in[i][0](s + m); });
+                         out[i][0](s) = sum;
+                     });
+}
+
+template<std::size_t dim>
+void filterNodesTransposed(Composite<dim> const& composite, std::size_t const l,
+                           LevelViews<dim> const& f)
+{
+    for (std::size_t i = 0; i < f.size(); ++i)
+    {
+        auto const& view = f[i][0];
+        std::vector<double> values(view.box.size(), 0.);
+        View<dim> const out{values.data(), view.box};
+        forEachPoint(grown(Centering<dim>{Quantity::node, 0}.samplesOf(composite.box(l, i)), 1),
+                     [&](auto const& s) {
+                         forEachFilterNode<dim>(
+                             [&](auto const& m, double const w) { out(s + m) += w * view(s); });
+                     });
+        std::ranges::copy(values, view.data);
+    }
+}
+
+
+// a noisy node field phi, E = grad phi, and both as the particles read them
+template<std::size_t dim>
+struct ReadNoise
+{
+    using Filter = Composite<dim>::Filter;
+
+    // width 0: F alone
+    ReadNoise(Composite<dim>& composite, int const width)
+        : phi{composite.makeNodes(nan_)}
+        , readPhi{composite.makeNodes(0.)}
+        , E{composite.make(Quantity::electric, nan_)}
+        , readE{composite.make(Quantity::electric, 0.)}
+    {
+        FillWidths widths;
+        if (width > 0)
+            widths.strip = FilterBridge<dim>::strip(width);
+        composite.forEachUnknown(Quantity::node, [&](auto l, auto i, auto c, auto const& s) {
+            phi.views[l][i][c](s) = composite.noise(l, c, s);
+        });
+        CompositeFill<dim>{composite.levels, Quantity::node, widths}.fill(phi.views);
+        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
+            auto const& p = phi.views[l][i][0];
+            auto next     = s;
+            if (c < dim)
+                ++next[c];
+            E.views[l][i][c](s) = c < dim ? (p(next) - p(s)) / composite.cell(l) : p(s);
+        });
+        CompositeFill<dim>{composite.levels, Quantity::electric, widths}.fill(E.views);
+
+        Filter const filter{"two_pass", 0.05};
+        auto const onLevel = [&](std::size_t const l) {
+            filterNodes(composite, l, phi.views[l], readPhi.views[l]);
+        };
+        if (width > 0)
+        {
+            readE = composite.bridged(Quantity::electric, E, filter, width);
+            FilterBridge<dim>{composite.levels, Quantity::node, filter.weights(), width,
+                              core::ConstArray<double, dim>(H)}
+                .apply(phi.views, readPhi.views, onLevel);
+        }
+        else
+        {
+            readE = composite.filtered(Quantity::electric, E, filter);
+            for (std::size_t l = 0; l < composite.levels.size(); ++l)
+                onLevel(l);
+        }
+    }
+
+    Composite<dim>::Nodes phi, readPhi;
+    Composite<dim>::Fields E, readE;
+};
+
+
+// T grad = grad N: what the current puts in div E is what the charge says. One sample beyond the
+// cells of the particles is read too
+TYPED_TEST(FKComposite, bridgedGradientIsTheGradientOfTheBridge)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const&) {
+        for (int const width : {1, 2, 3})
+        {
+            ReadNoise<dim> const read{composite, width};
+            double worst = 0;
+            composite.forEachRead(
+                Quantity::electric, 1, [&](auto l, auto i, auto c, auto const& s) {
+                    auto const& p = read.readPhi.views[l][i][0];
+                    auto next     = s;
+                    if (c < dim)
+                        ++next[c];
+                    double const expected = c < dim ? (p(next) - p(s)) / composite.cell(l) : p(s);
+                    // a NaN must not pass
+                    auto const error = std::abs(read.readE.views[l][i][c](s) - expected) * H;
+                    worst = error <= worst ? worst : std::isfinite(error) ? error : 1e300;
+                });
+            EXPECT_LT(maxOverRanks(worst), 3e-14) << "width " << width;
+        }
+    });
+}
+
+
+// The charge of a particle is the same from both sides of a border, for any field: it reads the
+// same phi on level l - 1 as on level l, everywhere it can change level, that is from half a cell
+// of level l outside to half a cell of level l - 1 inside. Without the bridge it does not
+TYPED_TEST(FKComposite, aParticleOnABorderHasOneCharge)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        auto const& levels = composite.levels;
+        // {level of the border, position in cells of this level}
+        std::vector<std::pair<std::size_t, std::array<double, dim>>> places;
+        std::mt19937_64 gen(3); // the same on all ranks
+        std::uniform_real_distribution<double> uniform;
+        for (std::size_t l = 1; l < levels.size(); ++l)
+            for (auto const& patch : levels[l].patches)
+                for (int n = 0; n < 200; ++n)
+                {
+                    std::array<double, dim> x;
+                    for (std::size_t d = 0; d < dim; ++d)
+                        x[d] = patch.box.lower[d] - 0.5
+                               + uniform(gen) * (patch.box.upper[d] - patch.box.lower[d] + 2);
+                    double inside = 1e9;
+                    for (auto const& cells : levels.outside(l, grown(patch.box, 3)))
+                    {
+                        double gap = 0;
+                        for (std::size_t d = 0; d < dim; ++d)
+                            gap = std::max({gap, cells.lower[d] - x[d], x[d] - cells.upper[d] - 1});
+                        inside = std::min(inside, gap);
+                    }
+                    if (inside <= 1.)
+                        places.push_back({l, x});
+                }
+        if (levels.size() == 1)
+            return;
+        ASSERT_GT(places.size(), 10u);
+
+        // phi interpolated from the nodes of level l, on the first patch that holds the place, or
+        // is half a cell from it
+        auto const readOn = [&](auto const& views, std::size_t const l, std::array<double, dim> x) {
+            for (std::size_t p = 0; p < levels[l].patches.size(); ++p)
+                for (auto const& shift : levels[l].shifts)
+                {
+                    auto const& box = levels[l].patches[p].box;
+                    bool holds      = true;
+                    Point<dim> node;
+                    std::array<double, dim> away;
+                    for (std::size_t d = 0; d < dim; ++d)
+                    {
+                        double const at = x[d] - shift[d];
+                        holds   = holds and at >= box.lower[d] - 0.5 and at <= box.upper[d] + 1.5;
+                        node[d] = static_cast<int>(std::floor(at));
+                        away[d] = at - node[d];
+                    }
+                    if (!holds)
+                        continue;
+                    if (levels[l].patches[p].rank != levels.rank())
+                        return 0.;
+                    auto const i = std::ranges::find(levels[l].local, p) - levels[l].local.begin();
+                    double sum   = 0;
+                    forEachPoint(cube<dim>(0, 1), [&](auto const& corner) {
+                        double w = 1.;
+                        for (std::size_t d = 0; d < dim; ++d)
+                            w *= corner[d] ? away[d] : 1. - away[d];
+                        if (w != 0.)
+                            sum += w * views[l][i][0](node + corner);
+                    });
+                    return sum;
+                }
+            return nan_;
+        };
+
+        for (int const width : {0, 1, 2, 3})
+        {
+            ReadNoise<dim> const read{composite, width};
+            std::vector<double> jumps(levels.size(), 0.);
+            for (auto const& [l, x] : places)
+            {
+                auto coarse = x;
+                for (auto& v : coarse)
+                    v /= 2;
+                auto const jump
+                    = std::abs(sumOverRanks(readOn(read.readPhi.views, l, x))
+                               - sumOverRanks(readOn(read.readPhi.views, l - 1, coarse)));
+                ASSERT_TRUE(std::isfinite(jump));
+                jumps[l] = std::max(jumps[l], jump);
+            }
+            for (std::size_t l = 1; l < levels.size(); ++l)
+                if (width > 0)
+                {
+                    EXPECT_LT(jumps[l], 1e-14) << "level " << l << " width " << width;
+                }
+                else
+                {
+                    EXPECT_GT(jumps[l], 0.05) << "level " << l;
+                }
+            if (mpi::rank() == 0 and width == 0)
+                std::cout << "JUMP " << dim << "D " << name << " without bridge: " << jumps[1]
+                          << "\n";
+        }
+    });
+}
+
+
+// a line of charges along the middle of a face of "one box", given by the coarse level minus by the
+// fine one, through the filter: sum over the unknown nodes of the absolute values, per unit charge.
+// 0.83 without the bridge, as in the sandbox (shift_filter/static.py)
+TEST(FKCompositeBridge, chargeJumpOnAFace)
+{
+    auto const all    = layouts<2>();
+    auto const layout = std::ranges::find(all, "one box", &Layout<2>::name);
+    ASSERT_NE(layout, all.end());
+    Composite<2> composite{*layout};
+    auto const& levels   = composite.levels;
+    int const nbrCharges = 64;
+    for (int const width : {0, 2})
+    {
+        auto charge = composite.makeNodes(0.);
+        for (int n = 0; n < nbrCharges; ++n)
+        {
+            double const x = 12 + (n + 0.5) / 8, y = 10; // in coarse cells
+            for (std::size_t l = 0; l < 2; ++l)
+            {
+                Point<2> const cell{static_cast<int>(x * (1 << l)), static_cast<int>(y) << l};
+                Point<2> const next{cell[0] + 1, cell[1]};
+                double const away    = x * (1 << l) - cell[0];
+                double const density = (l == 0 ? 1. : -1.) / cellVolume<2>(l) / nbrCharges;
+                for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                    if (core::isIn(cell, composite.box(l, i)))
+                    {
+                        charge.views[l][i][0](cell) += density * (1. - away);
+                        charge.views[l][i][0](next) += density * away;
+                    }
+            }
+        }
+
+        auto const onLevel
+            = [&](std::size_t const l) { filterNodesTransposed(composite, l, charge.views[l]); };
+        FillWidths widths;
+        if (width > 0)
+        {
+            widths.strip = FilterBridge<2>::strip(width);
+            FilterBridge<2>{levels, Quantity::node, filterWeights, width,
+                            core::ConstArray<double, 2>(H)}
+                .transpose(charge.views, onLevel);
+        }
+        else
+            for (std::size_t l = 0; l < 2; ++l)
+                onLevel(l);
+        timesCellVolumes(charge.views, 1.);
+        CompositeFill<2>{levels, Quantity::node, widths}.transpose(charge.views);
+
+        double jump = 0;
+        composite.forEachUnknown(Quantity::node, [&](auto l, auto i, auto c, auto const& s) {
+            jump += std::abs(charge.views[l][i][c](s))
+                    / composite.nbrHolders(Quantity::node, l, c, s);
+        });
+        EXPECT_NEAR(sumOverRanks(jump), width > 0 ? 0. : 0.83, width > 0 ? 1e-14 : 0.005);
+    }
+}
+
+
+TYPED_TEST(FKComposite, bridgeGivesBackConstantsAndLinearNodes)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const& name) {
+        int const width = 2;
+        FillWidths widths;
+        widths.strip = FilterBridge<dim>::strip(width);
+        typename Composite<dim>::Filter const filter{"two_pass", 0.05};
+        auto const linear = [&](auto const& centering, auto l, auto const& s) {
+            double value = 0.3;
+            for (std::size_t d = 0; d < dim; ++d)
+                value += (1. - 1.7 * d) * composite.position(centering, l, s, d);
+            return value;
+        };
+        for (auto const quantity : {Quantity::electric, Quantity::magnetic})
+            for (bool const isLinear : {false, true})
+            {
+                auto f = composite.make(quantity, nan_);
+                composite.forEachUnknown(quantity, [&](auto l, auto i, auto c, auto const& s) {
+                    f.views[l][i][c](s) = isLinear ? linear(Centering<dim>{quantity, c}, l, s) : 1.;
+                });
+                CompositeFill<dim>{composite.levels, quantity, widths}.fill(f.views);
+                auto const read = composite.bridged(quantity, f, filter, width);
+                double worst    = 0;
+                composite.forEachRead(quantity, 0, [&](auto l, auto i, auto c, auto const& s) {
+                    Centering<dim> const centering{quantity, c};
+                    if (isLinear and !composite.inDomain(centering, l, s))
+                        return;
+                    auto const error = std::abs(read.views[l][i][c](s)
+                                                - (isLinear ? linear(centering, l, s) : 1.));
+                    worst = error <= worst ? worst : std::isfinite(error) ? error : 1e300;
+                });
+                worst = maxOverRanks(worst);
+                if (!isLinear or quantity == Quantity::magnetic)
+                {
+                    EXPECT_LT(worst, 1e-13);
+                }
+                else if (mpi::rank() == 0)
+                    std::cout << dim << "D " << name << ": linear E through the bridge, error "
+                              << worst << " coarse cells\n";
+            }
+
+        auto phi = composite.makeNodes(nan_), read = composite.makeNodes(0.);
+        Centering<dim> const node{Quantity::node, 0};
+        composite.forEachUnknown(Quantity::node, [&](auto l, auto i, auto c, auto const& s) {
+            phi.views[l][i][c](s) = linear(node, l, s);
+        });
+        CompositeFill<dim>{composite.levels, Quantity::node, widths}.fill(phi.views);
+        FilterBridge<dim>{composite.levels, Quantity::node, filterWeights, width,
+                          core::ConstArray<double, dim>(H)}
+            .apply(phi.views, read.views, [&](std::size_t const l) {
+                filterNodes(composite, l, phi.views[l], read.views[l]);
+            });
+        double worst = 0;
+        composite.forEachRead(Quantity::node, 0, [&](auto l, auto i, auto c, auto const& s) {
+            if (composite.inDomain(node, l, s))
+                worst = std::max(worst, std::abs(read.views[l][i][c](s) - linear(node, l, s)));
+        });
+        EXPECT_LT(maxOverRanks(worst), 1e-13);
+    });
+}
+
+
+// densities x that the particles of each patch give, x unrelated from one patch to another:
+// x . (T Q y) over the cells = (transpose(Q) transpose(T) x) . y. Must fail: F alone on the way
+// back
+TYPED_TEST(FKComposite, bridgeTransposeIsTheTranspose)
+{
+    static constexpr auto dim = TestFixture::dim;
+    this->onEachLayout([&](auto& composite, auto const&) {
+        int const width = 2;
+        FillWidths widths;
+        widths.strip       = FilterBridge<dim>::strip(width);
+        auto const& levels = composite.levels;
+        typename Composite<dim>::Filter const filter{"two_pass", 0.05};
+
+        // {mismatch, copies of an unknown that differ}
+        auto const mismatch = [&](Quantity const quantity, bool const isBridgedBack) {
+            CompositeFill<dim> fill{levels, quantity, widths};
+            FilterBridge<dim> bridge{levels, quantity, filter.weights(), width,
+                                     core::ConstArray<double, dim>(H)};
+            bool const isE = quantity == Quantity::electric;
+            auto yE        = composite.make(Quantity::electric, nan_),
+                 xE        = composite.make(Quantity::electric, 0.);
+            auto readE     = composite.make(Quantity::electric, 0.);
+            auto yN = composite.makeNodes(nan_), xN = composite.makeNodes(0.);
+            auto readN       = composite.makeNodes(0.);
+            auto const& y    = isE ? yE.views : yN.views;
+            auto const& x    = isE ? xE.views : xN.views;
+            auto const& read = isE ? readE.views : readN.views;
+
+            composite.forEachUnknown(quantity, [&](auto l, auto i, auto c, auto const& s) {
+                y[l][i][c](s) = composite.noise(l, c, s);
+            });
+            fill.fill(y);
+            bridge.apply(y, read, [&](std::size_t const l) {
+                if (!isE)
+                    return filterNodes(composite, l, y[l], read[l]);
+                for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                    filter.apply(composite.gridLayout(l, i), yE.fields[l][i].super(),
+                                 readE.fields[l][i].super());
+            });
+
+            std::mt19937_64 gen(11 + mpi::rank());
+            std::normal_distribution<double> normal;
+            double left = 0, right = 0, scale = 0;
+            composite.forEachRead(quantity, 1, [&](auto l, auto i, auto c, auto const& s) {
+                double const value = normal(gen);
+                x[l][i][c](s)      = value;
+                double const part  = cellVolume<dim>(l) * value * read[l][i][c](s);
+                left += part;
+                scale += std::abs(part);
+            });
+            auto const onLevel = [&](std::size_t const l) {
+                if (!isE)
+                    return filterNodesTransposed(composite, l, x[l]);
+                for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                    filter.transpose(composite.gridLayout(l, i), xE.fields[l][i].super());
+            };
+            if (isBridgedBack)
+                bridge.transpose(x, onLevel);
+            else
+                for (std::size_t l = 0; l < levels.size(); ++l)
+                    onLevel(l);
+            timesCellVolumes(x, 1.);
+            fill.transpose(x);
+
+            std::map<std::pair<std::pair<std::size_t, std::size_t>, std::array<int, dim>>, double>
+                values;
+            std::size_t different = 0;
+            composite.forEachUnknown(quantity, [&](auto l, auto i, auto c, auto const& s) {
+                auto const value = x[l][i][c](s);
+                right += value * composite.noise(l, c, s) / composite.nbrHolders(quantity, l, c, s);
+                std::array<int, dim> at;
+                for (std::size_t d = 0; d < dim; ++d)
+                    at[d] = s[d] % (composite.nbrCells << l);
+                different
+                    += values.emplace(std::pair{std::pair{l, c}, at}, value).first->second != value;
+            });
+            EXPECT_EQ(different, 0u);
+            return std::abs(sumOverRanks(left) - sumOverRanks(right)) / sumOverRanks(scale);
+        };
+
+        for (auto const quantity : {Quantity::electric, Quantity::node})
+        {
+            EXPECT_LT(mismatch(quantity, true), 1e-14);
+            if (levels.size() > 1)
+            {
+                EXPECT_GT(mismatch(quantity, false), 1e-7);
+            }
+        }
     });
 }
 
@@ -1314,6 +1774,15 @@ TEST(FKCompositeLevels, refusesWhatItCannotDo)
     std::vector<Patch> const fine{{{{20}, {43}}, 0}};
     EXPECT_NO_THROW((Levels{{coarse, fine, {{{{48}, {79}}, 0}}}, {32}, 0}));
     EXPECT_THROW((Levels{{coarse, fine, {{{{46}, {79}}, 0}}}, {32}, 0}), std::runtime_error);
+
+    Levels const levels{{coarse, fine}, {32}, mpi::rank()};
+    auto const bridge = [&](int const width, int const ghosts) {
+        FilterBridge<1>{levels, Quantity::node, {1., 0., 0., 0.}, width, {H}, ghosts};
+    };
+    EXPECT_NO_THROW(bridge(2, 4));
+    EXPECT_THROW(bridge(0, 4), std::runtime_error);
+    EXPECT_THROW(bridge(2, 2), std::runtime_error);
+    EXPECT_THROW(bridge(25, 4), std::runtime_error); // wider than the domain
 }
 
 
@@ -1399,10 +1868,20 @@ TEST(FKCompositeCost, ofOneOperatorApplication)
         auto const messages = sumOverRanks(fill.count().messages);
         auto const values   = sumOverRanks(fill.count().values);
         EXPECT_EQ(fill.count().schedules, 2 * boxes.size() + 4 * (boxes.size() - 1));
+
+        FilterBridge<2> bridge{composite.levels, Quantity::electric, filterWeights, 2,
+                               core::ConstArray<double, 2>(H)};
+        auto read = composite.make(Quantity::electric, 0.);
+        bridge.apply(E.views, read.views, [](auto) {});
+        bridge.transpose(read.views, [](auto) {});
+        EXPECT_EQ(bridge.count().schedules, 2 * (boxes.size() - 1));
+        auto const bridgeValues = sumOverRanks(bridge.count().values);
         if (mpi::rank() == 0)
             std::cout << "COST levels " << boxes.size() << " patches " << patches << " schedules "
                       << fill.count().schedules << " messages " << messages << " values " << values
-                      << " per patch " << values / patches << "\n";
+                      << " per patch " << values / patches << ", bridge: schedules "
+                      << bridge.count().schedules << " values per patch " << bridgeValues / patches
+                      << "\n";
     }
 }
 
@@ -1894,13 +2373,17 @@ TYPED_TEST(FKComposite, particlesCrossBordersOnTheExactOrbit)
                                  B.views[l][i][c](s) = B0[c];
                          });
         });
-        CompositeFill<dim>{levels, Quantity::electric}.fill(E.views);
-        CompositeFill<dim>{levels, Quantity::magnetic}.fill(B.views);
-        auto FE = composite.filtered(Quantity::electric, E, filter);
-        auto FB = composite.filtered(Quantity::magnetic, B, filter);
+        FillWidths const widths{.strip = FilterBridge<dim>::strip(2)};
+        CompositeFill<dim>{levels, Quantity::electric, widths}.fill(E.views);
+        CompositeFill<dim>{levels, Quantity::magnetic, widths}.fill(B.views);
 
-        for (double const cellsPerStep : {0.1, 0.9})
+        for (auto const& [cellsPerStep, isBridged] :
+             {std::pair{0.1, false}, std::pair{0.9, false}, std::pair{0.9, true}})
         {
+            auto FE                = isBridged ? composite.bridged(Quantity::electric, E, filter, 2)
+                                               : composite.filtered(Quantity::electric, E, filter);
+            auto FB                = isBridged ? composite.bridged(Quantity::magnetic, B, filter, 2)
+                                               : composite.filtered(Quantity::magnetic, B, filter);
             int const nbrParticles = dim == 3 ? 400 : 600, nbrSteps = 100;
             auto const finest = composite.cell(levels.size() - 1);
             std::vector<Orbit<dim>> references;
@@ -2423,30 +2906,64 @@ TEST(FKCompositeDump, writesTheFills)
 
         // the other code has one array per level: each sample is given by one patch only
         CompositeFill<2> fill{composite.levels, Quantity::electric};
+        auto const& levels     = composite.levels;
+        auto constexpr E       = Quantity::electric;
+        auto const depositOnce = [&](auto& file, int const reach) {
+            auto J = composite.make(Quantity::electric, 0.);
+            for (std::size_t l = 0; l < levels.size(); ++l)
+                for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                    for (std::size_t c = 0; c < 3; ++c)
+                    {
+                        auto const p = levels[l].local[i];
+                        auto mine    = composite.readBy(E, l, p, c, reach);
+                        for (std::size_t q = 0; q <= p; ++q)
+                            for (auto const& shift : levels[l].shifts)
+                                if (q < p or shift[0] > 0 or (shift[0] == 0 and shift[1] > 0))
+                                    for (auto const& other : composite.readBy(E, l, q, c, reach))
+                                        mine = without(mine, core::shift(other, shift));
+                        for (auto const& samples : mine)
+                            forEachPoint(samples, [&](auto const& s) {
+                                J.views[l][i][c](s) = composite.noise(l, c, s);
+                                write(file, E, l, c, s, J.views[l][i][c](s));
+                            });
+                    }
+            return J;
+        };
         auto deposit = open("J_deposited"), summed = open("J_summed");
-        auto J             = composite.make(Quantity::electric, 0.);
-        auto const& levels = composite.levels;
-        auto constexpr E   = Quantity::electric;
-        for (std::size_t l = 0; l < levels.size(); ++l)
-            for (std::size_t i = 0; i < levels[l].local.size(); ++i)
-                for (std::size_t c = 0; c < 3; ++c)
-                {
-                    auto const p = levels[l].local[i];
-                    auto mine    = composite.readBy(E, l, p, c, 4);
-                    for (std::size_t q = 0; q <= p; ++q)
-                        for (auto const& shift : levels[l].shifts)
-                            if (q < p or shift[0] > 0 or (shift[0] == 0 and shift[1] > 0))
-                                for (auto const& other : composite.readBy(E, l, q, c, 4))
-                                    mine = without(mine, core::shift(other, shift));
-                    for (auto const& samples : mine)
-                        forEachPoint(samples, [&](auto const& s) {
-                            J.views[l][i][c](s) = composite.noise(l, c, s);
-                            write(deposit, E, l, c, s, J.views[l][i][c](s));
-                        });
-                }
+        auto J = depositOnce(deposit, 4);
         fill.transpose(J.views);
-        composite.forEachUnknown(Quantity::electric, [&](auto l, auto i, auto c, auto const& s) {
-            write(summed, Quantity::electric, l, c, s, J.views[l][i][c](s));
+        composite.forEachUnknown(E, [&](auto l, auto i, auto c, auto const& s) {
+            write(summed, E, l, c, s, J.views[l][i][c](s));
+        });
+
+        // what particles read and give through the bridge
+        int const width = 2;
+        FillWidths const widths{.strip = FilterBridge<2>::strip(width)};
+        Composite<2>::Filter const filter{"two_pass", 0.05};
+        for (auto const quantity : {Quantity::electric, Quantity::magnetic})
+        {
+            auto f = composite.make(quantity, nan_);
+            composite.forEachUnknown(quantity, [&](auto l, auto i, auto c, auto const& s) {
+                f.views[l][i][c](s) = composite.noise(l, c, s);
+            });
+            CompositeFill<2>{levels, quantity, widths}.fill(f.views);
+            auto const read = composite.bridged(quantity, f, filter, width);
+            auto file       = open(quantity == E ? "E_read" : "B_read");
+            composite.forEachRead(quantity, 1, [&](auto l, auto i, auto c, auto const& s) {
+                write(file, quantity, l, c, s, read.views[l][i][c](s));
+            });
+        }
+        auto given = open("J_given"), back = open("J_back");
+        auto density = depositOnce(given, 1);
+        FilterBridge<2>{levels, E, filter.weights(), width, core::ConstArray<double, 2>(H)}
+            .transpose(density.views, [&](std::size_t const l) {
+                for (std::size_t i = 0; i < levels[l].local.size(); ++i)
+                    filter.transpose(composite.gridLayout(l, i), density.fields[l][i].super());
+            });
+        timesCellVolumes(density.views, 1.);
+        CompositeFill<2>{levels, E, widths}.transpose(density.views);
+        composite.forEachUnknown(E, [&](auto l, auto i, auto c, auto const& s) {
+            write(back, E, l, c, s, density.views[l][i][c](s));
         });
     }
 }

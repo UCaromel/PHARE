@@ -75,10 +75,10 @@ public:
 
     /** meshSize: of level 0. volumeOf: tests only, see magneticVolume */
     CompositeOperator(CompositeLevels<dim> const& levels, std::array<double, dim> const& meshSize,
-                      Work work, auto&& volumeOf)
+                      Work work, auto&& volumeOf, FillWidths const widths = {})
         : levels_{levels}
         , work_{std::move(work)}
-        , fill_{levels, Quantity::electric}
+        , fill_{levels, Quantity::electric, widths}
         , unknowns_{levels, Quantity::electric, fill_, work_.J}
     {
         for (std::size_t l = 0; l < levels.size(); ++l)
@@ -91,8 +91,8 @@ public:
     }
 
     CompositeOperator(CompositeLevels<dim> const& levels, std::array<double, dim> const& meshSize,
-                      Work work)
-        : CompositeOperator{levels, meshSize, std::move(work), magneticVolume<dim>}
+                      Work work, FillWidths const widths = {})
+        : CompositeOperator{levels, meshSize, std::move(work), magneticVolume<dim>, widths}
     {
     }
 

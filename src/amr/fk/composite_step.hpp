@@ -71,13 +71,15 @@ public:
     };
 
 
-    /** half: E' and the B at half step, as the particles read them, before F. */
-    CompositeStep(CompositeLevels<dim> const& levels, Operator op, Fields half, Reduce reduce)
+    /** half: E' and the B at half step, as the particles read them, before F. widths: of the fill
+     * of B, for them */
+    CompositeStep(CompositeLevels<dim> const& levels, Operator op, Fields half, Reduce reduce,
+                  FillWidths const widths = {})
         : levels_{levels}
         , operator_{std::move(op)}
         , half_{std::move(half)}
         , dot_{operator_.weights(), std::move(reduce)}
-        , particlesB_{levels, Quantity::magnetic}
+        , particlesB_{levels, Quantity::magnetic, widths}
         , allE_{levels, Quantity::electric, {.strip = FillWidths::everywhere}}
         , allB_{levels,
                 Quantity::magnetic,
