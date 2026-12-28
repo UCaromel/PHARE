@@ -28,6 +28,7 @@
 #include "amr/messengers/composite_refine_patch_strategy.hpp"
 #include "amr/messengers/refinement_config.hpp"
 #include "amr/messengers/refiner_pool.hpp"
+#include "amr/messengers/cells_read_in_recursions.hpp"
 #include "amr/physical_models/both_models.hpp"
 #include "amr/resources_manager/amr_utils.hpp"
 #include "amr/samrai.hpp"
@@ -262,15 +263,22 @@ namespace amr
      *   time like E.
      * Same-level communications are those of two hybrid levels.
      *
-     * The fills of the finer hybrid levels, between two hybrid levels, read below the first
-     * hybrid level where it does not cover them (SAMRAI's recursive coarse interpolation). The
-     * last MHD level therefore holds, under the names a hybrid level holds them, what those fills
-     * read: the mirror B (the MHD B, same staggering), E, charge density and charge flux, at the
-     * end of its step as those of the hybrid model, at its start as the substep start copies
-     * (HybridSubstepStartNames), and empty particle arrays of each population. The level ghost
-     * particles of the second hybrid level are made, in the cells the first hybrid level does not
-     * cover, by the same spawn from the MHD state refined there (the level ghost particle source,
-     * levelGhostParticleSource()).
+     * Where a level does not cover what the fills of the next finer one read, SAMRAI refines a
+     * temporary level from the next coarser level, down to level 0 if needed (recursive coarse
+     * interpolation). The fills of the finer hybrid levels, between two hybrid levels, thus read
+     * the MHD levels too. The last MHD level therefore holds, under the names a hybrid level holds
+     * them, what those fills read: the mirror B (the MHD B, same staggering), E, charge density and
+     * charge flux, at the end of its step as those of the hybrid model, at its start as the substep
+     * start copies (HybridSubstepStartNames), and empty particle arrays of each population. The
+     * level ghost particles of the second hybrid level are made, in the cells the first hybrid
+     * level does not cover, by the same spawn from the MHD state refined there (the level ghost
+     * particle source, levelGhostParticleSource()).
+     *
+     * The coarser MHD levels hold the same mirror, at the start and at the end of their own step,
+     * on the patches a fill of the hybrid levels reads (CellsReadInRecursions), if any
+     * (computeCoarserMirrors_). A temporary MHD level holds no ions. The fills that take the MHD
+     * state at one time only, for a new level, read it as those between two MHD levels do: at the
+     * end of the step of the level it is on.
      *
      * Back from the first hybrid level to the last MHD level, at the end of each step of the MHD
      * level (see the integrator's standardLevelSynchronization), as between two MHD levels: the
@@ -395,6 +403,7 @@ namespace amr
                 mhdModel.gamma_, mhdModel.te_,
                 [&electrons](double const ne) { return electrons.pressureAt(ne); },
                 spawnPopulations_(hybridModel.state.ions));
+            spawn_->makesParticlesOn(firstLevel_);
             particleSource_ = std::make_shared<RecursionFrameSpawn>(*this);
 
             hybRM_->registerResources(substepStartB_);
@@ -427,7 +436,7 @@ namespace amr
 
 
         // the shadow is allocated on the first hybrid level only, the one this messenger is for.
-        // The mirror is allocated on the last MHD level when first computed (computeMirror_).
+        // The mirror is allocated on the MHD levels when first computed (computeMirror_).
         void allocate(patch_t& patch, double const allocateTime) const override
         {
             hybRM_->allocate(substepStartB_, patch, allocateTime);
@@ -507,7 +516,8 @@ namespace amr
                 return {};
 
             return [zones = mhdOnlyZones_(hierarchy, levelNumber)](auto const& box) {
-                return zones.closeFace(box).has_value() or zones.closeToBody(box);
+                return zones.closeFace(box).has_value() or zones.closeToBody(box)
+                       or zones.readBelow({coarsen(phare_box_from<dimension>(box))}).has_value();
             };
         }
 
@@ -526,6 +536,7 @@ namespace amr
             if (!builtOnCurrentLevels_(interLevelBuiltOn_, hierarchy, 0, levelNumber))
             {
                 auto const level = hierarchy->getPatchLevel(levelNumber);
+                throwIfReadsMHDOnlyZones_(*hierarchy, levelNumber);
                 removeInterLevelSchedules_(levelNumber);
                 shadowGhostRefiners_.registerLevel(hierarchy, level);
                 elecGhostsRefiners_.registerLevel(hierarchy, level);
@@ -545,8 +556,10 @@ namespace amr
             sameLevelBuiltOn_.reset();
             interLevelBuiltOn_.reset();
 
-            // from the MHD level
+            // from the MHD levels
             removeInterLevelSchedules_(levelNumber);
+            coarserMirrorPatches_.clear();
+            coarserMirrorsOf_.reset();
 
             // same level, what buildSameLevelSchedules_ made
             levelGhostOwnership_.clear();
@@ -610,6 +623,7 @@ namespace amr
             copyShadowB_(level, hybridModel.state.electromag.B, /*onlyNaN=*/false);
 
             computeMirrorNow_(*mhdLevel_(*hierarchy), initDataTime);
+            computeCoarserMirrors_(hierarchy, /*always=*/true);
             electricInitRefiners_.fillTransient(hierarchy, levelPh, initDataTime);
 
             spawnLevelGhosts_(hierarchy, level, hybridModel, SpawnSet::levelGhostOld, initDataTime,
@@ -659,6 +673,8 @@ namespace amr
             copyShadowB_(*level, B, /*onlyNaN=*/false);
 
             computeMirrorNow_(*mhdLevel_(*hierarchy), initDataTime);
+            computeCoarserMirrors_(hierarchy, /*always=*/true);
+            copyElectricToStart_(*oldLevel, hybridModel.state.electromag.E, initDataTime);
             electricInitRefiners_.regrid(hierarchy, levelNumber, oldLevel, initDataTime);
 
             spawnLevelGhosts_(hierarchy, *level, hybridModel, SpawnSet::levelGhostOld, initDataTime,
@@ -833,6 +849,7 @@ namespace amr
             auto& mhdLevel = *mhdLevel_(levelHierarchy_(level));
             computeMirror_(mhdLevel, rhoOld_, rhoVOld_, B1Old_, mirrorAtStart_(), prevCoarserTime);
             computeMirror_(mhdLevel, rho_, rhoV_, B1_, mirrorAtEnd_(), newCoarserTime);
+            computeCoarserMirrors_(hierarchy_, /*always=*/false);
 
             beforePushCoarseTime_ = prevCoarserTime;
             afterPushCoarseTime_  = newCoarserTime;
@@ -904,7 +921,8 @@ namespace amr
          * state are refilled, the mirror at the end of the step is computed again from the new
          * state, the old level ghost particles of the next step are made again from it, and with
          * them the moments of the hybrid level are deposited again where these particles reach, and
-         * the level ghosts of its B, E and total ion charge density and flux filled again.
+         * the level ghosts of its B, E and total ion charge density and flux filled again. The
+         * coarser MHD levels do not change here, nor do their mirrors.
          */
         void synchronize(level_t& level) final
         {
@@ -1157,11 +1175,21 @@ namespace amr
                 int cells; //!< of the last MHD level, between it and the box
             };
 
+            //! cells of an MHD level below the last one that a fill reads in these zones
+            struct ReadBelow
+            {
+                int level;
+                //! the face, with whether it is the upper one, or none for the body
+                std::optional<std::pair<std::size_t, bool>> face;
+            };
+
             MHDOnlyZones(SAMRAI::hier::PatchHierarchy const& hierarchy, int const levelNumber,
-                         int const cellsAsked, Body const* const body)
-                : cellsAsked_{cellsAsked}
+                         HybridFillReach const& reach, Body const* const body)
+                : cellsAsked_{reach.cells()}
                 , ratioToCoarser_{hierarchy.getRatioToCoarserLevel(levelNumber)}
                 , body_{body}
+                , cellsRead_{std::make_shared<CellsReadInRecursions<dimension>>(
+                      hierarchy, levelNumber - 1, reach)}
             {
                 auto const ratio = hierarchy.getPatchLevel(levelNumber - 1)->getRatioToLevelZero()
                                    * ratioToCoarser_;
@@ -1173,6 +1201,13 @@ namespace amr
                 {
                     origin_[d]   = grid.getXLower()[d];
                     meshSize_[d] = grid.getDx()[d] / ratio(static_cast<int>(d));
+                }
+                for (int ln = 0; ln < levelNumber; ++ln)
+                {
+                    auto const toLevelZero = hierarchy.getPatchLevel(ln)->getRatioToLevelZero();
+                    auto& meshSize         = mhdMeshSizes_.emplace_back();
+                    for (std::size_t d = 0; d < dimension; ++d)
+                        meshSize[d] = grid.getDx()[d] / toLevelZero(static_cast<int>(d));
                 }
             }
 
@@ -1192,31 +1227,58 @@ namespace amr
 
             bool closeToBody(SAMRAI::hier::Box const& box) const
             {
+                auto around = box;
+                around.grow(ratioToCoarser_ * cellsAsked_);
+                return touchesBody_(phare_box_from<dimension>(around), meshSize_);
+            }
+
+            /**
+             * @brief The first cells of the MHD levels below the last one that the fills around
+             * `hybridBoxes` read in these zones, where the last MHD level does not cover what they
+             * read. The boxes are those of the first hybrid level, in cells of the last MHD level.
+             */
+            std::optional<ReadBelow>
+            readBelow(std::vector<core::Box<int, dimension>> const& hybridBoxes) const
+            {
+                for (auto const& [level, box] : (*cellsRead_)(hybridBoxes, /*extension=*/0))
+                {
+                    if (auto const face = cellsRead_->faceCrossed(level, box))
+                        return ReadBelow{level, face};
+                    for (auto const& image : cellsRead_->images(level, box))
+                        if (touchesBody_(image, mhdMeshSizes_[level]))
+                            return ReadBelow{level, std::nullopt};
+                }
+                return std::nullopt;
+            }
+
+        private:
+            bool touchesBody_(core::Box<int, dimension> const& box,
+                              point_type const& meshSize) const
+            {
                 if (!body_)
                     return false;
                 point_type lower, upper;
                 for (std::size_t i = 0; i < dimension; ++i)
                 {
-                    auto const d     = static_cast<int>(i);
-                    int const margin = cellsAsked_ * ratioToCoarser_(d);
-                    lower[i]         = origin_[i] + meshSize_[i] * (box.lower(d) - margin);
-                    upper[i]         = origin_[i] + meshSize_[i] * (box.upper(d) + 1 + margin);
+                    lower[i] = origin_[i] + meshSize[i] * box.lower[i];
+                    upper[i] = origin_[i] + meshSize[i] * (box.upper[i] + 1);
                 }
                 return body_->signedDistanceToBox(lower, upper) <= 0.;
             }
 
-        private:
             int cellsAsked_;
             SAMRAI::hier::IntVector ratioToCoarser_;
             Body const* body_;
             core::Box<int, dimension> domain_;
             point_type origin_, meshSize_;
+            std::vector<point_type> mhdMeshSizes_; //!< per MHD level
+            std::shared_ptr<CellsReadInRecursions<dimension> const> cellsRead_;
         };
 
         MHDOnlyZones mhdOnlyZones_(SAMRAI::hier::PatchHierarchy const& hierarchy,
                                    int const levelNumber) const
         {
-            return {hierarchy, levelNumber, cellsFromPhysicalFaces_(hierarchy),
+            return {hierarchy, levelNumber, hybridFillReach_(hierarchy),
                     mhdInnerBoundary_ ? &mhdInnerBoundary_->getGeometry() : nullptr};
         }
 
@@ -1255,6 +1317,39 @@ namespace amr
                         + ", which only the MHD levels can touch: the " + asked + " cells of level "
                         + mhdNumber + " around it must be out of the body");
             }
+            throwIfReadsMHDOnlyZones_(hierarchy, levelNumber);
+        }
+
+        /**
+         * @brief Throws if a fill of the hybrid levels reads, on an MHD level below the last one,
+         * cells in the MHDOnlyZones: the last MHD level does not cover what is read there. Checked
+         * when the first hybrid level is made and when a level below it is replaced.
+         */
+        void throwIfReadsMHDOnlyZones_(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                       int const levelNumber) const
+        {
+            if (levelNumber < 2)
+                return;
+            auto const zones = mhdOnlyZones_(hierarchy, levelNumber);
+            auto const read  = zones.readBelow(
+                coarsenedBoxesOf<dimension>(*hierarchy.getPatchLevel(levelNumber)));
+            if (!read)
+                return;
+            auto const number    = std::to_string(levelNumber);
+            auto const mhdNumber = std::to_string(levelNumber - 1);
+            throw std::runtime_error(
+                "MHD-hybrid coupling: level " + number
+                + ", the first hybrid level, comes too close to the border of level " + mhdNumber
+                + " near "
+                + (read->face ? "the " + std::string{"xyz"[read->face->first]}
+                                    + (read->face->second ? "upper" : "lower") + " face"
+                              : "the inner boundary " + mhdInnerBoundary_->getGeometry().name())
+                + ", which only the MHD levels can touch: its ghosts are refined from cells of "
+                  "level "
+                + std::to_string(read->level) + " that reach "
+                + (read->face ? "beyond this face" : "into the body") + ". Level " + mhdNumber
+                + " must cover the " + std::to_string(cellsFromPhysicalFaces_(hierarchy))
+                + " cells around level " + number + " there");
         }
 
         /**
@@ -1263,13 +1358,16 @@ namespace amr
          * cells, and the stencil of the refinement they are filled with. The cells read are then
          * all in the domain, for E and the ion moments too, which have no boundary condition.
          *
-         * A second hybrid level whose border is that of the first one reads as far with the same
-         * stencil: with g ghosts and a stencil of w cells, it reads r = g/2 + w cells of the first
-         * hybrid level beyond it, hence r/2 + w <= r cells of the MHD level (g <= 4, w >= 1,
-         * rounded up). Its level ghost particles are split in the same fills as the MHD state: w is
-         * then at least the stencil of the split.
+         * A finer hybrid level whose border is that of the first one is counted too. Its level
+         * ghost particles are split in the same fills as the MHD state: the stencil is then at
+         * least that of the split. See HybridFillReach.
          */
         int cellsFromPhysicalFaces_(SAMRAI::hier::PatchHierarchy const& hierarchy) const
+        {
+            return hybridFillReach_(hierarchy).cells();
+        }
+
+        HybridFillReach hybridFillReach_(SAMRAI::hier::PatchHierarchy const& hierarchy) const
         {
             SAMRAI::tbox::Dimension const dim{static_cast<unsigned short>(dimension)};
             auto stencil = makeShadowStrategy_()->getRefineOpStencilWidth(dim);
@@ -1278,13 +1376,14 @@ namespace amr
                   EfieldRefineOp_, chargeDensityRefineOp_, chargeFluxRefineOp_})
                 stencil.max(op->getStencilWidth(dim));
             int width = stencil.max();
-            if (hierarchy.getMaxNumberOfLevels() > firstLevel_ + 1)
+            int const hybridLevels = hierarchy.getMaxNumberOfLevels() - firstLevel_;
+            if (hybridLevels > 1)
                 width = std::max(width,
                                  static_cast<int>(core::ghostWidthForParticles<interpOrder>()));
 
-            auto constexpr ratio  = static_cast<int>(refinementRatio);
-            auto constexpr ghosts = static_cast<int>(MHDLayout::options.field_ghost_width);
-            return (ghosts + ratio - 1) / ratio + width;
+            return {.ghosts       = static_cast<int>(MHDLayout::options.field_ghost_width),
+                    .stencil      = width,
+                    .hybridLevels = hybridLevels};
         }
 
 
@@ -1491,20 +1590,23 @@ namespace amr
 
             // E from the mirror on the MHD level, as between two hybrid levels
             // (HybridHybridMessengerStrategy::registerGhostComms_ and registerInitComms): the
-            // ghosts between its start and end of step, a new level from it at the fill time
-            // (told = tnew: SAMRAI copies told when the fill time is its time)
+            // ghosts and a new level between its start and end of step. For a new level both are
+            // at the fill time on the last MHD level (SAMRAI copies the start), not on a coarser
+            // one inside its step
             elecGhostsRefiners_.addTimeRefiners(
                 info.ghostElectric, info.modelElectric, substepStartE_.name(), EfieldRefineOp_,
                 hybVecFieldTimeOp_, nonOverwriteInteriorTFfillPattern_);
             for (auto const& name : info.initElectric)
-                electricInitRefiners_.addTimeRefiner(name, info.modelElectric, info.modelElectric,
-                                                     EfieldRefineOp_, hybVecFieldTimeOp_, name);
+                electricInitRefiners_.addTimeRefiner(name, info.modelElectric,
+                                                     substepStartE_.name(), EfieldRefineOp_,
+                                                     hybVecFieldTimeOp_, name);
             // with it the electron pressure term it holds, which the hybrid solver takes out of the
             // E it hands back
             if (te_ > 0)
-                electricInitRefiners_.addTimeRefiner(
-                    modelPressureTerm_.name(), modelPressureTerm_.name(), modelPressureTerm_.name(),
-                    EfieldRefineOp_, hybVecFieldTimeOp_, modelPressureTerm_.name());
+                electricInitRefiners_.addTimeRefiner(modelPressureTerm_.name(),
+                                                     modelPressureTerm_.name(),
+                                                     mirrorPressureTerm_.name(), EfieldRefineOp_,
+                                                     hybVecFieldTimeOp_, modelPressureTerm_.name());
 
             // the total ion moments Ohm reads beyond the patch, from those of the mirror, as
             // between two hybrid levels (HybridHybridMessengerStrategy::registerGhostComms_)
@@ -1748,22 +1850,29 @@ namespace amr
         }
 
 
-        // the hybrid fields of the mirror at one time, on the last MHD level
+        // the hybrid fields of the mirror at one time, on an MHD level
         struct Mirror
         {
             VecFieldT& B;
             VecFieldT& E;
             FieldT& chargeDensity;
             VecFieldT& chargeFlux;
+            VecFieldT& pressureTerm; //!< the electron pressure term in E
         };
         //! at the start of the step of the MHD level
         Mirror mirrorAtStart_()
         {
             return {substepStartB_, substepStartE_, substepStartChargeDensity_,
-                    substepStartChargeFlux_};
+                    substepStartChargeFlux_, mirrorPressureTerm_};
         }
-        //! at its end
-        Mirror mirrorAtEnd_() { return {modelB_, modelE_, modelChargeDensity_, modelChargeFlux_}; }
+        //! at its end. With te_ > 0 the pressure term is kept as the E is, for a new hybrid level:
+        //! its E is refined from this one, and the hybrid solver needs the pressure term that is in
+        //! it. Without, it is scratch
+        Mirror mirrorAtEnd_()
+        {
+            return {modelB_, modelE_, modelChargeDensity_, modelChargeFlux_,
+                    te_ > 0 ? modelPressureTerm_ : mirrorPressureTerm_};
+        }
 
         /**
          * @brief The mirror of the MHD state (rho, rhoV, B1) of the MHD level, stamped at `time`,
@@ -1778,49 +1887,44 @@ namespace amr
                             Mirror mirror, double const time)
         {
             PHARE_LOG_SCOPE(3, "MHDHybridMessengerStrategy::computeMirror_");
-
             for (auto& patch : mhdLevel)
-            {
-                for (auto* vecfield :
-                     {&modelB_, &modelE_, &modelChargeFlux_, &substepStartB_, &substepStartE_,
-                      &substepStartChargeFlux_, &mirrorJ_, &mirrorJi_, &mirrorPressureTerm_})
-                    hybRM_->allocate(*vecfield, *patch, time);
-                if (te_ > 0)
-                    hybRM_->allocate(modelPressureTerm_, *patch, time);
-                for (auto* field : {&modelChargeDensity_, &substepStartChargeDensity_})
-                    hybRM_->allocate(*field, *patch, time);
-                for (auto const& name : populationNames_)
-                    if (auto const id = *hybRM_->getID(name); !patch->checkAllocated(id))
-                        patch->allocatePatchData(id, time);
-            }
+                computeMirror_(*patch, rho, rhoV, B1, mirror, time);
+        }
+
+        void computeMirror_(patch_t& patch, MHDField& rho, MHDVecField& rhoV, MHDVecField& B1,
+                            Mirror mirror, double const time)
+        {
+            for (auto* vecfield :
+                 {&modelB_, &modelE_, &modelChargeFlux_, &substepStartB_, &substepStartE_,
+                  &substepStartChargeFlux_, &mirrorJ_, &mirrorJi_, &mirrorPressureTerm_})
+                hybRM_->allocate(*vecfield, patch, time);
+            if (te_ > 0)
+                hybRM_->allocate(modelPressureTerm_, patch, time);
+            for (auto* field : {&modelChargeDensity_, &substepStartChargeDensity_})
+                hybRM_->allocate(*field, patch, time);
+            for (auto const& name : populationNames_)
+                if (auto const id = *hybRM_->getID(name); !patch.checkAllocated(id))
+                    patch.allocatePatchData(id, time);
 
             auto const pressureTerm = [this](auto const& layout, auto const& ne, auto& term) {
                 electrons_.pressureTermAt(layout, ne, term);
             };
-            // with te_ > 0, kept on the level as the E is, for a new hybrid level: its E is refined
-            // from this one, and the hybrid solver needs the pressure term that is in it
-            auto& mirrorPressureTerm = te_ > 0 ? modelPressureTerm_ : mirrorPressureTerm_;
             try
             {
-                for (auto& patch :
-                     hybRM_->enumerate(mhdLevel, mirror.B, mirror.E, mirror.chargeDensity,
-                                       mirror.chargeFlux, mirrorJ_, mirrorJi_, mirrorPressureTerm))
-                {
-                    auto const onPatch
-                        = mhdRM_->setOnPatch(*patch, rho, rhoV, B1, mhdExternalField_);
-                    auto const hybLayout = layoutFromPatch<GridLayoutT>(*patch);
-                    auto const mhdLayout = layoutFromPatch<MHDLayout>(*patch);
-                    MHDLevelOhm{hybLayout, mhdLayout, spawn_->chargePerMass(), hybridOhm_,
-                                electrons_.hallDensity()}(
-                        rho, rhoV, B1, mhdExternalField_, mirror.B, mirrorJ_, mirror.chargeDensity,
-                        mirror.chargeFlux, mirrorJi_, mirrorPressureTerm, pressureTerm, mirror.E);
-                    hybRM_->setTime(mirror.B, *patch, time);
-                    hybRM_->setTime(mirror.E, *patch, time);
-                    if (te_ > 0)
-                        hybRM_->setTime(modelPressureTerm_, *patch, time);
-                    hybRM_->setTime(mirror.chargeDensity, *patch, time);
-                    hybRM_->setTime(mirror.chargeFlux, *patch, time);
-                }
+                auto const mirrorOnPatch = hybRM_->setOnPatch(
+                    patch, mirror.B, mirror.E, mirror.chargeDensity, mirror.chargeFlux, mirrorJ_,
+                    mirrorJi_, mirror.pressureTerm);
+                auto const onPatch   = mhdRM_->setOnPatch(patch, rho, rhoV, B1, mhdExternalField_);
+                auto const hybLayout = layoutFromPatch<GridLayoutT>(patch);
+                auto const mhdLayout = layoutFromPatch<MHDLayout>(patch);
+                MHDLevelOhm{hybLayout, mhdLayout, spawn_->chargePerMass(), hybridOhm_,
+                            electrons_.hallDensity()}(
+                    rho, rhoV, B1, mhdExternalField_, mirror.B, mirrorJ_, mirror.chargeDensity,
+                    mirror.chargeFlux, mirrorJi_, mirror.pressureTerm, pressureTerm, mirror.E);
+                for (auto* vecfield :
+                     {&mirror.B, &mirror.E, &mirror.chargeFlux, &mirror.pressureTerm})
+                    hybRM_->setTime(*vecfield, patch, time);
+                hybRM_->setTime(mirror.chargeDensity, patch, time);
             }
             catch (std::exception const& e)
             {
@@ -1835,6 +1939,89 @@ namespace amr
         {
             computeMirror_(mhdLevel, rho_, rhoV_, B1_, mirrorAtStart_(), time);
             computeMirror_(mhdLevel, rho_, rhoV_, B1_, mirrorAtEnd_(), time);
+        }
+
+        /**
+         * @brief The mirrors of the MHD levels below the last one, on the patches the fills of the
+         * hybrid levels read (CellsReadInRecursions): none if the last MHD level covers all they
+         * read. Such a level is ahead during the substeps of the next finer one: its mirror at the
+         * start of its step is that of the state saved then, the other that of its current state,
+         * each at the time of this state. They are computed again when these times have changed, or
+         * always: a level made anew may follow a correction of the state (reflux, average).
+         */
+        void computeCoarserMirrors_(hierarchy_ptr const& hierarchy, bool const always)
+        {
+            if (firstLevel_ < 2)
+                return;
+            PHARE_LOG_SCOPE(3, "MHDHybridMessengerStrategy::computeCoarserMirrors_");
+
+            if (!builtOnCurrentLevels_(coarserMirrorsOf_, hierarchy, 0, firstLevel_))
+            {
+                coarserMirrorPatches_ = patchesReadInRecursions_(*hierarchy);
+                coarserMirrorsOf_     = levelsOf_(hierarchy, 0, firstLevel_);
+            }
+
+            auto const [startRhoId, endRhoId] = mhdRM_->getIDsList(rhoOld_.name(), rho_.name());
+            auto const [startEId, endEId]
+                = hybRM_->getIDsList(substepStartE_.name(), modelE_.name());
+            for (auto const& patch : coarserMirrorPatches_)
+            {
+                auto const timeOf
+                    = [&](int const id) { return patch->getPatchData(id)->getTime(); };
+                auto const start = timeOf(startRhoId), end = timeOf(endRhoId);
+                if (!always and patch->checkAllocated(endEId) and timeOf(startEId) == start
+                    and timeOf(endEId) == end)
+                    continue;
+                // a level just made has no saved state yet: both are the current one
+                if (start == end)
+                    computeMirror_(*patch, rho_, rhoV_, B1_, mirrorAtStart_(), end);
+                else
+                    computeMirror_(*patch, rhoOld_, rhoVOld_, B1Old_, mirrorAtStart_(), start);
+                computeMirror_(*patch, rho_, rhoV_, B1_, mirrorAtEnd_(), end);
+            }
+        }
+
+        // the patches of this rank on the MHD levels below the last one that hold cells read by a
+        // fill of the hybrid levels, or touch such cells: they hold the nodes of their border too
+        auto patchesReadInRecursions_(SAMRAI::hier::PatchHierarchy const& hierarchy) const
+        {
+            CellsReadInRecursions<dimension> const cellsRead{hierarchy, firstLevel_ - 1,
+                                                             hybridFillReach_(hierarchy)};
+            std::vector<std::vector<core::Box<int, dimension>>> read(firstLevel_ - 1);
+            for (auto const& [level, box] : cellsRead.withExtension(
+                     coarsenedBoxesOf<dimension>(*hierarchy.getPatchLevel(firstLevel_))))
+                for (auto const& image : cellsRead.images(level, box))
+                    read[level].push_back(image);
+
+            std::vector<std::shared_ptr<patch_t>> patches;
+            for (int ln = 0; ln < firstLevel_ - 1; ++ln)
+                for (auto const& patch : *hierarchy.getPatchLevel(ln))
+                {
+                    auto const around = core::grow(phare_box_from<dimension>(patch->getBox()), 1);
+                    if (core::any(read[ln],
+                                  [&](auto const& box) { return (around * box).has_value(); }))
+                        patches.push_back(patch);
+                }
+            return patches;
+        }
+
+        // On the level a regrid replaces, E and its pressure term at the start of the substep :=
+        // the current ones, at `time`: the new level copies them where the old one covers it, and
+        // takes them at the time of the regrid
+        void copyElectricToStart_(level_t& oldLevel, VecFieldT& E, double const time)
+        {
+            auto const copy = [&](VecFieldT& start, VecFieldT& current) {
+                for (auto& patch : oldLevel)
+                    hybRM_->allocate(start, *patch, time);
+                for (auto& patch : hybRM_->enumerate(oldLevel, start, current))
+                {
+                    start.copyData(current);
+                    hybRM_->setTime(start, *patch, time);
+                }
+            };
+            copy(substepStartE_, E);
+            if (te_ > 0)
+                copy(mirrorPressureTerm_, modelPressureTerm_);
         }
 
         // The charge density and flux of the mirror at the start of the step := those at its end,
@@ -3220,8 +3407,8 @@ namespace amr
         VecFieldT substepStartChargeFlux_{HybridSubstepStartNames::chargeFlux,
                                           core::HybridQuantity::Vector::V};
 
-        // on the last MHD level, the mirror: the hybrid model's B, E, charge density and charge
-        // flux (the end of its step) and the substep start copies above (its start), and the
+        // on the MHD levels, the mirror: the hybrid model's B, E, charge density and charge
+        // flux (the end of their step) and the substep start copies above (its start), and the
         // hybrid fields the evaluation of E works with (OhmFromFluid)
         VecFieldT modelB_;
         VecFieldT modelE_;
@@ -3237,8 +3424,12 @@ namespace amr
         core::ExternalFieldState<MHDVecField> mhdExternalField_; //!< same, for the mirror
         VecFieldT mirrorJ_{stratName + "_mirrorJ", core::HybridQuantity::Vector::J};
         VecFieldT mirrorJi_{stratName + "_mirrorJi", core::HybridQuantity::Vector::J};
+        //! the electron pressure term of substepStartE_
         VecFieldT mirrorPressureTerm_{stratName + "_mirrorPressureTerm",
                                       core::HybridQuantity::Vector::E};
+        //! the patches of the coarser MHD levels with a mirror, and the levels they were found with
+        std::vector<std::shared_ptr<patch_t>> coarserMirrorPatches_;
+        std::optional<std::vector<std::weak_ptr<level_t>>> coarserMirrorsOf_;
 
         /**
          * @brief What a restarted run needs from the messenger that no patch data holds: the

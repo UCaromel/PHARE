@@ -220,6 +220,14 @@ public:
         domainClip_       = domainClip;
     }
 
+    /**
+     * @brief The first hybrid level, the only one particles are made on, but for the recursion
+     * frames. Where the last MHD level does not cover what the refinement reads, SAMRAI makes a
+     * temporary level at its resolution, from the next coarser MHD level, and refines onto it with
+     * the same strategies: it holds the MHD state and no ions.
+     */
+    void makesParticlesOn(int const level) { particleLevel_ = level; }
+
     void clearTarget() { setTarget(SpawnSet::none, 0, 0, nullptr, {}); }
 
     SpawnSet target() const { return set_; }
@@ -317,6 +325,9 @@ public:
                 spawnInFrame_(fine, coarse, fine_box);
             return;
         }
+
+        if (fine.getPatchLevelNumber() != particleLevel_)
+            return;
 
         auto const fillBox  = phare_box_from<dimension>(fine_box);
         auto const isDomain = set_ == SpawnSet::domain;
@@ -552,6 +563,7 @@ private:
     std::unique_ptr<EnergyMeasure> energyMeasure_;
 
     SpawnSet set_{SpawnSet::none};
+    int particleLevel_    = -1; //!< see makesParticlesOn
     int frameLevel_       = -1;
     int destinationLevel_ = -1;
     Box_t domainClip_;

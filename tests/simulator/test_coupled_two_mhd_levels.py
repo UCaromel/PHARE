@@ -93,8 +93,8 @@ def deck(case):
             dl=(dl, dl),
             refinement="tagging",
             regrid="always",
-            # level 1, on a wide band of By(x), keeps level 2 far from its border: level 2 needs the
-            # electric field of the MHD state, which level 1 alone has
+            # level 1, on a wide band of By(x), keeps level 2 far from its border (closer:
+            # test_coupled_recursion.py)
             tagging={
                 "method": "default",
                 "quantities": {

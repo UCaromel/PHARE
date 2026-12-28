@@ -426,38 +426,51 @@ namespace amr
     }
 
 
+    // -1, 0, +1 period along each periodic direction, in cells of the level of refinement `ratio`
+    // to level 0: the shifts from a box to its periodic images, and to itself
+    template<std::size_t dimension>
+    NO_DISCARD auto periodicShifts(SAMRAI::hier::PatchHierarchy const& hierarchy,
+                                   SAMRAI::hier::IntVector const& ratio)
+    {
+        // 0 along non periodic directions
+        auto const period               = hierarchy.getGridGeometry()->getPeriodicShift(ratio);
+        std::size_t constexpr nbrShifts = dimension == 1 ? 3 : dimension == 2 ? 9 : 27; // 3^dim
+
+        std::vector<core::Point<int, dimension>> shifts;
+        for (std::size_t i = 0; i < nbrShifts; ++i)
+        {
+            core::Point<int, dimension> shift;
+            bool valid = true;
+            for (std::size_t d = 0, k = i; d < dimension; ++d, k /= 3)
+            {
+                int const s = static_cast<int>(k % 3) - 1;
+                valid       = valid and (s == 0 or period[d] != 0);
+                shift[d]    = s * period[d];
+            }
+            if (valid)
+                shifts.push_back(shift);
+        }
+        return shifts;
+    }
+
+
     // all boxes of `level`, from every rank (MPI collective), and their periodic images, each with
     // the GlobalId of its patch
     template<std::size_t dimension>
     NO_DISCARD auto periodicImagesOfLevelBoxes(SAMRAI::hier::PatchHierarchy const& hierarchy,
                                                SAMRAI::hier::PatchLevel const& level)
     {
-        // 0 along non periodic directions
-        auto const period
-            = hierarchy.getGridGeometry()->getPeriodicShift(level.getRatioToLevelZero());
-        std::size_t constexpr nbrShifts = dimension == 1 ? 3 : dimension == 2 ? 9 : 27; // 3^dim
+        auto const shifts = periodicShifts<dimension>(hierarchy, level.getRatioToLevelZero());
 
         std::vector<std::pair<core::Box<int, dimension>, SAMRAI::hier::GlobalId>> images;
         for (auto const& box : level.getBoxLevel()->getGlobalizedVersion().getGlobalBoxes())
         {
+            // the zero shift adds the box itself, its images among the level's boxes are skipped
             if (box.isPeriodicImage())
                 continue;
             auto const real = phare_box_from<dimension>(box);
-            // -1, 0, +1 period along each direction; the all-zero shift adds the box itself, the
-            // periodic images among the level's boxes being skipped above
-            for (std::size_t i = 0; i < nbrShifts; ++i)
-            {
-                core::Point<int, dimension> shift;
-                bool valid = true;
-                for (std::size_t d = 0, k = i; d < dimension; ++d, k /= 3)
-                {
-                    int const s = static_cast<int>(k % 3) - 1;
-                    valid       = valid and (s == 0 or period[d] != 0);
-                    shift[d]    = s * period[d];
-                }
-                if (valid)
-                    images.emplace_back(core::shift(real, shift), box.getGlobalId());
-            }
+            for (auto const& shift : shifts)
+                images.emplace_back(core::shift(real, shift), box.getGlobalId());
         }
         return images;
     }

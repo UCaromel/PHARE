@@ -1313,11 +1313,13 @@ TEST(MHDHybridThreeLevels, NextStepFillsLevel1FromTheCorrectedLevel0)
 }
 
 
-// the hybrid data of the mirror on level 0: B, E, charge density and charge flux at the end and at
-// the start of the step, and the intermediate quantities of its Ohm's law
+// the hybrid data of the mirror on level 0: B, E, its electron pressure term, charge density and
+// charge flux at the end and at the start of the step, and the intermediate quantities of its Ohm's
+// law
 struct Mirror
 {
-    HybVecField B, E, startB, startE, J, Ji, pressureTerm, chargeFlux, startChargeFlux;
+    HybVecField B, E, startB, startE, J, Ji, pressureTerm, startPressureTerm, chargeFlux,
+        startChargeFlux;
     HybField chargeDensity, startChargeDensity;
 
     explicit Mirror(HybridModel& hyb)
@@ -1327,8 +1329,10 @@ struct Mirror
         , startE{PHARE::amr::HybridSubstepStartNames::E, PHARE::core::HybridQuantity::Vector::E}
         , J{Strategy::stratName + "_mirrorJ", PHARE::core::HybridQuantity::Vector::J}
         , Ji{Strategy::stratName + "_mirrorJi", PHARE::core::HybridQuantity::Vector::J}
-        , pressureTerm{Strategy::stratName + "_mirrorPressureTerm",
+        , pressureTerm{hyb.state.electrons.pressureTerm().name(),
                        PHARE::core::HybridQuantity::Vector::E}
+        , startPressureTerm{Strategy::stratName + "_mirrorPressureTerm",
+                            PHARE::core::HybridQuantity::Vector::E}
         , chargeFlux{hyb.state.ions.chargeFlux().name(), PHARE::core::HybridQuantity::Vector::V}
         , startChargeFlux{PHARE::amr::HybridSubstepStartNames::chargeFlux,
                           PHARE::core::HybridQuantity::Vector::V}
@@ -1348,6 +1352,7 @@ struct Mirror
         fn("J", J);
         fn("Ji", Ji);
         fn("pressure term", pressureTerm);
+        fn("start pressure term", startPressureTerm);
         fn("charge flux", chargeFlux);
         fn("start charge flux", startChargeFlux);
         fn("charge density", chargeDensity);
