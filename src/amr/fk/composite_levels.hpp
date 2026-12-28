@@ -284,6 +284,11 @@ private:
 };
 
 
+/** While SAMRAI regrids, a new level exists before the one below is replaced: it may be closer to
+ * the border of that one than the nesting, or go beyond. Its patches are then notYet nested */
+enum class Nesting { checked, notYet };
+
+
 /**
  * @brief CompositeLevels knows the patch boxes of all the levels, on all ranks, sorted by position
  * so that nothing below depends on how patches are spread over ranks. Level 0 covers a periodic
@@ -309,7 +314,8 @@ public:
     };
 
 
-    CompositeLevels(std::vector<std::vector<Patch>> levels, Point<dim> period, int const rank)
+    CompositeLevels(std::vector<std::vector<Patch>> levels, Point<dim> period, int const rank,
+                    Nesting const nesting = Nesting::checked)
         : rank_{rank}
     {
         for (auto& patches : levels)
@@ -336,7 +342,7 @@ public:
             for (std::size_t d = 0; d < dim; ++d)
                 period[d] *= 2;
         }
-        checkNesting_();
+        checkNesting_(nesting);
     }
 
     std::size_t size() const { return levels_.size(); }
@@ -422,7 +428,7 @@ private:
         return left;
     }
 
-    void checkNesting_() const
+    void checkNesting_(Nesting const nesting) const
     {
         for (std::size_t l = 1; l < size(); ++l)
             for (auto const& patch : levels_[l].patches)
@@ -432,7 +438,8 @@ private:
                     throw std::runtime_error(
                         "CompositeLevels: a patch does not start and end on coarse cells");
                 // the coarse samples read around a patch, and 1 cell so that none is on a border
-                if (!outside(l - 1, grown(coarse, nestingWidth)).empty())
+                if (nesting == Nesting::checked
+                    and !outside(l - 1, grown(coarse, nestingWidth)).empty())
                     throw std::runtime_error("CompositeLevels: a refined patch is closer than "
                                              + std::to_string(nestingWidth)
                                              + " coarse cells to the border of the coarse level");

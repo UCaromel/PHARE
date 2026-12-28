@@ -21,6 +21,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace PHARE::solver
 {
@@ -156,11 +157,14 @@ private:
                                                     model.state.electromag.E,
                                                     amr::fk::Quantity::electric);
         };
-        auto const level  = hierarchy.getPatchLevel(levelNumber);
-        auto const levels = amr::fk::compositeLevelsOf<dimension>(hierarchy, level);
-        auto const E      = viewsOf(levels, l, *level);
-        amr::fk::fillElectricFromCoarser(
-            levels, l, viewsOf(levels, l - 1, *hierarchy.getPatchLevel(levelNumber - 1)), E);
+        auto const level = hierarchy.getPatchLevel(levelNumber);
+        auto const levels
+            = amr::fk::compositeLevelsOf<dimension>(hierarchy, level, amr::fk::Nesting::notYet);
+        auto const E = viewsOf(levels, l, *level);
+        std::vector<amr::fk::LevelViews<dimension>> coarse;
+        for (std::size_t k = 0; k < l; ++k)
+            coarse.push_back(viewsOf(levels, k, *hierarchy.getPatchLevel(static_cast<int>(k))));
+        amr::fk::fillElectricFromCoarser(levels, l, levels[l].patches, coarse, E);
 
         if (!oldLevel)
             return;
@@ -173,9 +177,10 @@ private:
     static void copyFromOwners_(auto const& hierarchy, int const levelNumber, FKModel& model,
                                 amr::fk::Quantity const quantity)
     {
-        auto const levels = amr::fk::compositeLevelsOf<dimension>(hierarchy);
-        auto& em          = model.state.electromag;
-        auto const l      = static_cast<std::size_t>(levelNumber);
+        auto const levels = amr::fk::compositeLevelsOf<dimension>(
+            hierarchy, hierarchy.getPatchLevel(levelNumber), amr::fk::Nesting::notYet);
+        auto& em     = model.state.electromag;
+        auto const l = static_cast<std::size_t>(levelNumber);
         amr::fk::copyFromOwners(
             levels, l, quantity,
             amr::fk::levelViews<GridLayoutT>(

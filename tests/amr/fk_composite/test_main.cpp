@@ -215,8 +215,8 @@ public:
     };
 
 
-    explicit Composite(Layout<dim> const& layout)
-        : levels{patchesOf_(layout), core::ConstArray<int, dim>(layout.cells), mpi::rank()}
+    explicit Composite(Layout<dim> const& layout, Nesting const nesting = Nesting::checked)
+        : levels{patchesOf_(layout), core::ConstArray<int, dim>(layout.cells), mpi::rank(), nesting}
         , nbrCells{layout.cells}
     {
     }
@@ -1648,7 +1648,8 @@ TYPED_TEST(FKComposite, newLevelGetsEOfTheOldOneThenOfTheCoarser)
         set(after, 0, now, [&](auto c, auto const& s) { return gradient(0, c, s); });
         set(before, 1, old, [&](auto c, auto const& s) { return before.noise(1, c, s); });
 
-        fillElectricFromCoarser(after.levels, 1, now.views[0], now.views[1]);
+        fillElectricFromCoarser(after.levels, 1, after.levels[1].patches, {now.views[0]},
+                                now.views[1]);
         copyFromOldLevel(after.levels, before.levels, 1, E, old.views[1], now.views[1]);
 
         double worst = 0;
@@ -1692,6 +1693,75 @@ TYPED_TEST(FKComposite, newLevelGetsEOfTheOldOneThenOfTheCoarser)
     }
     EXPECT_GT(sumOverRanks(kept), 0);
     EXPECT_GT(sumOverRanks(refinedOnes), 0);
+}
+
+
+// a new level 2 that ends on the border of the old level 1, or goes beyond: E there is the fill of
+// level 1, itself filled from level 0 where it is missing, and still a gradient
+TYPED_TEST(FKComposite, newLevelGetsEBeyondTheOldCoarserLevel)
+{
+    static constexpr auto dim = TestFixture::dim;
+    auto constexpr E          = Quantity::electric;
+    int constexpr cells       = 32;
+    auto const coarse         = tiles(cube<dim>(0, cells - 1), 16);
+    Box<dim> const middle     = refined(cube<dim>(8, 19));
+    for (int const lower : {24, 16, 11, 6}) // in cells of level 1, that starts at 16
+    {
+        SCOPED_TRACE(lower);
+        Layout<dim> const layout{
+            "new level 2", cells, {coarse, tiles(middle, 12), {refined(cube<dim>(lower, 31))}}};
+        if (lower < 20)
+        {
+            EXPECT_THROW((Composite<dim>{layout}), std::runtime_error);
+        }
+        Composite<dim> const composite{layout, Nesting::notYet};
+
+        // phi on level 1: its own inside, the fill of level 0 on its border and beyond
+        auto const fill = [&](Point<dim> const& s, auto&& phi) {
+            double sum = 0;
+            forEachCoarseOf<dim>({Quantity::node, 0}, s,
+                                 [&](auto const& at, double const w) { sum += w * phi(at); });
+            return sum;
+        };
+        auto const phi0 = [&](Point<dim> const& s) { return composite.noise(0, 7, s); };
+        auto const phi1 = [&](Point<dim> const& s) {
+            for (std::size_t d = 0; d < dim; ++d)
+                if (s[d] <= middle.lower[d] or s[d] > middle.upper[d])
+                    return fill(s, phi0);
+            return composite.noise(1, 7, s);
+        };
+        auto const phi2 = [&](Point<dim> const& s) { return fill(s, phi1); };
+        auto const gradient
+            = [&](std::size_t const l, std::size_t const c, Point<dim> const& s, auto&& phi) {
+                  if (c >= dim)
+                      return phi(s);
+                  auto next = s;
+                  ++next[c];
+                  return (phi(next) - phi(s)) / composite.cell(l);
+              };
+
+        auto f = composite.make(E, nan_);
+        for (std::size_t const l : {0, 1})
+            for (std::size_t i = 0; i < composite.levels[l].local.size(); ++i)
+                for (std::size_t c = 0; c < 3; ++c)
+                    forEachPoint(Centering<dim>{E, c}.samplesOf(composite.box(l, i)),
+                                 [&](auto const& s) {
+                                     f.views[l][i][c](s) = l == 0 ? gradient(0, c, s, phi0)
+                                                                  : gradient(1, c, s, phi1);
+                                 });
+        fillElectricFromCoarser(composite.levels, 2, composite.levels[2].patches,
+                                {f.views[0], f.views[1]}, f.views[2]);
+
+        double worst = 0;
+        for (std::size_t i = 0; i < composite.levels[2].local.size(); ++i)
+            for (std::size_t c = 0; c < 3; ++c)
+                forEachPoint(
+                    Centering<dim>{E, c}.samplesOf(composite.box(2, i)), [&](auto const& s) {
+                        auto const away = std::abs(f.views[2][i][c](s) - gradient(2, c, s, phi2));
+                        worst           = away <= worst ? worst : away; // NaN too
+                    });
+        EXPECT_LT(maxOverRanks(worst), 1e-13);
+    }
 }
 
 

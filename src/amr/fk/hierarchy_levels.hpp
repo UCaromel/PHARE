@@ -25,6 +25,18 @@
 // CompositeLevels and its arrays from a SAMRAI hierarchy
 namespace PHARE::amr::fk
 {
+// of a level, on all ranks. MPI collective
+template<std::size_t dim>
+auto patchesOf(SAMRAI::hier::PatchLevel const& level)
+{
+    std::vector<typename CompositeLevels<dim>::Patch> patches;
+    for (auto const& box : level.getBoxLevel()->getGlobalizedVersion().getGlobalBoxes())
+        if (!box.isPeriodicImage())
+            patches.push_back({phare_box_from<dim>(box), box.getOwnerRank()});
+    return patches;
+}
+
+
 /** MPI collective. To be made again after a regrid.
  *
  * finest: if given, only up to this one of the levels that are or were in the hierarchy, on top of
@@ -32,18 +44,15 @@ namespace PHARE::amr::fk
 template<std::size_t dim>
 CompositeLevels<dim> compositeLevelsOf(SAMRAI::hier::PatchHierarchy const& hierarchy,
                                        std::shared_ptr<SAMRAI::hier::PatchLevel> const& finest
-                                       = nullptr)
+                                       = nullptr,
+                                       Nesting const nesting = Nesting::checked)
 {
     int const nbrLevels = finest ? finest->getLevelNumber() + 1 : hierarchy.getNumberOfLevels();
     std::vector<std::vector<typename CompositeLevels<dim>::Patch>> levels;
     for (int l = 0; l < nbrLevels; ++l)
     {
-        auto& level         = levels.emplace_back();
-        bool const isGiven  = finest and l == nbrLevels - 1;
-        auto const boxLevel = (isGiven ? finest : hierarchy.getPatchLevel(l))->getBoxLevel();
-        for (auto const& box : boxLevel->getGlobalizedVersion().getGlobalBoxes())
-            if (!box.isPeriodicImage())
-                level.push_back({phare_box_from<dim>(box), box.getOwnerRank()});
+        bool const isGiven = finest and l == nbrLevels - 1;
+        levels.push_back(patchesOf<dim>(*(isGiven ? finest : hierarchy.getPatchLevel(l))));
     }
 
     auto const shift = hierarchy.getGridGeometry()->getPeriodicShift(
@@ -53,7 +62,7 @@ CompositeLevels<dim> compositeLevelsOf(SAMRAI::hier::PatchHierarchy const& hiera
         if (period[d] = shift[d]; period[d] == 0)
             throw std::runtime_error("compositeLevelsOf: the domain must be periodic");
     return {std::move(levels), period,
-            hierarchy.getPatchLevel(0)->getBoxLevel()->getMPI().getRank()};
+            hierarchy.getPatchLevel(0)->getBoxLevel()->getMPI().getRank(), nesting};
 }
 
 

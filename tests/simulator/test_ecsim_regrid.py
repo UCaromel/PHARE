@@ -42,6 +42,8 @@ box = {0: [cube(8, 20)]}
 moved = {0: [cube(10, 22)]}
 three = {0: [cube(6, 24)], 1: [cube(20, 36)]}
 three_moved = {0: [cube(8, 26)], 1: [cube(22, 38)]}
+# level 2 up to where level 1 ended before, level 1 wider in the same regrid
+three_grown = {0: [cube(2, 24)], 1: [cube(12, 36)]}
 
 # steps of the changes. The same boxes at another step: the levels are made again
 schedules = {
@@ -49,6 +51,7 @@ schedules = {
     "same_boxes": {0: box, 4: box},
     "leaves_and_comes_back": {0: box, 2: {}, 6: moved},
     "three_levels_move": {0: three, 2: three_moved, 4: three},
+    "finest_grows_to_the_old_border": {0: three, 4: three_grown},
     "finest_leaves_and_comes_back": {0: three, 2: {0: three[0]}, 4: three_moved},
     "two_boxes_merge": {
         0: {0: [cube(6, 12), cube(18, 26)]},
