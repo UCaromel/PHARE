@@ -1190,17 +1190,23 @@ private:
                                                   hyb::xs::bd const (&v)[3])
     {
         using namespace hyb::xs;
-        bm far{false};
+        unsigned allNear = 0xFF;
         for (std::size_t iDim = 0; iDim < dim; ++iDim)
         {
             bd const d = xsimd::fma(bd(halfDtOverDl[iDim]), v[iDim], delta[iDim]);
-            far        = far | (xsimd::abs(d) > bd(2.));
-            // floor(d) for |d| <= 2, by comparisons (exact in double)
-            bd const shift
-                = ones(d >= bd(1.)) + ones(d >= bd(2.)) - ones(d < bd(0.)) - ones(d < bd(-1.));
+            // floor(d), 0 on a lane that is too far or NaN: its cell stays in the field arrays
+            auto const near = static_cast<__mmask8>((xsimd::abs(d) <= bd(2.)).mask());
+            bd const shift(
+                _mm512_maskz_roundscale_pd(near, d, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
             delta[iDim] = d - shift;
             cell[iDim]  = cell[iDim] + toI(shift);
+            allNear &= near;
         }
+        if (allNear == 0xFF) [[likely]]
+            return false;
+        bm far{false}; // these lanes kept d; NaN is not too far
+        for (std::size_t iDim = 0; iDim < dim; ++iDim)
+            far = far | (xsimd::abs(delta[iDim]) > bd(2.));
         return xsimd::any(far);
     }
 
