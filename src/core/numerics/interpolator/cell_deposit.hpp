@@ -656,27 +656,18 @@ private:
         for (std::size_t d = 0; d < dim; ++d)
             lo[d] = static_cast<std::size_t>(rowCell_[d] + a2l_[d] - maxShift);
         double* const fields[4] = {nd_, fx_, fy_, fz_};
-        auto addNode            = [&](std::size_t const node, std::size_t const gi) {
+        auto const nl           = static_cast<std::size_t>(rowHi_ + U); // touched nodes, last dim
+        auto addLine            = [&](std::size_t const node, std::size_t const gi) {
             for (std::size_t m = 0; m < 4; ++m)
-            {
-                double* const a = rowAcc_[m][node];
-                fields[m][gi] += ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
-                for (std::size_t l = 0; l < B; ++l)
-                    a[l] = 0.;
-            }
+                addLine_(rowAcc_[m] + node, fields[m] + gi, nl);
         };
-        auto const nl = static_cast<std::size_t>(rowHi_ + U); // touched nodes, last dim
         if constexpr (dim == 1)
-        {
-            for (std::size_t z = 0; z < nl; ++z)
-                addNode(z, lo[0] + z);
-        }
+            addLine(0, lo[0]);
         else if constexpr (dim == 2)
         {
             auto const ny = static_cast<std::size_t>(shape_[1]);
             for (std::size_t x = 0; x < U; ++x)
-                for (std::size_t y = 0; y < nl; ++y)
-                    addNode(x * rowL + y, (lo[0] + x) * ny + lo[1] + y);
+                addLine(x * rowL, (lo[0] + x) * ny + lo[1]);
         }
         else
         {
@@ -684,9 +675,41 @@ private:
             auto const nz = static_cast<std::size_t>(shape_[2]);
             for (std::size_t x = 0; x < U; ++x)
                 for (std::size_t y = 0; y < U; ++y)
-                    for (std::size_t z = 0; z < nl; ++z)
-                        addNode((x * U + y) * rowL + z,
-                                ((lo[0] + x) * ny + lo[1] + y) * nz + lo[2] + z);
+                    addLine((x * U + y) * rowL, ((lo[0] + x) * ny + lo[1] + y) * nz + lo[2]);
+        }
+    }
+
+    /** the lanes of n consecutive nodes summed (the pairwise order of flush_), added to out and
+     * zeroed: 8 nodes at a time */
+    [[gnu::always_inline]] static inline void addLine_(double (*acc)[B], double* out,
+                                                       std::size_t const n)
+    {
+        // lanes 2i + (2i + 1) of nodes p and q, interleaved
+        auto const pairs = [](__m512d const p, __m512d const q) __attribute__((always_inline)) {
+            return _mm512_unpacklo_pd(p, q) + _mm512_unpackhi_pd(p, q);
+        };
+        // sums of neighbouring 128-bit parts of p, then of q
+        auto const parts = [](__m512d const p, __m512d const q) __attribute__((always_inline)) {
+            return _mm512_shuffle_f64x2(p, q, 0x88) + _mm512_shuffle_f64x2(p, q, 0xDD);
+        };
+        for (std::size_t k = 0; k < n; k += B)
+        {
+            std::size_t const count = std::min(B, n - k);
+            __m512d a[B];
+            for (std::size_t i = 0; i < B; ++i)
+            {
+                a[i] = _mm512_setzero_pd();
+                if (i < count)
+                {
+                    a[i] = _mm512_loadu_pd(acc[k + i]);
+                    _mm512_storeu_pd(acc[k + i], _mm512_setzero_pd());
+                }
+            }
+            __m512d const sums = parts(parts(pairs(a[0], a[1]), pairs(a[2], a[3])),
+                                       parts(pairs(a[4], a[5]), pairs(a[6], a[7])));
+            auto const mask    = static_cast<__mmask8>((1u << count) - 1u);
+            _mm512_mask_storeu_pd(out + k, mask,
+                                  _mm512_add_pd(_mm512_maskz_loadu_pd(mask, out + k), sums));
         }
     }
 
@@ -814,7 +837,7 @@ private:
     std::array<int, dim> a2l_{}, shape_{}, W_{}, shift_{}, base_{}, tlo_{}, thi_{};
     int nNodes_  = 0;
     bool active_ = false;
-    // rowBlock's accumulator: lane-private sums over the unions of the cells rowCell_ to
+    // row accumulator: lane-private sums over the unions of the cells rowCell_ to
     // rowCell_ + rowSpan - 1 along the last dim (zero when inactive); rowHi_: last cell offset
     // used. A longer span means fewer flushes per row.
     static constexpr int rowSpan            = 16;
