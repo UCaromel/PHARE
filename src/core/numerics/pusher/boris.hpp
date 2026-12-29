@@ -335,9 +335,9 @@ public:
     }
 
 #if PHARE_HYB_XSIMD
-    /** pushEach with the deposit of the pushed copies through a CellDeposit window (sorted
-     * arrays, cell kernels): blocks per cell row, lanes masked by keep(new AMR cell), the
-     * window keyed on the row's cell (pre-push)
+    /** pushEach with the deposit of the pushed copies, if keep(new AMR cell), through a
+     * CellDeposit: by cell rows for a sorted array with the cell kernels, else by blocks in its
+     * window
      */
     template<typename Particles, typename Targets, typename CellDep, typename Keep>
     void pushEachDepositCell(Particles const& particles, Electromag const& emFields,
@@ -345,15 +345,12 @@ public:
                              double const coef1, Targets const& targets, CellDep& cellDep,
                              Keep const& keep)
     {
-        if constexpr (CellDep::bufferedRows)
-            if (cellKernels_ and particles.csrValid())
-            {
-                pushEachDepositRows_<hyb::Backend>(particles, emFields, interpolator, layout, coef1,
-                                                   targets, cellDep, keep);
-                return;
-            }
-        pushEachDepositCell_<hyb::Backend>(particles, emFields, interpolator, layout, coef1,
-                                           targets, cellDep, keep);
+        if (cellKernels_ and particles.csrValid())
+            pushEachDepositRows_<hyb::Backend>(particles, emFields, interpolator, layout, coef1,
+                                               targets, cellDep, keep);
+        else
+            pushEachDepositCell_<hyb::Backend>(particles, emFields, interpolator, layout, coef1,
+                                               targets, cellDep, keep);
     }
 
     /** moveInPlace of a whole sorted array (cell kernels, no cell map) that also deposits the
@@ -567,10 +564,7 @@ public:
         lanes.weight = weight;
 
         cellDep.begin(targets, fields.amrToLocal, /*withMargin=*/true);
-        std::array<int, dim> keptKey; // keep(keptKey), evaluated once per row
-        bool keptKeyOn = false, keptKeyValid = false;
-        // blocks per cell row (runs = true): the window is flushed once per cell, and the
-        // block's first particle (pre-push) gives the row's cell
+        // the window is keyed on the cell of the block's first particle (pre-push)
         pushBlocks_<Interpolator, Backend>(
             particles, 0, end, fields, coef1, block,
             [&](std::size_t const idx, std::size_t const n, bool const ok) {
@@ -588,39 +582,6 @@ public:
                 std::array<int, dim> key;
                 for (std::size_t iDim = 0; iDim < dim; ++iDim)
                     key[iDim] = hyb::rawAt(particles, idx).iCell[iDim];
-                if (!keptKeyValid or key != keptKey)
-                {
-                    keptKey      = key;
-                    keptKeyOn    = keep(key);
-                    keptKeyValid = true;
-                }
-                // lanes still in the row's cell (kept): the row path of the deposit, the lanes
-                // that crossed into another cell one by one
-                int inCell[blockSize], nIn = 0;
-                for (std::size_t l = 0; l < blockSize; ++l)
-                {
-                    int same = static_cast<int>(l < n);
-                    for (std::size_t iDim = 0; iDim < dim; ++iDim)
-                        same &= static_cast<int>(block.cell[iDim][l] == key[iDim]);
-                    inCell[l] = same;
-                    nIn += same;
-                }
-                if (keptKeyOn and 2 * static_cast<std::size_t>(nIn) >= n)
-                {
-                    for (std::size_t l = 0; l < blockSize; ++l)
-                        weight[l] = hyb::rawAt(particles, idx + std::min(l, n - 1)).weight;
-                    cellDep.rowBlock(lanes, inCell, key);
-                    if (static_cast<std::size_t>(nIn) < n)
-                        for (std::size_t l = 0; l < n; ++l)
-                        {
-                            std::array<int, dim> cell;
-                            for (std::size_t iDim = 0; iDim < dim; ++iDim)
-                                cell[iDim] = block.cell[iDim][l];
-                            if (!inCell[l] and keep(cell))
-                                cellDep.laneScalar(lanes, l);
-                        }
-                    return;
-                }
                 for (std::size_t l = 0; l < blockSize; ++l)
                 {
                     weight[l] = hyb::rawAt(particles, idx + std::min(l, n - 1)).weight;

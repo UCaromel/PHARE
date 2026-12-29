@@ -105,41 +105,6 @@ public:
         flushRow_();
     }
 
-    /** predictor fast path: the lanes l of `in` (members as in block()) with on[l] != 0, all in
-     * the AMR cell `cell` and deposited (keep(cell)); the other lanes are ignored. Accumulated on
-     * the cell's stencil union as in a corrector row, in a row accumulator spanning rowSpan cells
-     * along the last dim (consecutive rows), added to the grid when a cell falls outside it or
-     * at end(); independent of the block() window
-     */
-    template<typename Lanes>
-    [[gnu::always_inline]] inline void rowBlock(Lanes const& in, int const* on,
-                                                std::array<int, dim> const& cell)
-    {
-        int const ol = rowOffset_(cell);
-        std::array<int, dim> lc;
-        for (std::size_t d = 0; d < dim; ++d)
-            lc[d] = cell[d] + a2l_[d];
-        alignas(64) double wgt[B], dl[dim][B], vl[3][B];
-        for (std::size_t l = 0; l < B; ++l)
-        {
-            wgt[l] = on[l] ? in.weight[l] : 0.;
-            for (std::size_t d = 0; d < dim; ++d)
-                dl[d][l] = in.delta[d][l];
-            for (std::size_t c = 0; c < 3; ++c)
-                vl[c][l] = in.v[c][l];
-        }
-        if (pendN_ != 0 and pendOl_ != ol)
-            applyPending_();
-        pendOl_ = ol;
-        prep_(lc, wgt, dl, vl, pendWs_[pendN_], pendDM_[pendN_]);
-        if (++pendN_ == KB)
-            applyPending_();
-    }
-
-    // predictor of a sorted array: cell rows pushed into a buffer and deposited by depositRow
-    // rather than block by block with rowBlock, which is as fast in 3D at order 1
-    static constexpr bool bufferedRows = !(dim == 3 and interpOrder == 1);
-
     // corrector of a sorted array: the particles deposited while they are pushed, before the sort,
     // rather than read again after it, which is as fast in 3D at orders 2 and 3
     static constexpr bool fusedCorrector = dim < 3 or interpOrder == 1;
@@ -155,10 +120,15 @@ public:
         double v[3][B];
     };
 
-    /** n blocks of lanes, all in the AMR cell `cell`, into the row accumulator (see rowBlock) */
+    /** n blocks of lanes, all in the AMR cell `cell`, into the row accumulator (rowOffset_) */
     void depositRow(std::array<int, dim> const& cell, RowBlock const* const blocks,
                     std::size_t const n)
     {
+        if constexpr (dim == 3 and interpOrder == 1)
+        {
+            depositRowLinear_(cell, blocks, n);
+            return;
+        }
         runCore_(
             cell, n * B,
             [&](std::size_t const i0, std::size_t, double (&wgt)[B], double (&dl)[dim][B],
@@ -494,6 +464,51 @@ private:
         }
     }
 
+    /** depositRow in 3D at order 1: the sums of the 4 nodes of an x plane (16 registers) stay in
+     * registers over the blocks, the node weights are split from the particle weight one direction
+     * after the other */
+    void depositRowLinear_(std::array<int, dim> const& cell, RowBlock const* const blocks,
+                           std::size_t const n)
+        requires(dim == 3 and interpOrder == 1)
+    {
+        auto const ol = static_cast<std::size_t>(rowOffset_(cell));
+        for (std::size_t x = 0; x < 2; ++x)
+        {
+            bd sum[4][4]; // node (y, z), moment
+            auto at = [&](std::size_t const node, std::size_t const m) {
+                return rowAcc_[m][(x * 2 + node / 2) * rowL + node % 2 + ol];
+            };
+            for (std::size_t node = 0; node < 4; ++node)
+                for (std::size_t m = 0; m < 4; ++m)
+                    sum[node][m] = ld_(at(node, m));
+            for (std::size_t k = 0; k < n; ++k)
+            {
+                auto const& b = blocks[k];
+                bd const y = ld_(b.delta[1]), z = ld_(b.delta[2]);
+                bd const weight = ld_(b.weight), upper = weight * ld_(b.delta[0]);
+                bd const wx  = x == 1 ? upper : weight - upper;
+                bd const wy1 = wx * y, wy0 = wx - wy1;
+                bd w[4];
+                w[1]          = wy0 * z;
+                w[0]          = wy0 - w[1];
+                w[3]          = wy1 * z;
+                w[2]          = wy1 - w[3];
+                bd const v[3] = {ld_(b.v[0]), ld_(b.v[1]), ld_(b.v[2])};
+#pragma GCC unroll 4
+                for (std::size_t node = 0; node < 4; ++node)
+                {
+                    sum[node][0] = sum[node][0] + w[node];
+#pragma GCC unroll 3
+                    for (std::size_t c = 0; c < 3; ++c)
+                        sum[node][c + 1] = xsimd::fma(v[c], w[node], sum[node][c + 1]);
+                }
+            }
+            for (std::size_t node = 0; node < 4; ++node)
+                for (std::size_t m = 0; m < 4; ++m)
+                    sum[node][m].store_unaligned(at(node, m));
+        }
+    }
+
     static constexpr std::size_t KB = 2;
 
     /** weights per union row (ws) and moment weights (dM) of a block of lanes in the local cell lc
@@ -601,22 +616,6 @@ private:
         applyK_<K, Wl>(acc, ws, dM, ol);
     }
 
-    // predictor blocks waiting for KB of them (same row offset) to share one accumulator pass
-    alignas(64) double pendWs_[KB][dim][U][B];
-    alignas(64) double pendDM_[KB][4][B];
-    std::size_t pendN_ = 0;
-    int pendOl_        = 0;
-
-    void applyPending_()
-    {
-        std::size_t k = 0;
-        for (; k + KB <= pendN_; k += KB)
-            applyK_<KB, rowL>(rowAcc_, pendWs_ + k, pendDM_ + k, pendOl_);
-        for (; k < pendN_; ++k)
-            applyK_<1, rowL>(rowAcc_, pendWs_ + k, pendDM_ + k, pendOl_);
-        pendN_ = 0;
-    }
-
     static constexpr std::size_t NN_ = dim == 1 ? U : dim == 2 ? U * U : U * U * U;
 
     template<typename Particles>
@@ -648,7 +647,6 @@ private:
 
     void flushRow_()
     {
-        applyPending_();
         if (!rowActive_)
             return;
         rowActive_ = false;
