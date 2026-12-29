@@ -1327,7 +1327,8 @@ private:
     /** the xsimd lane core on registers: delta, cell, v pushed in place from t=n to t=n+1, cells
      * after the first half step to midCell. Returns false if a lane moves too far.
      * unionGather (cell kernels, pushBlockCell_): called at mid step with the lanes' cells,
-     * deltas and weights; returns true if it interpolated EB itself, else the row gather runs.
+     * deltas and weights (no weights at order 1, basisGather); returns true if it interpolated EB
+     * itself, else the row gather runs.
      * Without it (nullptr) the code is that of the other kernels.
      */
     template<typename Interpolator_t, bool fromMid = false, typename MidCell,
@@ -1338,26 +1339,62 @@ private:
                                                UnionGather&& unionGather = nullptr) const
     {
         using namespace hyb::xs;
-        constexpr std::size_t nbrPts = nbrPointsSupport(Interpolator_t::interp_order);
-        constexpr int order          = Interpolator_t::interp_order;
-        using Scalar                 = HybridQuantity::Scalar;
+        constexpr int order = Interpolator_t::interp_order;
 
         auto const halfDtOverDl = halfDtOverDl_;
 
         // fromMid: the lanes are at mid step already (move(): advanced and selected)
         bool tooFar = !fromMid and advanceXs_(halfDtOverDl, delta, cell, v);
 
+        bd EB[6];
+        for (std::size_t iDim = 0; iDim < dim; ++iDim)
+            sti(&midCell[iDim][0], cell[iDim]);
+        constexpr bool withCellGather = !std::is_same_v<std::decay_t<UnionGather>, std::nullptr_t>;
+        if constexpr (withCellGather and basisGather<order>)
+        {
+            if (!unionGather(cell, delta, EB)) [[unlikely]]
+                rowGatherXs_<Interpolator_t>(f, cell, delta, EB);
+        }
+        else
+            weightsAndGather_<Interpolator_t>(f, cell, delta, EB, unionGather);
+
+        accelerateXs_(v, EB, coef1);
+
+        tooFar |= advanceXs_(halfDtOverDl, delta, cell, v);
+        return !tooFar;
+    }
+
+    /** EB interpolated on lanes in any cells, out of line: the rare path of the cell kernels */
+    template<typename Interpolator_t>
+    [[gnu::noinline]] static void rowGatherXs_(BlockFields const& f, hyb::xs::bi const (&cell)[dim],
+                                               hyb::xs::bd const (&delta)[dim],
+                                               hyb::xs::bd (&EB)[6])
+    {
+        weightsAndGather_<Interpolator_t>(f, cell, delta, EB, nullptr);
+    }
+
+    /** EB interpolated on the lanes from the stencil starts and weights: by unionGather if it is
+     * given and applies, else by rows (gatherXs_) */
+    template<typename Interpolator_t, typename UnionGather>
+    [[gnu::always_inline]] static void
+    weightsAndGather_(BlockFields const& f, hyb::xs::bi const (&cell)[dim],
+                      hyb::xs::bd const (&delta)[dim], hyb::xs::bd (&EB)[6],
+                      UnionGather&& unionGather)
+    {
+        using namespace hyb::xs;
+        constexpr std::size_t nbrPts = nbrPointsSupport(Interpolator_t::interp_order);
+        constexpr int order          = Interpolator_t::interp_order;
+        using Scalar                 = HybridQuantity::Scalar;
+
         bi dS[dim], pS[dim];
         bd dW[dim][nbrPts], pW[dim][nbrPts];
         for (std::size_t iDim = 0; iDim < dim; ++iDim)
         {
-            sti(&midCell[iDim][0], cell[iDim]);
             bi const localCell = cell[iDim] + bi(f.amrToLocal[iDim]);
             startAndWeights<order, true>(localCell, delta[iDim], dS[iDim], dW[iDim]);
             startAndWeights<order, false>(localCell, delta[iDim], pS[iDim], pW[iDim]);
         }
 
-        bd EB[6];
         // always_inline: GCC otherwise outlines the lambda
         auto gather = [&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
             constexpr auto centerings = GridLayout::centering(quantity);
@@ -1383,11 +1420,6 @@ private:
             gather.template operator()<Scalar::By>(4);
             gather.template operator()<Scalar::Bz>(5);
         }
-
-        accelerateXs_(v, EB, coef1);
-
-        tooFar |= advanceXs_(halfDtOverDl, delta, cell, v);
-        return !tooFar;
     }
 
     /** pushLanes_ on xsimd batches: lanes loaded once from b, kept in registers through both
@@ -1457,13 +1489,16 @@ private:
         return shift;
     }
 
+    // order 1: a row of coefficients along the last direction (2 or 3) is stored as 4 doubles
+    static constexpr int basisRow = 4;
+
     // the six field unions of one cell (union of the stencils of the particles of the cell)
     template<std::size_t nbrPts>
     struct CellCache
     {
         static constexpr std::size_t maxU = [] {
-            std::size_t n = 1;
-            for (std::size_t i = 0; i < dim; ++i)
+            std::size_t n = std::max<std::size_t>(nbrPts + 1, basisRow);
+            for (std::size_t i = 1; i < dim; ++i)
                 n *= nbrPts + 1;
             return n;
         }();
@@ -1551,6 +1586,18 @@ private:
         return acc;
     }
 
+    template<typename Fn>
+    [[gnu::always_inline]] static void forEachComponent_(Fn&& fn)
+    {
+        using Scalar = HybridQuantity::Scalar;
+        fn.template operator()<Scalar::Ex>(0);
+        fn.template operator()<Scalar::Ey>(1);
+        fn.template operator()<Scalar::Ez>(2);
+        fn.template operator()<Scalar::Bx>(3);
+        fn.template operator()<Scalar::By>(4);
+        fn.template operator()<Scalar::Bz>(5);
+    }
+
     /** the union gather of pushBlockCell_: if every lane's mid-step cell is rowCell, EB
      * interpolated from the cell's stencil unions (loaded into cache at the first uniform block
      * of the row) and true; else false (the caller's row gather runs)
@@ -1564,27 +1611,18 @@ private:
     {
         using namespace hyb::xs;
         constexpr int order = Interpolator_t::interp_order;
-        using Scalar        = HybridQuantity::Scalar;
         auto same           = midCell[0] == bi(rowCell[0]);
         for (std::size_t i = 1; i < dim; ++i)
             same = same & (midCell[i] == bi(rowCell[i]));
         if (!xsimd::all(same))
             return false;
 
-        auto forEachComponent = [&](auto&& fn) __attribute__((always_inline)) {
-            fn.template operator()<Scalar::Ex>(0);
-            fn.template operator()<Scalar::Ey>(1);
-            fn.template operator()<Scalar::Ez>(2);
-            fn.template operator()<Scalar::Bx>(3);
-            fn.template operator()<Scalar::By>(4);
-            fn.template operator()<Scalar::Bz>(5);
-        };
         if (!cache.loaded) [[unlikely]]
         {
             std::array<int, dim> lc;
             for (std::size_t i = 0; i < dim; ++i)
                 lc[i] = rowCell[i] + f.amrToLocal[i];
-            forEachComponent([&]<auto quantity>(std::size_t const c) {
+            forEachComponent_([&]<auto quantity>(std::size_t const c) {
                 constexpr auto centerings = GridLayout::centering(quantity);
                 constexpr auto shift      = unionShift_<order>(centerings);
                 loadUnion_<nbrPts, shift, order>(f.EB[c], centerings, lc, cache.U[c]);
@@ -1595,7 +1633,7 @@ private:
         bm m[dim];
         for (std::size_t i = 0; i < dim; ++i)
             m[i] = midDelta[i] < bd(.5);
-        forEachComponent([&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
+        forEachComponent_([&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
             constexpr auto centerings = GridLayout::centering(quantity);
             constexpr auto shift      = unionShift_<order>(centerings);
             bd const(*weights[dim])[nbrPts];
@@ -1603,6 +1641,205 @@ private:
                 weights[i] = centerings[i] == QtyCentering::primal ? &pW[i] : &dW[i];
             EB[c] = unionChainXs_<nbrPts, shift>(cache.U[c], m, weights);
         });
+        return true;
+    }
+
+    // ---- order 1: the unions in the basis {1, d, (d - 1/2)+} per direction ----
+    //
+    // On a cell a component is linear in d along its primal directions, and linear on each half of
+    // the cell along its dual ones: one polynomial per component for all the lanes, evaluated
+    // without weights nor selects (3D: 84 fma for the six components instead of 116 fma and 52
+    // selects). Equal to the weighted sums up to rounding.
+    template<int order>
+    static constexpr bool basisGather = order == 1;
+
+    // number of coefficients over the directions [from, to)
+    template<std::array<bool, dim> Shift>
+    static constexpr int basisSize_(std::size_t const from, std::size_t const to)
+    {
+        int size = 1;
+        for (std::size_t i = from; i < to; ++i)
+            size *= 2 + Shift[i];
+        return size;
+    }
+
+    /** the 2 or 3 values at stride `stride` from u to coefficients: a, b to {a, b - a}, or
+     * a, b, c (nodes at d = -1/2, 1/2, 3/2) to {(a + b) / 2, b - a, (c - b) - (b - a)} */
+    template<bool shift, typename T>
+    [[gnu::always_inline]] static void toBasis_(T* const u, int const stride)
+    {
+        T const a = u[0], b = u[stride], slope = b - a;
+        if constexpr (shift)
+        {
+            u[2 * stride] = (u[2 * stride] - b) - slope;
+            u[0]          = .5 * (a + b);
+        }
+        u[stride] = slope;
+    }
+
+    /** coefficients C of a component on the cell of local index lc: its union (see loadUnion_),
+     * then toBasis_ along each direction, by rows of the last one */
+    template<std::array<bool, dim> Shift>
+    [[gnu::always_inline]] static void loadBasis_(BlockField const& f,
+                                                  std::array<int, dim> const& lc, double* const C)
+    {
+        constexpr std::size_t last = dim - 1;
+        constexpr int rows         = basisSize_<Shift>(0, last);
+        std::array<int, dim> start;
+        for (std::size_t i = 0; i < dim; ++i)
+            start[i] = lc[i] - static_cast<int>(Shift[i]);
+
+        __m256d row[rows];
+        constexpr __mmask8 mask = Shift[last] ? 7 : 3;
+        for (int r = 0; r < rows; ++r)
+        {
+            int index = start[0] + (dim > 1 ? r / basisSize_<Shift>(1, last) : 0);
+            if constexpr (dim > 1)
+                index = index * static_cast<int>(f.shape[1]) + start[1]
+                        + (dim > 2 ? r % basisSize_<Shift>(1, last) : 0);
+            if constexpr (dim > 2)
+                index = index * static_cast<int>(f.shape[2]) + start[2];
+            row[r] = _mm256_maskz_loadu_pd(mask, f.data + index);
+        }
+        if constexpr (dim > 1)
+            for (int k = 0; k < basisSize_<Shift>(1, last); ++k)
+                toBasis_<Shift[0]>(row + k, basisSize_<Shift>(1, last));
+        if constexpr (dim > 2)
+            for (int k = 0; k < 2 + Shift[0]; ++k)
+                toBasis_<Shift[1]>(row + k * basisSize_<Shift>(1, last), 1);
+        for (int r = 0; r < rows; ++r)
+        {
+            // (a, b, c) - (0, a, b), then the last direction as in toBasis_
+            __m256d const shifted = _mm256_maskz_permutex_pd(0b1110, row[r], 0b10010000);
+            __m256d diff          = row[r] - shifted; // a, b - a, c - b
+            if constexpr (Shift[last])
+            {
+                __m256d const slope = _mm256_maskz_permutex_pd(0b0100, diff, 0b00010000);
+                __m256d const mean  = _mm256_mul_pd(_mm256_set1_pd(.5),
+                                                    row[r] + _mm256_permutex_pd(row[r], 0b11100101));
+                diff                = _mm256_mask_mov_pd(diff - slope, 1, mean);
+            }
+            _mm256_storeu_pd(C + basisRow * r, diff);
+        }
+    }
+
+    // the polynomial C at (x, upper = (x - 1/2)+), directions >= D
+    template<std::array<bool, dim> Shift, std::size_t D = 0>
+    [[gnu::always_inline]] static hyb::xs::bd
+    basisSum_(double const* const C, hyb::xs::bd const (&x)[dim], hyb::xs::bd const (&upper)[dim])
+    {
+        using hyb::xs::bd;
+        auto const coef = [&](int const k) __attribute__((always_inline)) {
+            if constexpr (D == dim - 1)
+                return bd(C[k]);
+            else
+                return basisSum_<Shift, D + 1>(C + k * basisSize_<Shift>(D + 1, dim - 1) * basisRow,
+                                               x, upper);
+        };
+        bd sum = xsimd::fma(coef(1), x[D], coef(0));
+        if constexpr (Shift[D])
+            sum = xsimd::fma(coef(2), upper[D], sum);
+        return sum;
+    }
+
+    // one component at order 1 at one position: data at the start node, weight w of the second
+    // node per direction
+    template<std::size_t D = 0>
+    [[gnu::always_inline]] static double linear_(double const* const data,
+                                                 std::array<int, dim> const& strides,
+                                                 std::array<double, dim> const& w)
+    {
+        auto const value = [&](int const i) __attribute__((always_inline)) {
+            if constexpr (D == dim - 1)
+                return data[i];
+            else
+                return linear_<D + 1>(data + i * strides[D], strides, w);
+        };
+        return std::fma(w[D], value(1), (1. - w[D]) * value(0));
+    }
+
+    // the lanes of `lanes` (bits), wherever they are: EB replaced, lane by lane
+    [[gnu::noinline]] static void linearLanes_(unsigned lanes, BlockFields const& f,
+                                               hyb::xs::bi const (&cell)[dim],
+                                               hyb::xs::bd const (&delta)[dim],
+                                               hyb::xs::bd (&EB)[6])
+    {
+        using namespace hyb::xs;
+        alignas(64) double out[6][blockSize], x[dim][blockSize];
+        alignas(64) int c[dim][blockSize];
+        for (std::size_t k = 0; k < 6; ++k)
+            st(out[k], EB[k]);
+        for (std::size_t i = 0; i < dim; ++i)
+        {
+            st(x[i], delta[i]);
+            sti(c[i], cell[i]);
+        }
+        for (; lanes != 0; lanes &= lanes - 1)
+        {
+            auto const l = std::countr_zero(lanes);
+            forEachComponent_([&]<auto quantity>(std::size_t const k) {
+                constexpr auto centerings = GridLayout::centering(quantity);
+                std::array<double, dim> w;
+                std::array<int, dim> strides;
+                int start = 0;
+                for (std::size_t i = 0; i < dim; ++i)
+                {
+                    bool const dual = centerings[i] == QtyCentering::dual;
+                    bool const low  = dual and x[i][l] < .5;
+                    w[i]            = dual ? (low ? x[i][l] + .5 : x[i][l] - .5) : x[i][l];
+                    start = start * static_cast<int>(f.EB[k].shape[i]) + c[i][l] + f.amrToLocal[i]
+                            - static_cast<int>(low);
+                }
+                strides[dim - 1] = 1;
+                for (std::size_t i = dim - 1; i > 0; --i)
+                    strides[i - 1] = strides[i] * static_cast<int>(f.EB[k].shape[i]);
+                out[k][l] = linear_(f.EB[k].data + start, strides, w);
+            });
+        }
+        for (std::size_t k = 0; k < 6; ++k)
+            EB[k] = ld(out[k]);
+    }
+
+    /** the gather of a block at order 1: the lanes in rowCell from the cell's polynomials (made at
+     * the first block of the row), the few others one by one; false, with nothing done, if most
+     * lanes are in other cells
+     */
+    template<typename Cache>
+    [[gnu::always_inline]] static bool
+    basisGatherXs_(std::array<int, dim> const& rowCell, Cache& cache, BlockFields const& f,
+                   hyb::xs::bi const (&midCell)[dim], hyb::xs::bd const (&midDelta)[dim],
+                   hyb::xs::bd (&EB)[6])
+    {
+        using namespace hyb::xs;
+        auto same = midCell[0] == bi(rowCell[0]);
+        for (std::size_t i = 1; i < dim; ++i)
+            same = same & (midCell[i] == bi(rowCell[i]));
+        unsigned const away = ~static_cast<unsigned>(same.mask()) & 0xFFu;
+        if (2 * std::popcount(away) > static_cast<int>(blockSize)) [[unlikely]]
+            return false;
+
+        if (!cache.loaded) [[unlikely]]
+        {
+            std::array<int, dim> lc;
+            for (std::size_t i = 0; i < dim; ++i)
+                lc[i] = rowCell[i] + f.amrToLocal[i];
+            forEachComponent_(
+                [&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
+                    loadBasis_<unionShift_<1>(GridLayout::centering(quantity))>(f.EB[c], lc,
+                                                                                cache.U[c]);
+                });
+            cache.loaded = true;
+        }
+
+        bd upper[dim];
+        for (std::size_t i = 0; i < dim; ++i)
+            upper[i] = bd(_mm512_max_pd(midDelta[i] - bd(.5), _mm512_setzero_pd()));
+        forEachComponent_([&]<auto quantity>(std::size_t const c) __attribute__((always_inline)) {
+            constexpr auto shift = unionShift_<1>(GridLayout::centering(quantity));
+            EB[c]                = basisSum_<shift>(cache.U[c], midDelta, upper);
+        });
+        if (away != 0) [[unlikely]]
+            linearLanes_(away, f, midCell, midDelta, EB);
         return true;
     }
 
@@ -1687,14 +1924,24 @@ private:
 
         loadLanesAoS_(particles, first, n, delta, cell, v);
 
-        auto unionGather
-            = [&](bi const(&mid)[dim], bd const(&midDelta)[dim], bd const(&dW)[dim][nbrPts],
-                  bd const(&pW)[dim][nbrPts], bd(&EB)[6]) __attribute__((always_inline)) -> bool {
-            return unionGatherXs_<Interpolator_t, nbrPts>(rowCell, cache, f, mid, midDelta, dW, pW,
-                                                          EB);
-        };
+        if constexpr (basisGather<Interpolator_t::interp_order>)
+            return coreXs_<Interpolator_t>(
+                delta, cell, v, midCell, f, coef1,
+                [&](bi const(&mid)[dim], bd const(&midDelta)[dim], bd(&EB)[6])
+                    __attribute__((always_inline)) -> bool {
+                        return basisGatherXs_(rowCell, cache, f, mid, midDelta, EB);
+                    });
+        else
+        {
+            auto unionGather = [&](bi const(&mid)[dim], bd const(&midDelta)[dim],
+                                   bd const(&dW)[dim][nbrPts], bd const(&pW)[dim][nbrPts],
+                                   bd(&EB)[6]) __attribute__((always_inline)) -> bool {
+                return unionGatherXs_<Interpolator_t, nbrPts>(rowCell, cache, f, mid, midDelta, dW,
+                                                              pW, EB);
+            };
 
-        return coreXs_<Interpolator_t>(delta, cell, v, midCell, f, coef1, unionGather);
+            return coreXs_<Interpolator_t>(delta, cell, v, midCell, f, coef1, unionGather);
+        }
     }
 
     [[gnu::always_inline]] static void storeLanes_(PushBlock& b, hyb::xs::bd const (&delta)[dim],
