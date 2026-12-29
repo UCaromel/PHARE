@@ -344,14 +344,14 @@ TEST(CellPredictor, matchesPerParticlePushAndDeposit3D)
     allPredictorCases<3, 3>();
 }
 
-template<std::size_t dim>
+template<std::size_t dim, std::size_t interp>
 void throwsOnTooFastParticle()
 {
 #if PHARE_HYB_XSIMD
-    PredictorSetup<dim, 2> s{{.name = "too fast", .maxMove = .1, .ppc = 9}};
+    PredictorSetup<dim, interp> s{{.name = "too fast", .maxMove = .1, .ppc = 9}};
     s.particles.raw(static_cast<std::size_t>(s.particles.csr()[3])).v[0] = 1e3;
     Moments<dim> moments(s.layout.allocSize(HybridQuantity::Scalar::rho)[0]);
-    CellDeposit<dim, 2> cellDeposit;
+    CellDeposit<dim, interp> cellDeposit;
     auto const keep = [](auto const&) { return true; };
     EXPECT_ANY_THROW(s.pusher.pushEachDepositCell(s.particles, s.em, s.interpolator, s.layout,
                                                   s.coef, moments.targets(), cellDeposit, keep));
@@ -362,9 +362,12 @@ void throwsOnTooFastParticle()
 
 TEST(CellPredictor, throwsWhenAParticleMovesTooFar)
 {
-    throwsOnTooFastParticle<1>();
-    throwsOnTooFastParticle<2>();
-    throwsOnTooFastParticle<3>();
+    throwsOnTooFastParticle<1, 1>();
+    throwsOnTooFastParticle<1, 2>();
+    throwsOnTooFastParticle<2, 1>();
+    throwsOnTooFastParticle<2, 2>();
+    throwsOnTooFastParticle<3, 1>();
+    throwsOnTooFastParticle<3, 2>();
 }
 
 template<std::size_t dim, std::size_t interp>
