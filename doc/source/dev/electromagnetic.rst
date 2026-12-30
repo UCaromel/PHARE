@@ -113,6 +113,14 @@ Charge flux, not ion bulk velocity
    :math:`N_e` the ion charge density
    (:src:`src/core/data/electrons/electrons.hpp#L71-L99`). :issue:`1466` (electron velocity from charge).
 
+The pressure term stays out of Faraday
+   **Problem.** The isothermal term is the gradient of a node quantity, so its curl is zero on
+   one level. Where two levels meet, that node quantity has two values, one per level, and
+   the reflux turned the difference into B. :issue:`1654` (pressure term and reflux).
+   **Fix.** Ohm writes two fields: E, which pushes the ions, and ``Efaraday``, E without the
+   term, which goes in Faraday, in the flux sum and in the reflux
+   (:src:`src/core/data/electromag/electromag.hpp`).
+
 Dropping η or ν at no cost
    **Problem.** Testing ``eta > 0`` / ``nu > 0`` in every cell costs time.
    **Fix.** ``Constexprifier`` turns the two flags into template arguments once per call,
