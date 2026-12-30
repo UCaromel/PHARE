@@ -77,7 +77,7 @@ struct OhmTest : public ::testing::Test
     static constexpr double Te = 0.09;
 
     Grid_t n;
-    UsableVecFieldND V, B, J, Enew, pressureTerm;
+    UsableVecFieldND V, B, J, Enew, Efaraday, pressureTerm;
 
     OhmInfo ohm_info;
 
@@ -87,6 +87,7 @@ struct OhmTest : public ::testing::Test
         , B{"B", layout, HybridQuantity::Vector::B}
         , J{"J", layout, HybridQuantity::Vector::J}
         , Enew{"Enew", layout, HybridQuantity::Vector::E}
+        , Efaraday{"Efaraday", layout, HybridQuantity::Vector::E}
         , pressureTerm{"pressureTerm", layout, HybridQuantity::Vector::E}
         , ohm_info{OhmInfo::FROM(createDict())}
     {
@@ -368,7 +369,7 @@ TYPED_TEST(OhmTest, ThatElectricFieldIsOkFromOhmsLaw)
     IsothermalPressureTerm<typename TestFixture::GridYee>{TestFixture::Te}(layout, this->n,
                                                                            this->pressureTerm);
     Ohm_t{this->ohm_info, layout}(this->n, this->V, this->pressureTerm, this->B, this->J,
-                                  this->Enew);
+                                  this->Enew, this->Efaraday);
 
 
     auto const& [Exnew, Eynew, Eznew] = this->Enew();
@@ -517,8 +518,9 @@ TYPED_TEST(OhmTest, ThatElectricFieldIsOkFromOhmsLaw)
 
 
 // Ohm adds the pressure term it is given, whatever the closure that computed it: with
-// V = B = J = 0 and no resistivity, E is the pressure term, value for value
-TYPED_TEST(OhmTest, ThatElectricFieldIsThePressureTermWhenNothingElseActs)
+// V = B = J = 0 and no resistivity, E is the pressure term, value for value. The E given to
+// Faraday does not have it
+TYPED_TEST(OhmTest, ThatThePressureTermGoesInTheFullElectricFieldOnly)
 {
     using Ohm_t = TestFixture::Ohm_t;
 
@@ -547,13 +549,17 @@ TYPED_TEST(OhmTest, ThatElectricFieldIsThePressureTermWhenNothingElseActs)
         return dict;
     }();
     Ohm_t{OhmInfo::FROM(dict), layout}(this->n, this->V, this->pressureTerm, this->B, this->J,
-                                       this->Enew);
+                                       this->Enew, this->Efaraday);
 
     for (auto const c : {Component::X, Component::Y, Component::Z})
     {
-        auto& Ec   = this->Enew(c);
-        auto& term = this->pressureTerm(c);
-        layout.evalOnBox(Ec, [&](auto const&... ijk) { EXPECT_EQ(Ec(ijk...), term(ijk...)); });
+        auto& Ec    = this->Enew(c);
+        auto& Efarc = this->Efaraday(c);
+        auto& term  = this->pressureTerm(c);
+        layout.evalOnBox(Ec, [&](auto const&... ijk) {
+            EXPECT_EQ(Ec(ijk...), term(ijk...));
+            EXPECT_EQ(Efarc(ijk...), 0.);
+        });
     }
 }
 

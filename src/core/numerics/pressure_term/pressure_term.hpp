@@ -19,6 +19,11 @@ namespace PHARE::core
 // node quantity (the enthalpy). Written as a discrete gradient, its discrete curl vanishes exactly;
 // any other form lets density noise create magnetic field (#1527). Ohm only adds the result to E,
 // so it is computed on the box Ohm evaluates E on: the domain box of each E component.
+//
+// The gradient is curl-free on one level only: where two levels meet, the reflux and the
+// refinement mix two values of the node quantity, one per level (#1654). So Ohm keeps it out of
+// the E given to Faraday (Electromag::Efaraday). A pressure law with -grad(Pe)/n = -grad(phi) + R
+// must give the two parts separately: R does change B, and belongs in Efaraday.
 
 
 // Isothermal closure, Pe = Te n with a uniform Te: the pressure term is -Te grad(ln n), the

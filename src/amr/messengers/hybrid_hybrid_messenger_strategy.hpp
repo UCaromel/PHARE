@@ -932,8 +932,8 @@ namespace amr
 
         void registerSyncComms(std::unique_ptr<HybridMessengerInfo> const& info)
         {
-            electroSynchronizers_.add(info->modelElectric, electricFieldCoarseningOp_,
-                                      info->modelElectric);
+            for (auto const& electric : {info->modelElectric, info->modelEfaraday})
+                electroSynchronizers_.add(electric, electricFieldCoarseningOp_, electric);
 
             // no patch ghost refill after sync for the charge flux: the electron velocity
             // is only computed and used on the physical box

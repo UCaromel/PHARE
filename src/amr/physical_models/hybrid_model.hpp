@@ -189,10 +189,12 @@ void HybridModel<GridLayoutT, Electromag, Ions, Electrons, AMR_Types, Grid_t>::f
     // are communicated. The mass density and the bulk velocity are diagnostics only
     hybridInfo.modelMagnetic      = state.electromag.B.name();
     hybridInfo.modelElectric      = state.electromag.E.name();
+    hybridInfo.modelEfaraday      = state.electromag.Efaraday.name();
     hybridInfo.modelIonDensity    = state.ions.chargeDensityName();
     hybridInfo.modelIonChargeFlux = state.ions.chargeFlux().name();
 
     hybridInfo.initElectric.emplace_back(state.electromag.E.name());
+    hybridInfo.initElectric.emplace_back(state.electromag.Efaraday.name());
     hybridInfo.initMagnetic.emplace_back(state.electromag.B.name());
 
     hybridInfo.ghostElectric.push_back(hybridInfo.modelElectric);

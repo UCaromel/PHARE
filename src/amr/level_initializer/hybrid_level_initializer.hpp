@@ -207,13 +207,13 @@ namespace solver
                        double const time)
         {
             TimeSetter setTime{level, model, time};
-            auto& E         = model.state.electromag.E;
-            auto& electrons = model.state.electrons;
+            auto& electromag = model.state.electromag;
+            auto& electrons  = model.state.electrons;
             for (auto& patch : model.resourcesManager->enumerate(level, electrons))
                 electrons.update(amr::layoutFromPatch<GridLayoutT>(*patch));
-            Ohm_t{ohm_info, level, model}(model.state.electromag.B, model.state.J, E, electrons);
-            setTime(E);
-            messenger.fillElectricGhosts(E, level, 0.);
+            Ohm_t{ohm_info, level, model}(electromag, electrons);
+            setTime(electromag.E, electromag.Efaraday);
+            messenger.fillElectricGhosts(electromag.E, level, 0.);
         }
     };
 } // namespace solver
