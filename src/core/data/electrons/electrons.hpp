@@ -123,6 +123,7 @@ public:
         : ions_{ions}
         , Te_{dict["Te"].template to<double>()}
         , Pe_{"Pe", HybridQuantity::Scalar::P}
+        , enthalpy_{"electronEnthalpy", HybridQuantity::Scalar::P}
         , pressureTerm_{"pressureTerm", HybridQuantity::Vector::E}
         , isothermalPressureTerm_{Te_}
     {
@@ -134,9 +135,12 @@ public:
     //-------------------------------------------------------------------------
 
 
-    NO_DISCARD bool isUsable() const { return core::isUsable(Pe_, pressureTerm_, ions_); }
+    NO_DISCARD bool isUsable() const
+    {
+        return core::isUsable(Pe_, enthalpy_, pressureTerm_, ions_);
+    }
 
-    NO_DISCARD bool isSettable() const { return core::isSettable(Pe_, pressureTerm_); }
+    NO_DISCARD bool isSettable() const { return core::isSettable(Pe_, enthalpy_, pressureTerm_); }
 
     struct PressureProperty
     {
@@ -148,12 +152,12 @@ public:
 
     NO_DISCARD auto getCompileTimeResourcesViewList() const
     {
-        return std::forward_as_tuple(ions_, Pe_, pressureTerm_);
+        return std::forward_as_tuple(ions_, Pe_, enthalpy_, pressureTerm_);
     }
 
     NO_DISCARD auto getCompileTimeResourcesViewList()
     {
-        return std::forward_as_tuple(ions_, Pe_, pressureTerm_);
+        return std::forward_as_tuple(ions_, Pe_, enthalpy_, pressureTerm_);
     }
 
     //-------------------------------------------------------------------------
@@ -185,15 +189,19 @@ public:
     // one must call it too.
     void computePressureTerm(GridLayout const& layout)
     {
-        isothermalPressureTerm_(layout, ions_.chargeDensity(), pressureTerm_);
+        isothermalPressureTerm_(layout, ions_.chargeDensity(), enthalpy_, pressureTerm_);
     }
 
     NO_DISCARD VecField const& pressureTerm() const { return pressureTerm_; }
+
+    // the node quantity h of the last pressure term computed, -grad(h)
+    NO_DISCARD Field const& enthalpy() const { return enthalpy_; }
 
 private:
     Ions ions_;
     double const Te_ = 0;
     Field Pe_;
+    Field enthalpy_;
     VecField pressureTerm_;
     IsothermalPressureTerm<GridLayout> isothermalPressureTerm_;
 };
@@ -267,6 +275,7 @@ public:
     }
 
     NO_DISCARD VecField const& pressureTerm() const { return pressureClosure_.pressureTerm(); }
+    NO_DISCARD Field const& enthalpy() const { return pressureClosure_.enthalpy(); }
 
 private:
     FluxComputer fluxComput_;
@@ -339,6 +348,7 @@ public:
 
     void computePressureTerm(GridLayout const& layout) { momentModel_.computePressureTerm(layout); }
     NO_DISCARD VecField const& pressureTerm() const { return momentModel_.pressureTerm(); }
+    NO_DISCARD Field const& enthalpy() const { return momentModel_.enthalpy(); }
 
 private:
     ElectronMomentModel<Ions> momentModel_;

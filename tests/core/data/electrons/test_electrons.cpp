@@ -152,7 +152,8 @@ struct ElectronsTest : public ::testing::Test
     UsableVecField<dim> J, F, Ve, Vi, chargeFlux, pressureTerm;
     UsableTensorField<dim> ionTensor, protonTensor;
 
-    GridND ionChargeDensity, ionMassDensity, protonParticleDensity, protonChargeDensity, Pe;
+    GridND ionChargeDensity, ionMassDensity, protonParticleDensity, protonChargeDensity, Pe,
+        enthalpy;
 
     ParticleArray_t domainParticles{layout.AMRBox()};
     ParticleArray_t patchGhostParticles = domainParticles;
@@ -209,6 +210,8 @@ struct ElectronsTest : public ::testing::Test
         , protonChargeDensity{"protons_chargeDensity", HybridQuantity::Scalar::rho,
                               layout.allocSize(HybridQuantity::Scalar::rho)}
         , Pe{"Pe", HybridQuantity::Scalar::P, layout.allocSize(HybridQuantity::Scalar::P)}
+        , enthalpy{"electronEnthalpy", HybridQuantity::Scalar::P,
+                   layout.allocSize(HybridQuantity::Scalar::P)}
         , ions{_ions(F, ionChargeDensity, ionMassDensity, protonParticleDensity,
                      protonChargeDensity, Vi, chargeFlux, ionTensor, protonTensor, pack)}
         , electrons{createDict<dim>()["electrons"], ions, J}
@@ -221,8 +224,9 @@ struct ElectronsTest : public ::testing::Test
 
 
         auto&& pc                 = std::get<1>(emm.getCompileTimeResourcesViewList());
-        auto const& [_, P, Pterm] = pc.getCompileTimeResourcesViewList();
+        auto const& [_, P, h, Pterm] = pc.getCompileTimeResourcesViewList();
         P.setBuffer(&Pe);
+        h.setBuffer(&enthalpy);
         pressureTerm.set_on(Pterm);
 
         auto const& [Jx, Jy, Jz] = J();
@@ -536,7 +540,9 @@ TYPED_TEST(ElectronsTest, ThatIsothermalPressureTermIsMinusTeGradLnNe)
     electrons.update(layout);
 
     auto expected = UsableVecField<dim>{"expected", layout, HybridQuantity::Vector::E};
-    IsothermalPressureTerm<GridYee>{Te}(layout, electrons.density(), expected);
+    auto h        = typename TestFixture::GridND{"h", HybridQuantity::Scalar::P,
+                                          layout.allocSize(HybridQuantity::Scalar::P)};
+    IsothermalPressureTerm<GridYee>{Te}(layout, electrons.density(), h, expected);
     auto const& term = electrons.pressureTerm();
 
     auto nonZero = 0;
@@ -655,6 +661,8 @@ struct TwoPopulationElectronsTest : public ::testing::Test
         , ionMassDensity{"massDensity", HybridQuantity::Scalar::rho,
                          layout.allocSize(HybridQuantity::Scalar::rho)}
         , Pe{"Pe", HybridQuantity::Scalar::P, layout.allocSize(HybridQuantity::Scalar::P)}
+        , enthalpy{"electronEnthalpy", HybridQuantity::Scalar::P,
+                   layout.allocSize(HybridQuantity::Scalar::P)}
         , popBuffers{{{pops[0].name, layout}, {pops[1].name, layout}}}
         , ions{makeIons()}
         , electrons{dict["electrons"], ions, J}
@@ -664,8 +672,9 @@ struct TwoPopulationElectronsTest : public ::testing::Test
         Ve.set_on(std::get<0>(fc.getCompileTimeResourcesViewList()));
 
         auto&& pc                 = std::get<1>(emm.getCompileTimeResourcesViewList());
-        auto const& [_, P, Pterm] = pc.getCompileTimeResourcesViewList();
+        auto const& [_, P, h, Pterm] = pc.getCompileTimeResourcesViewList();
         P.setBuffer(&Pe);
+        h.setBuffer(&enthalpy);
         pressureTerm.set_on(Pterm);
 
         // uniform moments everywhere, ghost nodes included
@@ -691,7 +700,7 @@ struct TwoPopulationElectronsTest : public ::testing::Test
 
     UsableVecField<dim> J, Ve, Vi, chargeFlux, pressureTerm;
     UsableTensorField<dim> ionTensor;
-    GridND ionChargeDensity, ionMassDensity, Pe;
+    GridND ionChargeDensity, ionMassDensity, Pe, enthalpy;
     std::array<PopulationBuffers, nbrPops> popBuffers;
 
     IonsT ions;
