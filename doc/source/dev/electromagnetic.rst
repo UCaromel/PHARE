@@ -113,6 +113,15 @@ Charge flux, not ion bulk velocity
    :math:`N_e` the ion charge density
    (:src:`src/core/data/electrons/electrons.hpp#L71-L99`). :issue:`1466` (electron velocity from charge).
 
+The pressure term keeps one node value where two levels meet
+   **Problem.** The isothermal term is the gradient of a node quantity, the enthalpy, so its curl
+   is zero on one level. Where two levels meet, that quantity has two values, one per level, and
+   the reflux turned the difference into B. :issue:`1654` (pressure term and reflux).
+   **Fix.** The enthalpy is averaged, summed and coarsened as E is. When E is coarsened, the
+   gradient of the coarse enthalpy is replaced by that of the coarsened one
+   (:src:`src/amr/messengers/hybrid_hybrid_messenger_strategy.hpp`). The refinement of E onto new
+   fine cells is not corrected: it leaves a small B there, once.
+
 Dropping η or ν at no cost
    **Problem.** Testing ``eta > 0`` / ``nu > 0`` in every cell costs time.
    **Fix.** ``Constexprifier`` turns the two flags into template arguments once per call,
