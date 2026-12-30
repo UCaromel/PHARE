@@ -8,6 +8,7 @@
 #include "core/models/quantities/hybrid_quantities.hpp"
 #include "core/numerics/interpolator/interpolator.hpp"
 #include "core/numerics/moments/moments.hpp"
+#include "core/numerics/pressure_term/pressure_term.hpp"
 
 #include "refiner_pool.hpp"
 #include "synchronizer_pool.hpp"
@@ -194,11 +195,21 @@ namespace amr
 
             RefluxAlgo.registerCoarsen(e_reflux_id, e_fluxsum_id, electricFieldCoarseningOp_);
 
+            auto&& [h_reflux_id, h_fluxsum_id] = resourcesManager_->getIDsList(
+                hybridInfo->refluxElectronEnthalpy, hybridInfo->fluxSumElectronEnthalpy);
+            enthalpyRefluxAlgo_.registerCoarsen(h_reflux_id, h_fluxsum_id,
+                                                fieldMomentsCoarseningOp_);
+
             // we then need to refill the ghosts so that they agree with the newly refluxed cells
 
             PatchGhostRefluxedAlgo.registerRefine(e_reflux_id, e_reflux_id, e_reflux_id,
                                                   EfieldRefineOp_,
                                                   nonOverwriteInteriorTFfillPattern);
+
+            modelElectric_  = hybridInfo->modelElectric;
+            modelEnthalpy_  = hybridInfo->modelElectronEnthalpy;
+            refluxElectric_ = hybridInfo->refluxElectric;
+            refluxEnthalpy_ = hybridInfo->refluxElectronEnthalpy;
 
             registerGhostComms_(hybridInfo);
             registerInitComms(hybridInfo);
@@ -631,7 +642,10 @@ namespace amr
             PHARE_LOG_LINE_STR("synchronizing level " + std::to_string(levelNumber));
 
             // call coarsning schedules...
-            electroSynchronizers_.sync(levelNumber);
+            coarsenElectric_(
+                levelNumber, modelElectric_, modelEnthalpy_,
+                [&] { enthalpySynchronizers_.sync(levelNumber); },
+                [&] { electroSynchronizers_.sync(levelNumber); });
             chargeDensitySynchronizers_.sync(levelNumber);
             ionChargeFluxSynchronizers_.sync(levelNumber);
         }
@@ -641,7 +655,10 @@ namespace amr
         void reflux(int const coarserLevelNumber, int const fineLevelNumber,
                     double const syncTime) override
         {
-            refluxSchedules.at(fineLevelNumber)->coarsenData();
+            coarsenElectric_(
+                fineLevelNumber, refluxElectric_, refluxEnthalpy_,
+                [&] { enthalpyRefluxSchedules_.at(fineLevelNumber)->coarsenData(); },
+                [&] { refluxSchedules.at(fineLevelNumber)->coarsenData(); });
             patchGhostRefluxedSchedules.at(coarserLevelNumber)->fillData(syncTime);
         }
 
@@ -664,6 +681,42 @@ namespace amr
         }
 
     private:
+        /**
+         * @brief coarsens E and the electron enthalpy h of a fine level onto the next coarser one,
+         * keeping the pressure term -grad(h) of the coarse E a gradient.
+         *
+         * Coarsening E alone gives two values to h on the nodes of the coarse-fine boundary: the
+         * fine one in the coarsened edges, the coarse one in the uncovered edges ending there.
+         * -grad(h) then has a curl on the uncovered faces along the boundary, and makes B there
+         * (#1654). So h is coarsened first, and its gradient replaced on every coarse edge; the
+         * coarsening of E then overwrites the covered and boundary edges, with values built from
+         * the same h.
+         */
+        void coarsenElectric_(int const fineLevelNumber, std::string const& electricName,
+                              std::string const& enthalpyName, auto&& coarsenEnthalpy,
+                              auto&& coarsenE)
+        {
+            VecFieldT E{electricName, core::HybridQuantity::Vector::E};
+            FieldT enthalpy{enthalpyName, core::HybridQuantity::Scalar::P};
+
+            // the coarse level the schedules were built on
+            auto const coarseLevel
+                = interLevelBuiltOn_.at(fineLevelNumber)[fineLevelNumber - 1].lock();
+
+            auto const addGradient = [&](double const coef) {
+                for (auto& patch : resourcesManager_->enumerate(*coarseLevel, E, enthalpy))
+                    core::addEnthalpyGradient(layoutFromPatch<GridLayoutT>(*patch), enthalpy, coef,
+                                              E);
+            };
+
+            addGradient(+1.);
+            coarsenEnthalpy();
+            addGradient(-1.);
+            coarsenE();
+        }
+
+
+
         void buildSameLevelSchedules_(hierarchy_ptr const& hierarchy, int const levelNumber)
         {
             auto const level = hierarchy->getPatchLevel(levelNumber);
@@ -721,11 +774,14 @@ namespace amr
             // refluxing
             auto const& coarseLevel      = hierarchy->getPatchLevel(levelNumber - 1);
             refluxSchedules[levelNumber] = RefluxAlgo.createSchedule(coarseLevel, level);
+            enthalpyRefluxSchedules_[levelNumber]
+                = enthalpyRefluxAlgo_.createSchedule(coarseLevel, level);
 
             lvlGhostPartNewRefiners_.registerLevel(hierarchy, level);
 
             // and these for coarsening
             electroSynchronizers_.registerLevel(hierarchy, level);
+            enthalpySynchronizers_.registerLevel(hierarchy, level);
             chargeDensitySynchronizers_.registerLevel(hierarchy, level);
             ionChargeFluxSynchronizers_.registerLevel(hierarchy, level);
         }
@@ -760,9 +816,11 @@ namespace amr
             magGhostsRefiners_.removeLevel(levelNumber);
             lvlGhostPartNewRefiners_.removeLevel(levelNumber);
             electroSynchronizers_.removeLevel(levelNumber);
+            enthalpySynchronizers_.removeLevel(levelNumber);
             chargeDensitySynchronizers_.removeLevel(levelNumber);
             ionChargeFluxSynchronizers_.removeLevel(levelNumber);
             refluxSchedules.erase(levelNumber);
+            enthalpyRefluxSchedules_.erase(levelNumber);
         }
 
         // what buildSameLevelSchedules_ made for a level other than the root
@@ -888,6 +946,11 @@ namespace amr
             electricInitRefiners_.addStaticRefiners(info->initElectric, EfieldRefineOp_,
                                                     info->initElectric);
 
+            // a level's enthalpy must stay the one its E was built from: same refinement, same
+            // copies. On coarse nodes, the refined E and the refined enthalpy match exactly
+            electricInitRefiners_.addStaticRefiner(info->modelElectronEnthalpy, fieldRefineOp_,
+                                                   info->modelElectronEnthalpy);
+
             // level 0 only, never refined: an op for the schedule to be valid
             momentRebalanceRefiners_.addStaticRefiners(info->rebalancedMomentFields, fieldRefineOp_,
                                                        info->rebalancedMomentFields);
@@ -934,6 +997,8 @@ namespace amr
         {
             electroSynchronizers_.add(info->modelElectric, electricFieldCoarseningOp_,
                                       info->modelElectric);
+            enthalpySynchronizers_.add(info->modelElectronEnthalpy, fieldMomentsCoarseningOp_,
+                                       info->modelElectronEnthalpy);
 
             // no patch ghost refill after sync for the charge flux: the electron velocity
             // is only computed and used on the physical box
@@ -1084,9 +1149,15 @@ namespace amr
         std::map<int, std::shared_ptr<SAMRAI::xfer::RefineSchedule>> elecPatchGhostsRefineSchedules;
 
         SAMRAI::xfer::CoarsenAlgorithm RefluxAlgo{SAMRAI::tbox::Dimension{dimension}};
+        SAMRAI::xfer::CoarsenAlgorithm enthalpyRefluxAlgo_{SAMRAI::tbox::Dimension{dimension}};
         SAMRAI::xfer::RefineAlgorithm PatchGhostRefluxedAlgo;
         std::map<int, std::shared_ptr<SAMRAI::xfer::CoarsenSchedule>> refluxSchedules;
+        std::map<int, std::shared_ptr<SAMRAI::xfer::CoarsenSchedule>> enthalpyRefluxSchedules_;
         std::map<int, std::shared_ptr<SAMRAI::xfer::RefineSchedule>> patchGhostRefluxedSchedules;
+
+        // the coarse E and electron enthalpy coarsenElectric_ writes, at sync and at reflux
+        std::string modelElectric_, modelEnthalpy_;
+        std::string refluxElectric_, refluxEnthalpy_;
 
         // Level objects each level's schedules were built against: {L} for same-level schedules,
         // [root, L] for inter-level ones (coarse interpolation can read below L-1). SAMRAI
@@ -1141,6 +1212,7 @@ namespace amr
         SynchronizerPool<rm_t> chargeDensitySynchronizers_{resourcesManager_};
         SynchronizerPool<rm_t> ionChargeFluxSynchronizers_{resourcesManager_};
         SynchronizerPool<rm_t> electroSynchronizers_{resourcesManager_};
+        SynchronizerPool<rm_t> enthalpySynchronizers_{resourcesManager_};
 
 
         // built in the ctor body (makeRefineOperators_) from the composite runtime kernels.
