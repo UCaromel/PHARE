@@ -42,6 +42,9 @@ namespace amr
         std::string modelIonChargeFlux;
         std::string modelIonDensity;
 
+        // the node quantity h whose gradient, -grad(h), is the pressure term in modelElectric
+        std::string modelElectronEnthalpy;
+
         // store names of vector fields that need to be initialized by refinement
         // moments are initialized by particles so only EM fields need to be init.
         std::vector<std::string> initMagnetic;
@@ -71,6 +74,10 @@ namespace amr
         // below are the descriptions of the electric field that we use in the refluxing
         std::string refluxElectric;
         std::string fluxSumElectric;
+
+        // and of the electron enthalpy whose gradient they contain
+        std::string refluxElectronEnthalpy;
+        std::string fluxSumElectronEnthalpy;
 
         virtual ~HybridMessengerInfo() = default;
     };

@@ -42,6 +42,7 @@ private:
     using Ions             = HybridModel::ions_type;
     using ParticleArray    = Ions::particle_array_type;
     using VecFieldT        = HybridModel::vecfield_type;
+    using FieldT           = HybridModel::field_type;
     using GridLayout       = HybridModel::gridlayout_type;
     using Scalar           = GridLayout::Scalar;
     using ResourcesManager = HybridModel::resources_manager_type;
@@ -60,6 +61,12 @@ private:
 
     VecFieldT Bold_{this->name() + "_Bold", core::HybridQuantity::Vector::B};
     VecFieldT fluxSumE_{this->name() + "_fluxSumE", core::HybridQuantity::Vector::E};
+
+    // Electron enthalpy h: E contains -grad(h). h is averaged and summed exactly as E is, so that
+    // -grad(enthalpyAvg_) is the pressure term in electromagAvg_.E, and likewise for the flux sums.
+    FieldT enthalpyOld_{this->name() + "_enthalpyOld", core::HybridQuantity::Scalar::P};
+    FieldT enthalpyAvg_{this->name() + "_enthalpyAvg", core::HybridQuantity::Scalar::P};
+    FieldT fluxSumEnthalpy_{this->name() + "_fluxSumEnthalpy", core::HybridQuantity::Scalar::P};
     std::unordered_map<std::size_t, double> oldTime_;
 
     core::OhmInfo ohm_info;
@@ -216,6 +223,9 @@ void SolverPPC<HybridModel, AMR_Types>::registerResources(IPhysicalModel_t& mode
 
     hmodel.resourcesManager->registerResources(Bold_);
     hmodel.resourcesManager->registerResources(fluxSumE_);
+    hmodel.resourcesManager->registerResources(enthalpyOld_);
+    hmodel.resourcesManager->registerResources(enthalpyAvg_);
+    hmodel.resourcesManager->registerResources(fluxSumEnthalpy_);
 }
 
 
@@ -231,6 +241,9 @@ void SolverPPC<HybridModel, AMR_Types>::allocate(IPhysicalModel_t& model, patch_
 
     hmodel.resourcesManager->allocate(Bold_, patch, allocateTime);
     hmodel.resourcesManager->allocate(fluxSumE_, patch, allocateTime);
+    hmodel.resourcesManager->allocate(enthalpyOld_, patch, allocateTime);
+    hmodel.resourcesManager->allocate(enthalpyAvg_, patch, allocateTime);
+    hmodel.resourcesManager->allocate(fluxSumEnthalpy_, patch, allocateTime);
 }
 
 
@@ -250,6 +263,9 @@ void SolverPPC<HybridModel, AMR_Types>::fillMessengerInfo(
     hybridInfo.ghostMagnetic.emplace_back(Bpred.name());
     hybridInfo.refluxElectric  = Eavg.name();
     hybridInfo.fluxSumElectric = fluxSumE_.name();
+
+    hybridInfo.refluxElectronEnthalpy  = enthalpyAvg_.name();
+    hybridInfo.fluxSumElectronEnthalpy = fluxSumEnthalpy_.name();
 }
 
 
@@ -261,14 +277,17 @@ void SolverPPC<HybridModel, AMR_Types>::prepareStep(IPhysicalModel_t& model, lev
 
     auto& hybridModel = dynamic_cast<HybridModel&>(model);
     auto& B           = hybridModel.state.electromag.B;
+    auto& electrons   = hybridModel.state.electrons;
 
     for (auto& patch : level)
     {
-        auto dataOnPatch = hybridModel.resourcesManager->setOnPatch(*patch, B, Bold_);
+        auto dataOnPatch
+            = hybridModel.resourcesManager->setOnPatch(*patch, B, Bold_, electrons, enthalpyOld_);
 
         hybridModel.resourcesManager->setTime(Bold_, *patch, currentTime);
 
         Bold_.copyData(B);
+        enthalpyOld_.copyData(electrons.enthalpy());
     }
 }
 
@@ -283,8 +302,11 @@ void SolverPPC<HybridModel, AMR_Types>::accumulateFluxSum(IPhysicalModel_t& mode
     auto& Eavg        = electromagAvg_.E;
     auto& rm          = *hybridModel.resourcesManager;
 
-    for (auto& patch : rm.enumerate(level, fluxSumE_, Eavg))
+    for (auto& patch : rm.enumerate(level, fluxSumE_, Eavg, fluxSumEnthalpy_, enthalpyAvg_))
+    {
         core::operate<core::PlusEqualsProduct>(fluxSumE_, Eavg, coef);
+        core::operate<core::PlusEqualsProduct>(fluxSumEnthalpy_, enthalpyAvg_, coef);
+    }
 }
 
 
@@ -298,9 +320,10 @@ void SolverPPC<HybridModel, AMR_Types>::resetFluxSum(IPhysicalModel_t& model, le
     for (auto& patch : level)
     {
         auto const& layout = amr::layoutFromPatch<GridLayout>(*patch);
-        auto _             = hybridModel.resourcesManager->setOnPatch(*patch, fluxSumE_);
+        auto _ = hybridModel.resourcesManager->setOnPatch(*patch, fluxSumE_, fluxSumEnthalpy_);
 
         fluxSumE_.zero();
+        fluxSumEnthalpy_.zero();
     }
 }
 
@@ -543,10 +566,15 @@ void SolverPPC<HybridModel, AMR_Types>::average_(level_t& level, HybridModel& mo
         TimeSetter setTime{level, model, newTime};
         auto& rm         = *model.resourcesManager;
         auto& electromag = model.state.electromag;
-        for (auto& _ : rm.enumerate(level, electromag, electromagPred_, electromagAvg_))
+        auto& electrons  = model.state.electrons;
+        for (auto& _ : rm.enumerate(level, electromag, electromagPred_, electromagAvg_, electrons,
+                                    enthalpyOld_, enthalpyAvg_))
         {
             PHARE::core::average(electromag.B, electromagPred_.B, electromagAvg_.B);
             PHARE::core::average(electromag.E, electromagPred_.E, electromagAvg_.E);
+
+            // the electrons hold the enthalpy of the predicted E, the last one computed
+            PHARE::core::average(enthalpyOld_, electrons.enthalpy(), enthalpyAvg_);
         }
 
         setTime(electromagAvg_.B);

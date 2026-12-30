@@ -47,6 +47,11 @@ struct IsothermalPressureTermTest : public ::testing::Test
         return n;
     }
 
+    static Grid_t enthalpy(GridLayout_t const& layout)
+    {
+        return {"enthalpy", HybridQuantity::Scalar::P, layout.allocSize(HybridQuantity::Scalar::P)};
+    }
+
     // particle-noise-like density, uncorrelated from node to node, in [1, 1.5)
     static Grid_t noisyDensity(GridLayout_t const& layout)
     {
@@ -90,8 +95,9 @@ TYPED_TEST(IsothermalPressureTermTest, ThatItIsCurlFree)
         auto const n      = TestFixture::noisyDensity(layout);
         auto term = typename TestFixture::VecField_t{"term", layout, HybridQuantity::Vector::E};
         auto B    = typename TestFixture::VecField_t{"B", layout, HybridQuantity::Vector::B};
+        auto h            = TestFixture::enthalpy(layout);
 
-        IsothermalPressureTerm<typename TestFixture::GridLayout_t>{TestFixture::Te}(layout, n,
+        IsothermalPressureTerm<typename TestFixture::GridLayout_t>{TestFixture::Te}(layout, n, h,
                                                                                     term);
 
         auto maxTerm = 0.;
@@ -139,8 +145,9 @@ TYPED_TEST(IsothermalPressureTermTest, ThatItIsSecondOrderAccurate)
         auto const layout = TestFixture::layout(nCells);
         auto const nGrid  = TestFixture::density(layout, n);
         auto term = typename TestFixture::VecField_t{"term", layout, HybridQuantity::Vector::E};
+        auto h            = TestFixture::enthalpy(layout);
         IsothermalPressureTerm<typename TestFixture::GridLayout_t>{TestFixture::Te}(layout, nGrid,
-                                                                                    term);
+                                                                                    h, term);
         auto& Ex = term(Component::X);
         return TestFixture::maxAbs(layout, Ex, [&](auto... ijk) {
             auto const x
@@ -153,33 +160,6 @@ TYPED_TEST(IsothermalPressureTermTest, ThatItIsSecondOrderAccurate)
     auto const fine   = maxError(32);
     EXPECT_GT(coarse / fine, 3.6); // 4 for second order
     EXPECT_LT(coarse / fine, 4.4);
-}
-
-
-// patches of different sizes in a row: the scratch buffer holding ln(n) keeps the previous
-// patch's values on nodes it does not rewrite, which must not change the result
-TYPED_TEST(IsothermalPressureTermTest, ThatReusingItOnAnotherPatchSizeGivesTheSameResult)
-{
-    using GridLayout_t = typename TestFixture::GridLayout_t;
-    using VecField_t   = typename TestFixture::VecField_t;
-
-    auto const big    = TestFixture::layout(24);
-    auto const small  = TestFixture::layout(10);
-    auto const nBig   = TestFixture::noisyDensity(big);
-    auto const nSmall = TestFixture::noisyDensity(small);
-
-    auto reused  = IsothermalPressureTerm<GridLayout_t>{TestFixture::Te};
-    auto onBig   = VecField_t{"term", big, HybridQuantity::Vector::E};
-    auto onSmall = VecField_t{"term", small, HybridQuantity::Vector::E};
-    reused(big, nBig, onBig);
-    reused(small, nSmall, onSmall);
-
-    auto fresh = VecField_t{"term", small, HybridQuantity::Vector::E};
-    IsothermalPressureTerm<GridLayout_t>{TestFixture::Te}(small, nSmall, fresh);
-
-    for (auto const c : {Component::X, Component::Y, Component::Z})
-        small.evalOnBox(
-            fresh(c), [&](auto const&... ijk) { EXPECT_EQ(onSmall(c)(ijk...), fresh(c)(ijk...)); });
 }
 
 

@@ -365,8 +365,10 @@ TYPED_TEST(OhmTest, ThatElectricFieldIsOkFromOhmsLaw)
     auto const layout = NDlayout<dim, interp>::create();
 
     // the reference values (test_ohm.py) use the isothermal pressure term, so build it the same way
-    IsothermalPressureTerm<typename TestFixture::GridYee>{TestFixture::Te}(layout, this->n,
-                                                                           this->pressureTerm);
+    auto enthalpy = typename TestFixture::Grid_t{"enthalpy", HybridQuantity::Scalar::P,
+                                                 layout.allocSize(HybridQuantity::Scalar::P)};
+    IsothermalPressureTerm<typename TestFixture::GridYee>{TestFixture::Te}(
+        layout, this->n, enthalpy, this->pressureTerm);
     Ohm_t{this->ohm_info, layout}(this->n, this->V, this->pressureTerm, this->B, this->J,
                                   this->Enew);
 

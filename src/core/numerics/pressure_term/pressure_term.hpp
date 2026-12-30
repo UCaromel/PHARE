@@ -1,8 +1,6 @@
 #ifndef PHARE_CORE_NUMERICS_PRESSURE_TERM_HPP
 #define PHARE_CORE_NUMERICS_PRESSURE_TERM_HPP
 
-#include "core/data/field/field.hpp"
-#include "core/utilities/scratch.hpp"
 #include "core/data/vecfield/vecfield_component.hpp"
 #include "core/numerics/differential_operators.hpp"
 
@@ -21,9 +19,27 @@ namespace PHARE::core
 // so it is computed on the box Ohm evaluates E on: the domain box of each E component.
 
 
-// Isothermal closure, Pe = Te n with a uniform Te: the pressure term is -Te grad(ln n), the
-// discrete gradient of the node quantity Te ln(n).
-// n is primal, so grad(ln n) lands on the E edges. n must be > 0 on the domain nodes.
+// E += coef * grad(enthalpy), on the domain box of each E component. The enthalpy is primal, so its
+// gradient lands on the E edges; only its domain nodes are read.
+template<typename GridLayout, typename Enthalpy, typename VecField>
+void addEnthalpyGradient(GridLayout const& layout, Enthalpy const& enthalpy, double const coef,
+                         VecField& E)
+{
+    auto const gradient = grad(layout, enthalpy);
+    auto const add      = [&](auto& component, auto const& partial) {
+        if (layout.centering(component) != partial.centering())
+            throw std::runtime_error("pressure term: grad(enthalpy) is not centred like E");
+        layout.evalOnBox(
+            component, [&](auto const&... ijk) { component(ijk...) += coef * partial({ijk...}); });
+    };
+    add(E(Component::X), gradient.x);
+    add(E(Component::Y), gradient.y);
+    add(E(Component::Z), gradient.z);
+}
+
+
+// Isothermal closure, Pe = Te n with a uniform Te: the enthalpy is Te ln(n), the pressure term
+// -grad(Te ln n). n must be > 0 on the domain nodes, the only ones where the enthalpy is computed.
 template<typename GridLayout>
 class IsothermalPressureTerm
 {
@@ -33,31 +49,15 @@ public:
     {
     }
 
-    template<typename Density, typename VecField>
-    void operator()(GridLayout const& layout, Density const& n, VecField& pressureTerm) const
+    template<typename Density, typename Enthalpy, typename VecField>
+    void operator()(GridLayout const& layout, Density const& n, Enthalpy& enthalpy,
+                    VecField& pressureTerm) const
     {
-        using NodeField = Field<GridLayout::dimension, typename Density::physical_quantity_type>;
+        layout.evalOnBox(n,
+                         [&](auto const&... ijk) { enthalpy(ijk...) = Te_ * std::log(n(ijk...)); });
 
-        // ln(n) lives in a scratch buffer, held until the term is written. The gradient
-        // on E's domain box reads n on domain nodes only, so ln(n) is computed there only: its
-        // ghost nodes keep whatever the buffer held before, and are never read.
-        Scratch<typename NodeField::value_type> scratch{n.size()};
-        auto lnN = NodeField{"lnN", n.physicalQuantity(), scratch.data(), n.shape()};
-        layout.evalOnBox(n, [&](auto const&... ijk) { lnN(ijk...) = std::log(n(ijk...)); });
-
-        auto const gradLnN = grad(layout, lnN);
-        auto const fill    = [&](auto& component, auto const& partial) {
-            if (layout.centering(component) != partial.centering())
-                throw std::runtime_error(
-                    "isothermal pressure term: grad(ln n) is not centred like the pressure "
-                       "term (n must be primal, the term E-centred)");
-            layout.evalOnBox(component, [&](auto const&... ijk) {
-                component(ijk...) = -Te_ * partial({ijk...});
-            });
-        };
-        fill(pressureTerm(Component::X), gradLnN.x);
-        fill(pressureTerm(Component::Y), gradLnN.y);
-        fill(pressureTerm(Component::Z), gradLnN.z);
+        pressureTerm.zero();
+        addEnthalpyGradient(layout, enthalpy, -1., pressureTerm);
     }
 
 private:
