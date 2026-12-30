@@ -14,6 +14,8 @@ namespace PHARE
 {
 namespace core
 {
+    // E is the full electric field, the one that pushes the particles. Efaraday is E without the
+    // gradient part of the electron pressure term (see pressure_term.hpp), the one that advances B.
     template<typename VecFieldT>
     class Electromag
     {
@@ -22,6 +24,7 @@ namespace core
 
         explicit Electromag(std::string name)
             : E{name + "_E", HybridQuantity::Vector::E}
+            , Efaraday{name + "_Efaraday", HybridQuantity::Vector::E}
             , B{name + "_B", HybridQuantity::Vector::B}
             , Binit_{}
         {
@@ -31,6 +34,7 @@ namespace core
             : E{dict["name"].template to<std::string>() + "_"
                     + dict["electric"]["name"].template to<std::string>(),
                 HybridQuantity::Vector::E}
+            , Efaraday{E.name() + "faraday", HybridQuantity::Vector::E}
             , B{dict["name"].template to<std::string>() + "_"
                     + dict["magnetic"]["name"].template to<std::string>(),
                 HybridQuantity::Vector::B}
@@ -52,16 +56,19 @@ namespace core
         //                  start the ResourcesUser interface
         //-------------------------------------------------------------------------
 
-        NO_DISCARD bool isUsable() const { return E.isUsable() && B.isUsable(); }
+        NO_DISCARD bool isUsable() const { return core::isUsable(E, Efaraday, B); }
 
-        NO_DISCARD bool isSettable() const { return E.isSettable() && B.isSettable(); }
+        NO_DISCARD bool isSettable() const { return core::isSettable(E, Efaraday, B); }
 
         NO_DISCARD auto getCompileTimeResourcesViewList() const
         {
-            return std::forward_as_tuple(E, B);
+            return std::forward_as_tuple(E, Efaraday, B);
         }
 
-        NO_DISCARD auto getCompileTimeResourcesViewList() { return std::forward_as_tuple(E, B); }
+        NO_DISCARD auto getCompileTimeResourcesViewList()
+        {
+            return std::forward_as_tuple(E, Efaraday, B);
+        }
 
 
         //-------------------------------------------------------------------------
@@ -71,10 +78,12 @@ namespace core
         void copyData(Electromag const& source)
         {
             E.copyData(source.E);
+            Efaraday.copyData(source.Efaraday);
             B.copyData(source.B);
         }
 
         VecFieldT E;
+        VecFieldT Efaraday;
         VecFieldT B;
 
     private:

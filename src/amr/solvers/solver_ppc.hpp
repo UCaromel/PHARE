@@ -242,13 +242,14 @@ void SolverPPC<HybridModel, AMR_Types>::fillMessengerInfo(
 {
     auto& hybridInfo = dynamic_cast<amr::HybridMessengerInfo&>(*info);
 
-    auto const& Eavg  = electromagAvg_.E;
-    auto const& Bpred = electromagPred_.B;
+    auto const& Eavg        = electromagAvg_.E;
+    auto const& EfaradayAvg = electromagAvg_.Efaraday;
+    auto const& Bpred       = electromagPred_.B;
 
     hybridInfo.ghostElectric.emplace_back(Eavg.name());
     hybridInfo.initMagnetic.emplace_back(Bpred.name());
     hybridInfo.ghostMagnetic.emplace_back(Bpred.name());
-    hybridInfo.refluxElectric  = Eavg.name();
+    hybridInfo.refluxElectric  = EfaradayAvg.name();
     hybridInfo.fluxSumElectric = fluxSumE_.name();
 }
 
@@ -280,11 +281,11 @@ void SolverPPC<HybridModel, AMR_Types>::accumulateFluxSum(IPhysicalModel_t& mode
     PHARE_LOG_SCOPE(1, "SolverPPC::accumulateFluxSum");
 
     auto& hybridModel = dynamic_cast<HybridModel&>(model);
-    auto& Eavg        = electromagAvg_.E;
+    auto& EfaradayAvg = electromagAvg_.Efaraday;
     auto& rm          = *hybridModel.resourcesManager;
 
-    for (auto& patch : rm.enumerate(level, fluxSumE_, Eavg))
-        core::operate<core::PlusEqualsProduct>(fluxSumE_, Eavg, coef);
+    for (auto& patch : rm.enumerate(level, fluxSumE_, EfaradayAvg))
+        core::operate<core::PlusEqualsProduct>(fluxSumE_, EfaradayAvg, coef);
 }
 
 
@@ -311,11 +312,11 @@ void SolverPPC<HybridModel, AMR_Types>::reflux(IPhysicalModel_t& model, level_t&
 {
     auto& hybridModel     = dynamic_cast<HybridModel&>(model);
     auto& hybridMessenger = dynamic_cast<HybridMessenger&>(messenger);
-    auto& Eavg            = electromagAvg_.E;
+    auto& EfaradayAvg     = electromagAvg_.Efaraday;
     auto& B               = hybridModel.state.electromag.B;
     auto dt               = time - oldTime_[level.getLevelNumber()];
 
-    Faraday_t{level, hybridModel}(Bold_, Eavg, B, dt);
+    Faraday_t{level, hybridModel}(Bold_, EfaradayAvg, B, dt);
 
     hybridMessenger.fillMagneticGhosts(B, level, time);
 }
@@ -420,7 +421,7 @@ void SolverPPC<HybridModel, AMR_Types>::predictor1_(level_t& level, HybridModel&
     {
         PHARE_LOG_SCOPE(1, "SolverPPC::predictor1_.faraday");
         auto const dt = newTime - currentTime;
-        faraday(model.state.electromag.B, model.state.electromag.E, electromagPred_.B, dt);
+        faraday(model.state.electromag.B, model.state.electromag.Efaraday, electromagPred_.B, dt);
         setTime(electromagPred_.B);
     }
     {
@@ -440,8 +441,8 @@ void SolverPPC<HybridModel, AMR_Types>::predictor1_(level_t& level, HybridModel&
     {
         PHARE_LOG_SCOPE(1, "SolverPPC::predictor1_.ohm");
         update_electrons(level, model);
-        ohm(electromagPred_.B, electromagPred_.E, model.state.electrons);
-        setTime(electromagPred_.E);
+        ohm(electromagPred_, model.state.electrons);
+        setTime(electromagPred_.E, electromagPred_.Efaraday);
     }
 }
 
@@ -459,7 +460,7 @@ void SolverPPC<HybridModel, AMR_Types>::predictor2_(level_t& level, HybridModel&
     {
         PHARE_LOG_SCOPE(1, "SolverPPC::predictor2_.faraday");
         auto dt = newTime - currentTime;
-        faraday(model.state.electromag.B, electromagAvg_.E, electromagPred_.B, dt);
+        faraday(model.state.electromag.B, electromagAvg_.Efaraday, electromagPred_.B, dt);
         setTime(electromagPred_.B);
     }
     {
@@ -478,8 +479,8 @@ void SolverPPC<HybridModel, AMR_Types>::predictor2_(level_t& level, HybridModel&
     {
         PHARE_LOG_SCOPE(1, "SolverPPC::predictor2_.ohm");
         update_electrons(level, model);
-        ohm(electromagPred_.B, electromagPred_.E, model.state.electrons);
-        setTime(electromagPred_.E);
+        ohm(electromagPred_, model.state.electrons);
+        setTime(electromagPred_.E, electromagPred_.Efaraday);
     }
 }
 
@@ -501,7 +502,7 @@ void SolverPPC<HybridModel, AMR_Types>::corrector_(level_t& level, HybridModel& 
     {
         PHARE_LOG_SCOPE(1, "SolverPPC::corrector_.faraday");
         auto dt = newTime - currentTime;
-        faraday(electromag.B, electromagAvg_.E, electromag.B, dt);
+        faraday(electromag.B, electromagAvg_.Efaraday, electromag.B, dt);
         setTime(model.state.electromag.B);
     }
     {
@@ -521,8 +522,8 @@ void SolverPPC<HybridModel, AMR_Types>::corrector_(level_t& level, HybridModel& 
         PHARE_LOG_SCOPE(1, "SolverPPC::corrector_.ohm");
 
         update_electrons(level, model);
-        ohm(electromag.B, electromag.E, model.state.electrons);
-        setTime(model.state.electromag.E);
+        ohm(electromag, model.state.electrons);
+        setTime(electromag.E, electromag.Efaraday);
     }
     {
         PHARE_LOG_SCOPE(1, "SolverPPC::corrector_.ohm::schedules");
@@ -547,16 +548,19 @@ void SolverPPC<HybridModel, AMR_Types>::average_(level_t& level, HybridModel& mo
         {
             PHARE::core::average(electromag.B, electromagPred_.B, electromagAvg_.B);
             PHARE::core::average(electromag.E, electromagPred_.E, electromagAvg_.E);
+            PHARE::core::average(electromag.Efaraday, electromagPred_.Efaraday,
+                                 electromagAvg_.Efaraday);
         }
 
         setTime(electromagAvg_.B);
-        setTime(electromagAvg_.E);
+        setTime(electromagAvg_.E, electromagAvg_.Efaraday);
     }
 
 
     // the following will fill E on all edges of all ghost cells, including those
     // on domain border. For level ghosts, electric field will be obtained from
-    // next coarser level E average
+    // next coarser level E average.
+    // Efaraday needs no ghost: Faraday only reads domain edges.
 
     PHARE_LOG_SCOPE(1, "SolverPPC::average::schedules");
     fromCoarser.fillElectricGhosts(electromagAvg_.E, level, (currentTime + newTime) / 2.);

@@ -83,11 +83,12 @@ public:
     {
     }
 
-    // pressureTerm: -grad(Pe)/n on the E edges, from the electron pressure closure (see
-    // pressure_term.hpp). n is only read by spatial hyper-resistivity.
+    // pressureTerm: the gradient part of -grad(Pe)/n on the E edges, from the electron pressure
+    // closure (see pressure_term.hpp). It goes in Enew only, not in Efaraday, which advances B.
+    // n is only read by spatial hyper-resistivity.
     template<typename VecField, typename Field>
     void operator()(Field const& n, VecField const& Ve, VecField const& pressureTerm,
-                    VecField const& B, VecField const& J, VecField& Enew)
+                    VecField const& B, VecField const& J, VecField& Enew, VecField& Efaraday)
     {
         for (auto const c : {Component::X, Component::Y, Component::Z})
             if (layout_.centering(pressureTerm(c)) != layout_.centering(Enew(c)))
@@ -98,7 +99,8 @@ public:
         // nu is zero without ever testing the flags inside the evalOnBox loop.
         Constexprifier{isResistive,
                        isHyperResistive}([&]<bool withResistivity, bool withHyperResistivity>() {
-            solve_<withResistivity, withHyperResistivity>(n, Ve, pressureTerm, B, J, Enew);
+            solve_<withResistivity, withHyperResistivity>(n, Ve, pressureTerm, B, J, Enew,
+                                                          Efaraday);
         });
     }
 
@@ -107,7 +109,7 @@ private:
 
     template<bool withResistivity, bool withHyperResistivity, typename VecField, typename Field>
     void solve_(Field const& n, VecField const& Ve, VecField const& pressureTerm, VecField const& B,
-                VecField const& J, VecField& Enew) const
+                VecField const& J, VecField& Enew, VecField& Efaraday) const
     {
         using Pack = OhmPack<VecField, Field>;
 
@@ -115,15 +117,15 @@ private:
 
         layout_.evalOnBox(Exnew, [&](auto&... args) {
             this->template E_Eq_<Component::X, withResistivity, withHyperResistivity>(
-                Pack{Enew, n, Ve, B, J}, pressureTerm(Component::X), args...);
+                Pack{Enew, Efaraday, n, Ve, B, J}, pressureTerm(Component::X), args...);
         });
         layout_.evalOnBox(Eynew, [&](auto&... args) {
             this->template E_Eq_<Component::Y, withResistivity, withHyperResistivity>(
-                Pack{Enew, n, Ve, B, J}, pressureTerm(Component::Y), args...);
+                Pack{Enew, Efaraday, n, Ve, B, J}, pressureTerm(Component::Y), args...);
         });
         layout_.evalOnBox(Eznew, [&](auto&... args) {
             this->template E_Eq_<Component::Z, withResistivity, withHyperResistivity>(
-                Pack{Enew, n, Ve, B, J}, pressureTerm(Component::Z), args...);
+                Pack{Enew, Efaraday, n, Ve, B, J}, pressureTerm(Component::Z), args...);
         });
     }
 
@@ -131,6 +133,7 @@ private:
     struct OhmPack
     {
         VecField& Exyz;
+        VecField& Efaraday;
         Field const& n;
         VecField const &Ve, &B, &J;
     };
@@ -140,19 +143,19 @@ private:
              typename PressureTerm, typename... IDXs>
     void E_Eq_(OhmPack&& pack, PressureTerm const& pressureTerm, IDXs const&... ijk) const
     {
-        auto const& [E, n, Ve, B, J] = pack;
-        auto& Exyz                   = E(Tag);
+        auto const& [E, Efaraday, n, Ve, B, J] = pack;
 
         static_assert(Components::check<Tag>());
 
-        auto E_ = ideal_<Tag>(Ve, B, {ijk...}) + pressureTerm(ijk...);
+        auto E_ = ideal_<Tag>(Ve, B, {ijk...});
 
         if constexpr (withResistivity)
             E_ += resistive_<Tag>(J, {ijk...});
         if constexpr (withHyperResistivity)
             E_ += hyperresistive_<Tag>(J, B, n, {ijk...});
 
-        Exyz(ijk...) = E_;
+        Efaraday(Tag)(ijk...) = E_;
+        E(Tag)(ijk...)        = E_ + pressureTerm(ijk...);
     }
 
 

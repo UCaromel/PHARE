@@ -39,6 +39,7 @@ namespace amr
         // i.e. that constitute the state of the model between two time steps.
         std::string modelMagnetic;
         std::string modelElectric;
+        std::string modelEfaraday;
         std::string modelIonChargeFlux;
         std::string modelIonDensity;
 
