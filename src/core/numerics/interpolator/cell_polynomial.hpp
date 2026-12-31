@@ -247,7 +247,7 @@ private:
         Row sum{};
         for (int n = 0; n < size; ++n)
         {
-            Row column;
+            Row column{};
             for (int k = 0; k < size; ++k)
                 column[k] = Basis::nodeToCoef[k][n];
             sum += row[n] * column;
