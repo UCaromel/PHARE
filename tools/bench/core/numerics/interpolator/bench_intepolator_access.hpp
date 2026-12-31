@@ -10,7 +10,7 @@
 
 // frozen copy of the MeshToParticle/ParticleToMesh field access before stride based access
 //  and the fused __restrict deposit, as a baseline for the production Interpolator
-//  index and weight computation is the production one (Interpolator::computeGatherWeights_)
+//  index and weight computation is the production one (Interpolator::gatherWeights_)
 
 namespace PHARE::core::bench::previous
 {
@@ -169,8 +169,9 @@ public:
         using E_B_tuple = std::tuple<std::array<double, 3>, std::array<double, 3>>;
         using Scalar    = HybridQuantity::Scalar;
 
-        this->computeGatherWeights_(layout, currPart.iCell, currPart.delta);
-        auto const indexWeights = this->gatherIndexWeights_();
+        auto const gatherWeights
+            = this->gatherWeights_(layout.AMRToLocal(Point{currPart.iCell}), currPart.delta);
+        auto const indexWeights = gatherWeights.indexWeights();
 
         E_B_tuple particle_EB;
         auto& [pE, pB]        = particle_EB;
