@@ -11,11 +11,10 @@
 // 4 doubles per lane and stencil row, transposed in registers (hyb_xsimd.hpp loadRows).
 // Deposit: per particle at interpolation order 1, by blocks (start indices and weights in lane
 // loops, then the lanes deposited in particle order) from order 2 on.
-// Cell kernels (with xsimd, domain arrays kept sorted by cell, IonUpdater particle_sort):
-// blocks are formed per cell row; a block whose lanes all stay in the row's cell at mid step
-// interpolates the fields from the cell's stencil union, loaded once per cell (boris.hpp
-// pushBlockCell_), and the deposit accumulates in a lane-private window per cell
-// (interpolator/cell_deposit.hpp).
+// Cell kernels (with xsimd, domain arrays kept sorted by cell, IonUpdater particle_sort): blocks
+// are formed per cell row; the particles in the row's cell at mid step interpolate the fields from
+// what is loaded once per cell (boris.hpp pushEachDepositRows_), and predictor and corrector
+// deposit them while they push (interpolator/cell_deposit.hpp).
 
 #include <algorithm>
 #include <array>

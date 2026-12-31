@@ -1,8 +1,7 @@
-// Cell deposit (CellDeposit, sorted domain arrays) against the per-particle
-// deposit (Interpolator::depositOn): same particles, density and flux equal up
-// to the summation order. The predictor (BorisPusher::pushEachDepositCell) against
-// push + deposit of a copy of each particle. The corrector that deposits while it pushes
-// (BorisPusher::moveInPlaceDepositCell) against moveInPlace + deposit, then in the ion updater.
+// The cell kernels of the sorted domain arrays (with xsimd) against the per-particle push
+// (BorisPusher::push) and deposit (Interpolator::depositOn), equal up to the summation order: the
+// predictor (BorisPusher::pushEachDepositCell), the corrector that deposits while it pushes
+// (BorisPusher::moveInPlaceDepositCell), and the ion updater.
 // The E and B read of the push kernels, with xsimd or not, against the interpolator's.
 
 #include "core/data/particles/particle_array.hpp"
@@ -32,20 +31,6 @@
 
 namespace PHARE::core
 {
-// the AMR to local index shift of a patch whose first domain cell is local
-// index `ghosts`
-template<std::size_t dim>
-struct ShiftLayout
-{
-    static constexpr int ghosts = 5;
-    Point<int, dim> AMRToLocal(Point<int, dim> amr) const
-    {
-        for (std::size_t d = 0; d < dim; ++d)
-            amr[d] += ghosts;
-        return amr;
-    }
-};
-
 template<std::size_t dim>
 struct Moments
 {
@@ -85,96 +70,6 @@ inline double relDiff(std::vector<double> const& a, std::vector<double> const& b
 }
 
 enum class ArrayLayout { unsorted, rows, bags };
-
-template<std::size_t dim, std::size_t interp>
-void cellDepositMatchesPerParticle(ArrayLayout const layout)
-{
-#if PHARE_HYB_XSIMD
-    constexpr int cells = 6;
-    constexpr int ppc   = 21; // not a multiple of the lane count: partial blocks in every row
-    std::mt19937_64 gen(1234 + 10 * dim + interp);
-    std::uniform_real_distribution<double> unit(0., 1.);
-    std::uniform_int_distribution<int> cell(0, cells - 1);
-
-    Box<int, dim> box;
-    for (std::size_t d = 0; d < dim; ++d)
-    {
-        box.lower[d] = 0;
-        box.upper[d] = cells - 1;
-    }
-    ParticleArray<dim> particles(box);
-    for (int i = 0; i < ppc * static_cast<int>(box.size()); ++i)
-    {
-        Particle<dim> p;
-        p.weight = .5 + unit(gen);
-        for (std::size_t d = 0; d < dim; ++d)
-        {
-            p.iCell[d] = cell(gen);
-            p.delta[d] = unit(gen);
-        }
-        for (auto& v : p.v)
-            v = 2. * unit(gen) - 1.;
-        particles.push_back(p);
-    }
-
-    typename ParticleArray<dim>::SortScratch scratch;
-    auto const keyOf = [&](auto const& p) { return particles.key(p.iCell); };
-    if (layout == ArrayLayout::rows)
-        particles.layoutRows(keyOf, scratch);
-    else if (layout == ArrayLayout::bags)
-    {
-        std::vector<std::pair<std::size_t, int>> noCrossers;
-        particles.sortBags(keyOf, 0, noCrossers, scratch);
-        ASSERT_TRUE(particles.bagged());
-    }
-
-    std::size_t const nodes = cells + 2 * ShiftLayout<dim>::ghosts + 1;
-    Moments<dim> reference(nodes), cellDeposited(nodes);
-
-    ShiftLayout<dim> const shift;
-    Interpolator<dim, interp> interpolator;
-    auto const refTargets = reference.targets();
-    particles.forEachLiveRun([&](std::size_t const first, std::size_t const last) {
-        for (auto i = first; i < last; ++i)
-            interpolator.depositOn(particles.raw(i), refTargets, shift);
-    });
-
-    std::array<int, dim> a2l;
-    a2l.fill(ShiftLayout<dim>::ghosts);
-    CellDeposit<dim, interp> cellDeposit;
-    cellDeposit.depositArray(particles, cellDeposited.targets(), a2l);
-
-    // the b-spline weights of a particle sum to 1: the density sums to the total weight
-    double totalWeight = 0, totalDensity = 0;
-    particles.forEachLiveRun([&](std::size_t const first, std::size_t const last) {
-        for (auto i = first; i < last; ++i)
-            totalWeight += particles.raw(i).weight;
-    });
-    for (auto const n : reference.n)
-        totalDensity += n;
-    EXPECT_NEAR(totalDensity, totalWeight, 1e-12 * totalWeight);
-
-    double const tol = 1e-14;
-    EXPECT_LE(relDiff(cellDeposited.n, reference.n), tol);
-    EXPECT_LE(relDiff(cellDeposited.x, reference.x), tol);
-    EXPECT_LE(relDiff(cellDeposited.y, reference.y), tol);
-    EXPECT_LE(relDiff(cellDeposited.z, reference.z), tol);
-#else
-    (void)layout;
-    GTEST_SKIP() << "cell kernels need xsimd";
-#endif
-}
-
-template<std::size_t dim, std::size_t interp>
-void allLayouts()
-{
-    for (auto layout : {ArrayLayout::rows, ArrayLayout::bags})
-    {
-        SCOPED_TRACE("dim " + std::to_string(dim) + " interp " + std::to_string(interp) + " layout "
-                     + std::to_string(static_cast<int>(layout)));
-        cellDepositMatchesPerParticle<dim, interp>(layout);
-    }
-}
 
 struct PredictorCase
 {
@@ -490,58 +385,61 @@ TEST(CellPredictor, throwsWhenAParticleMovesTooFar)
 }
 
 template<std::size_t dim, std::size_t interp>
-void correctorMatchesPushThenDeposit(PredictorCase const& test)
+void correctorMatchesPerParticle(PredictorCase const& test)
 {
 #if PHARE_HYB_XSIMD
     SCOPED_TRACE("dim " + std::to_string(dim) + " interp " + std::to_string(interp) + " "
                  + test.name);
     using Setup  = PredictorSetup<dim, interp>;
-    using Range  = IndexRange<typename Setup::Particles>;
     using Change = std::tuple<std::size_t, std::array<int, dim>, std::array<int, dim>>;
-    Setup expected{test}, fused{test}; // same seed, same particles and fields
-    auto const box  = expected.keepBox(test.trimmedKeep);
-    auto const keep = [&](auto const& cell) { return isIn(Point{cell}, box); };
-    auto changes    = [](auto const& pusher) {
-        std::vector<Change> list;
-        pusher.forEachCellChange([&](auto const idx, auto const& before, auto const& after) {
-            list.emplace_back(idx, before, after);
-        });
-        return list;
-    };
-
-    std::size_t const nodes = expected.layout.allocSize(HybridQuantity::Scalar::rho)[0];
-    CellDeposit<dim, interp> cellDeposit;
-    expected.particles.dropMap();
-    fused.particles.dropMap();
-
-    Range range{expected.particles, 0, expected.particles.rawSize()};
-    typename Setup::Pusher_t::Super::ParticleSelector const all = [](Range& r) { return r; };
-    expected.pusher.moveInPlace(range, expected.em, 1., 1., expected.interpolator, expected.layout,
-                                all);
-
+    Setup s{test};
+    auto const box          = s.keepBox(test.trimmedKeep);
+    auto const keep         = [&](auto const& cell) { return isIn(Point{cell}, box); };
+    std::size_t const nodes = s.layout.allocSize(HybridQuantity::Scalar::rho)[0];
     Moments<dim> reference(nodes), deposited(nodes);
-    fused.pusher.moveInPlaceDepositCell(fused.particles, fused.em, fused.interpolator, fused.layout,
-                                        fused.coef, deposited.targets(), cellDeposit, keep);
 
+    std::vector<Particle<dim>> expected;
+    std::vector<Change> expectedChanges, changes;
+    std::size_t dropped   = 0;
     auto const refTargets = reference.targets();
-    std::size_t different = 0, dropped = 0;
-    expected.particles.forEachLiveRun([&](std::size_t const first, std::size_t const last) {
+    s.particles.forEachLiveRun([&](std::size_t const first, std::size_t const last) {
         for (auto i = first; i < last; ++i)
         {
-            auto const& a = expected.particles.raw(i);
-            auto const& b = fused.particles.raw(i);
-            different += !(a.weight == b.weight and a.iCell == b.iCell and a.delta == b.delta
-                           and a.v == b.v);
-            if (keep(a.iCell))
-                expected.interpolator.depositOn(a, refTargets, expected.layout);
+            auto pushed = s.particles.raw(i);
+            s.pusher.push(pushed, s.em, s.interpolator, s.layout, s.coef);
+            expected.push_back(pushed);
+            if (pushed.iCell != s.particles.raw(i).iCell)
+                expectedChanges.emplace_back(i, s.particles.raw(i).iCell, pushed.iCell);
+            if (keep(pushed.iCell))
+                s.interpolator.depositOn(pushed, refTargets, s.layout);
             else
                 ++dropped;
         }
     });
-    EXPECT_EQ(different, 0u);
     EXPECT_EQ(dropped > 0, test.trimmedKeep);
-    EXPECT_GT(changes(expected.pusher).size(), 0u);
-    EXPECT_TRUE(changes(expected.pusher) == changes(fused.pusher));
+    EXPECT_GT(expectedChanges.size(), 0u);
+
+    CellDeposit<dim, interp> cellDeposit;
+    s.particles.dropMap();
+    s.pusher.moveInPlaceDepositCell(s.particles, s.em, s.interpolator, s.layout, s.coef,
+                                    deposited.targets(), cellDeposit, keep);
+
+    s.pusher.forEachCellChange([&](auto const idx, auto const& before, auto const& after) {
+        changes.emplace_back(idx, before, after);
+    });
+    EXPECT_TRUE(changes == expectedChanges);
+
+    std::size_t i = 0;
+    double diff   = 0;
+    s.particles.forEachLiveRun([&](std::size_t const first, std::size_t const last) {
+        for (auto k = first; k < last; ++k, ++i)
+        {
+            EXPECT_EQ(s.particles.raw(k).weight, expected.at(i).weight);
+            diff = std::max(diff, pushDiff(s.particles.raw(k), expected.at(i)));
+        }
+    });
+    EXPECT_EQ(i, expected.size());
+    EXPECT_LE(diff, 1e-13);
 
     double const tol = 1e-13;
     EXPECT_LE(relDiff(deposited.n, reference.n), tol);
@@ -567,24 +465,24 @@ void allCorrectorCases()
         {.name = "packed rows", .maxMove = .1, .ppc = 9, .layout = ArrayLayout::rows},
     };
     for (auto const& test : cases)
-        correctorMatchesPushThenDeposit<dim, interp>(test);
+        correctorMatchesPerParticle<dim, interp>(test);
 }
 
-TEST(CellCorrector, matchesPushThenDeposit1D)
+TEST(CellCorrector, matchesPerParticlePushAndDeposit1D)
 {
     allCorrectorCases<1, 1>();
     allCorrectorCases<1, 2>();
     allCorrectorCases<1, 3>();
 }
 
-TEST(CellCorrector, matchesPushThenDeposit2D)
+TEST(CellCorrector, matchesPerParticlePushAndDeposit2D)
 {
     allCorrectorCases<2, 1>();
     allCorrectorCases<2, 2>();
     allCorrectorCases<2, 3>();
 }
 
-TEST(CellCorrector, matchesPushThenDeposit3D)
+TEST(CellCorrector, matchesPerParticlePushAndDeposit3D)
 {
     allCorrectorCases<3, 1>();
     allCorrectorCases<3, 2>();
@@ -813,20 +711,6 @@ TEST(CellCorrector, updaterDepositsEveryParticleOnce3D)
     updaterDepositsEveryParticleOnce<3, 1>();
     updaterDepositsEveryParticleOnce<3, 2>();
     updaterDepositsEveryParticleOnce<3, 3>();
-}
-
-TEST(CellDeposit, matchesPerParticleDeposit2D)
-{
-    allLayouts<2, 1>();
-    allLayouts<2, 2>();
-    allLayouts<2, 3>();
-}
-
-TEST(CellDeposit, matchesPerParticleDeposit3D)
-{
-    allLayouts<3, 1>();
-    allLayouts<3, 2>();
-    allLayouts<3, 3>();
 }
 
 } // namespace PHARE::core

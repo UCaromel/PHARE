@@ -442,7 +442,7 @@ public:
             cellDep.block(lanes, mask, key);
         };
 
-        cellDep.begin(targets, fields.amrToLocal, /*withMargin=*/true);
+        cellDep.begin(targets, fields.amrToLocal);
 
         typename CellDep::RowBlock row[CellDep::maxRowBlocks];
         CellCache<static_cast<int>(Interpolator::interp_order)> cache;
@@ -1227,7 +1227,7 @@ private:
 
     /** the xsimd lane core on registers: delta, cell, v pushed in place from t=n to t=n+1, cells
      * after the first half step to midCell. Returns false if a lane moves too far.
-     * unionGather (cell kernels, pushBlockCell_): called at mid step with the lanes' cells,
+     * unionGather (cell kernels, pushCellLanes_): called at mid step with the lanes' cells,
      * deltas and weights (no weights at order 1, basisGather); returns true if it interpolated EB
      * itself, else the row gather runs.
      * Without it (nullptr) the code is that of the other kernels.
@@ -1496,7 +1496,7 @@ private:
         fn.template operator()<Scalar::Bz>(5);
     }
 
-    /** the union gather of pushBlockCell_: if every lane's mid-step cell is rowCell, EB
+    /** the union gather of pushCellLanes_: if every lane's mid-step cell is rowCell, EB
      * interpolated from the cell's stencil unions (loaded into cache at the first uniform block
      * of the row) and true; else false (the caller's row gather runs)
      */
@@ -1753,22 +1753,6 @@ private:
             st(&b.v[c][0], v[c]);
     }
 
-    /** pushBlock_ (xsimd) for a block of the row of rowCell, see pushCellLanes_ */
-    template<typename Interpolator_t, typename Particles, typename Cache>
-    [[gnu::noinline]] bool pushBlockCell_(Particles const& particles, std::size_t const first,
-                                          std::size_t const n, std::array<int, dim> const& rowCell,
-                                          Cache& cache, BlockFields const& f, double const coef1,
-                                          PushBlock& b) const
-    {
-        hyb::xs::bd delta[dim], v[3];
-        hyb::xs::bi cell[dim];
-        if (!pushCellLanes_<Interpolator_t>(particles, first, n, rowCell, cache, f, coef1, delta,
-                                            cell, v, b.midCell)) [[unlikely]]
-            return false;
-        storeLanes_(b, delta, cell, v);
-        return true;
-    }
-
     /** corrector write-back of a pushed block (xsimd): crossings of lanes l < n recorded as
      * moveInPlace_ does (cells compared as int pairs: mid vs new in registers, old read from
      * the particle), then iCell, delta, v of particles [first, first + n) from an 8 x 8
@@ -2012,9 +1996,8 @@ private:
 
     /** the particles [begin, end) pushed by blocks of blockSize into block, after(idx, n, ok)
      * called for each block in ascending idx (ok: pushBlock_'s return).
-     * By rows on a whole sorted ParticleArray (CSR valid) if it has a bag layout (holes between the
-     * rows) or with xsimd: blocks per row, the last block of a row partial, then blocks over the
-     * unsorted appends. Row blocks take pushBlockCell_ with xsimd, else pushBlock_.
+     * A bag layout (holes between the rows) is walked by rows: blocks per row, the last block of a
+     * row partial, then blocks over the unsorted appends.
      */
     template<typename Interpolator_t, typename Particles, typename After>
     [[gnu::always_inline]] void pushBlocks_(Particles const& particles, std::size_t const begin,
@@ -2024,46 +2007,21 @@ private:
         std::size_t idx = begin;
         if constexpr (requires { particles.bagged(); })
         {
-            assert(!particles.bagged()
-                   or (begin == 0 and end == hyb::rawSize(particles) and particles.csrValid()));
-            if ((PHARE_HYB_XSIMD or particles.bagged()) and begin == 0
-                and end == hyb::rawSize(particles) and particles.csrValid())
+            if (particles.bagged())
             {
-#if PHARE_HYB_XSIMD
-                CellCache<static_cast<int>(Interpolator_t::interp_order)> cache;
-#endif
+                assert(begin == 0 and end == hyb::rawSize(particles) and particles.csrValid());
                 auto const& csr       = particles.csr();
                 int const* const ends = particles.rowEnds();
-                auto const& box       = particles.box();
-                int const K           = particles.nbrCells();
-                std::array<int, dim> cell; // AMR cell of row k
-                for (std::size_t i = 0; i < dim; ++i)
-                    cell[i] = box.lower[i];
-                for (int k = 0; k < K; ++k)
+                for (int k = 0; k < particles.nbrCells(); ++k)
                 {
                     auto const e = static_cast<std::size_t>(ends[k]);
-#if PHARE_HYB_XSIMD
-                    cache.loaded = false;
-#endif
                     for (auto i = static_cast<std::size_t>(csr[k]); i < e; i += blockSize)
                     {
                         auto const n = std::min(blockSize, e - i);
-#if PHARE_HYB_XSIMD
-                        after(i, n,
-                              pushBlockCell_<Interpolator_t>(particles, i, n, cell, cache, f, coef1,
-                                                             block));
-#else
                         after(i, n, pushBlock_<Interpolator_t>(particles, i, n, f, coef1, block));
-#endif
-                    }
-                    for (int d = static_cast<int>(dim) - 1; d >= 0; --d)
-                    {
-                        if (++cell[d] <= box.upper[d])
-                            break;
-                        cell[d] = box.lower[d];
                     }
                 }
-                idx = static_cast<std::size_t>(csr[K]);
+                idx = particles.csrPrefix();
             }
         }
         for (; idx < end; idx += blockSize)

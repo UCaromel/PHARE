@@ -1,20 +1,20 @@
 #ifndef PHARE_CORE_NUMERICS_INTERPOLATOR_CELL_DEPOSIT_HPP
 #define PHARE_CORE_NUMERICS_INTERPOLATOR_CELL_DEPOSIT_HPP
 
-// Cell deposit of sorted domain arrays (with xsimd only): density and flux deposit of blocks of
-// laneCount particles into a lane-private window of the four moments, reduced over the lanes and
-// added to the grid once per window flush.
+// Cell deposit of sorted domain arrays while they are pushed (with xsimd only): density and flux of
+// blocks of laneCount particles summed in lane-private accumulators of the four moments, reduced
+// over the lanes when they are added to the grid.
 //
-// Window: per dim W nodes from a base node, buffer acc[4 moments][W^dim nodes][laneCount lanes].
-// A block of lanes (one cell, or neighbouring cells) has the bounding box of its stencils; when
-// that box lies in the window the block is accumulated there (per window node and lane, the
-// lane's weight product or 0: per-dim weight select on the lane's stencil offset). Otherwise the
-// window is flushed (lanes summed, added to the grid over the touched nodes, zeroed) and
-// re-anchored on the block's key cell: base = key - maxShift - margin, clamped so that the block
-// fits. A block wider than the window is deposited lane by lane on the grid (fallback).
-// On cell-sorted particles a window holds one cell (corrector, W = U = union of the stencils of
-// one cell's particles) or one pre-push cell with a margin of one cell (predictor, W = U + 2):
-// one flush per cell. Unsorted particles flush more, then fall back.
+// Rows (depositRow): the particles that end in the cell of their row, nearly all of them. The
+// stencils of the particles of one cell cover U nodes per dim; the accumulator spans the cells of
+// rowSpan consecutive rows along the last dim and is added to the grid once for all of them.
+//
+// Window (block): blocks where most particles left the cell of their row, and particles not in a
+// row (received from a neighbour after the sort). Per dim W nodes from a base node. A block has the
+// bounding box of its stencils; when that box lies in the window the block is accumulated there
+// (per window node and lane, the lane's weight product or 0: per-dim weight select on the lane's
+// stencil offset). Otherwise the window is flushed and re-anchored on the block's key cell, clamped
+// so that the block fits. A block wider than the window is deposited lane by lane on the grid.
 //
 // Per lane the products are the scalar deposit's (dN * xw * yw then multiply-add with the last
 // weight); only the summation order differs (lane-private partial sums, then the lane sum).
@@ -45,11 +45,11 @@ class CellDeposit
     static constexpr int maxShift = interpOrder == 1 ? 0 : 1;
     static constexpr int minShift = interpOrder == 3 ? 1 : 0;
     // union of the stencils of the particles of one cell, per dim
-    static constexpr int U    = nbrPts + maxShift - minShift;
-    static constexpr int Wmax = 16;
-    // cells a particle moves in a push: the predictor window grows by this margin on each side
-    static constexpr int predMargin = 1;
-    static_assert(U + 2 * predMargin <= Wmax);
+    static constexpr int U = nbrPts + maxShift - minShift;
+    // window: the cell's union and the cells around it, where a particle moves in a push
+    static constexpr int margin = 1;
+    static constexpr int W      = U + 2 * margin;
+    static constexpr int nNodes = dim == 1 ? W : dim == 2 ? W * W : W * W * W;
 
     using Interp = Interpolator<dim, interpOrder>;
 
@@ -71,30 +71,19 @@ class CellDeposit
     }
 
 public:
-    /** start a deposit pass on targets (Interpolator::depositTargets); withMargin: the window
-     * has a margin of predMargin cells around the key cell (pushed particles keyed on their
-     * pre-push cell, or an unsorted array)
-     */
+    /** start a deposit pass on targets (Interpolator::depositTargets) */
     template<typename Targets>
-    void begin(Targets const& t, std::array<int, dim> const& amrToLocal, bool const withMargin)
+    void begin(Targets const& t, std::array<int, dim> const& amrToLocal)
     {
-        int const margin = withMargin ? predMargin : 0;
-        nd_              = t.density;
-        fx_              = t.xFlux;
-        fy_              = t.yFlux;
-        fz_              = t.zFlux;
-        a2l_             = amrToLocal;
+        nd_  = t.density;
+        fx_  = t.xFlux;
+        fy_  = t.yFlux;
+        fz_  = t.zFlux;
+        a2l_ = amrToLocal;
         for (std::size_t d = 0; d < dim; ++d)
-        {
             shape_[d] = static_cast<int>(t.shape[d]);
-            W_[d]     = U + 2 * margin;
-            shift_[d] = maxShift + margin;
-        }
-        nNodes_ = 1;
-        for (std::size_t d = 0; d < dim; ++d)
-            nNodes_ *= W_[d];
-        if (acc_.size() < static_cast<std::size_t>(4 * nNodes_))
-            acc_.assign(4 * nNodes_, L8{});
+        if (acc_.empty())
+            acc_.assign(4 * nNodes, L8{});
         active_ = false;
     }
 
@@ -103,10 +92,6 @@ public:
         flush_();
         flushRow_();
     }
-
-    // corrector of a sorted array: the particles deposited while they are pushed, before the sort,
-    // rather than read again after it, which is as fast in 3D at orders 2 and 3
-    static constexpr bool fusedCorrector = dim < 3 or interpOrder == 1;
 
     // blocks buffered at a time; a longer row is deposited in several parts
     static constexpr std::size_t maxRowBlocks = 32;
@@ -128,16 +113,13 @@ public:
             depositRowLinear_(cell, blocks, n);
             return;
         }
-        runCore_(
-            cell, n * B,
-            [&](std::size_t const i0, std::size_t, double (&wgt)[B], double (&dl)[dim][B],
-                double (&vl)[3][B]) __attribute__((always_inline)) {
-                auto const& in = blocks[i0 / B];
-                std::memcpy(wgt, in.weight, sizeof wgt);
-                std::memcpy(dl, in.delta, sizeof dl);
-                std::memcpy(vl, in.v, sizeof vl);
-            },
-            0);
+        int const ol = rowOffset_(cell);
+        // KB blocks per pass over the accumulator: one load and store per node and moment
+        std::size_t k = 0;
+        for (; k + KB <= n; k += KB)
+            accBlocks_<KB>(blocks + k, ol);
+        for (; k < n; ++k)
+            accBlocks_<1>(blocks + k, ol);
     }
 
     /** lane l of `in` (members as in block()) deposited on the grid, as scalarLanes_ */
@@ -246,7 +228,7 @@ public:
             // a block wider than the window cannot be placed in it
             bool wide = false;
             for (std::size_t d = 0; d < dim; ++d)
-                wide = wide or hi[d] - lo[d] > W_[d];
+                wide = wide or hi[d] - lo[d] > W;
             if (wide)
             {
                 scalarLanes_(in, mask, starts, w);
@@ -255,15 +237,15 @@ public:
             std::array<int, dim> nb;
             for (std::size_t d = 0; d < dim; ++d)
             {
-                int const kb = key[d] + a2l_[d] - shift_[d];
-                nb[d]        = std::clamp(kb, hi[d] - W_[d], lo[d]);
+                int const kb = key[d] + a2l_[d] - maxShift - margin;
+                nb[d]        = std::clamp(kb, hi[d] - W, lo[d]);
             }
             flush_();
             base_   = nb;
             active_ = true;
             for (std::size_t d = 0; d < dim; ++d)
             {
-                tlo_[d] = W_[d];
+                tlo_[d] = W;
                 thi_[d] = 0;
             }
         }
@@ -281,7 +263,7 @@ public:
 
         // per dim and window row r of the block box: lane weight w[r - offset] or 0
         std::array<int, dim> ext, o;
-        double ws[dim][U + 2 * 2 + Wmax][B];
+        double ws[dim][W][B];
         for (std::size_t d = 0; d < dim; ++d)
         {
             ext[d]  = hi[d] - lo[d];
@@ -305,7 +287,7 @@ public:
         }
 
         L8* __restrict__ acc = acc_.data();
-        auto const nN        = static_cast<std::size_t>(nNodes_);
+        auto const nN        = static_cast<std::size_t>(nNodes);
         if constexpr (dim == 1)
         {
             for (int rx = 0; rx < ext[0]; ++rx)
@@ -324,7 +306,7 @@ public:
                 bd px[4];
                 for (std::size_t m = 0; m < 4; ++m)
                     px[m] = ld_(dM[m]) * wx;
-                auto const row = static_cast<std::size_t>((o[0] + rx) * W_[1] + o[1]);
+                auto const row = static_cast<std::size_t>((o[0] + rx) * W + o[1]);
                 for (int ry = 0; ry < ext[1]; ++ry)
                 {
                     bd const wy = ld_(ws[1][ry]);
@@ -347,8 +329,8 @@ public:
                     bd pxy[4];
                     for (std::size_t m = 0; m < 4; ++m)
                         pxy[m] = px[m] * wy;
-                    auto const row = static_cast<std::size_t>(
-                        ((o[0] + rx) * W_[1] + (o[1] + ry)) * W_[2] + o[2]);
+                    auto const row
+                        = static_cast<std::size_t>(((o[0] + rx) * W + (o[1] + ry)) * W + o[2]);
                     for (int rz = 0; rz < ext[2]; ++rz)
                     {
                         bd const wz = ld_(ws[2][rz]);
@@ -360,96 +342,7 @@ public:
         }
     }
 
-    /** corrector: all particles of a sorted domain array, by CSR rows (one row = one cell,
-     * blocks of laneCount inside it, last block padded and masked)
-     */
-    template<typename Particles, typename Targets>
-    [[gnu::noinline]] void depositArray(Particles const& particles, Targets const& t,
-                                        std::array<int, dim> const& amrToLocal)
-    {
-        assert(particles.csrValid() and particles.csrPrefix() == hyb::rawSize(particles));
-        begin(t, amrToLocal, /*withMargin=*/false);
-        auto const& csr       = particles.csr();
-        int const* const ends = particles.rowEnds();
-        for (int k = 0; k < particles.nbrCells(); ++k)
-            if (csr[k] != ends[k])
-                depositRun_(particles, static_cast<std::size_t>(csr[k]),
-                            static_cast<std::size_t>(ends[k]));
-        end();
-    }
-
 private:
-    /** one CSR row [s, e): every particle in the same cell, so the block box is the cell's
-     * stencil union (U nodes per dim from cell - maxShift, compile-time), lane-private sums in
-     * the row accumulator
-     */
-    template<typename Particles>
-    void depositRun_(Particles const& particles, std::size_t const s, std::size_t const e)
-    {
-        runCore_(
-            hyb::rawAt(particles, s).iCell, e - s,
-            [&](std::size_t const i0, std::size_t const n, double (&wgt)[B], double (&dl)[dim][B],
-                double (&vl)[3][B]) __attribute__((always_inline)) {
-                // lanes: full block straight, last block padded with its last particle, weight 0
-                if (n == B)
-                    for (std::size_t l = 0; l < B; ++l)
-                    {
-                        auto const& part = hyb::rawAt(particles, i0 + l);
-                        wgt[l]           = part.weight;
-                        for (std::size_t d = 0; d < dim; ++d)
-                            dl[d][l] = part.delta[d];
-                        for (std::size_t c = 0; c < 3; ++c)
-                            vl[c][l] = part.v[c];
-                    }
-                else
-                    for (std::size_t l = 0; l < B; ++l)
-                    {
-                        auto const& part = hyb::rawAt(particles, i0 + std::min(l, n - 1));
-                        wgt[l]           = l < n ? part.weight : 0.;
-                        for (std::size_t d = 0; d < dim; ++d)
-                            dl[d][l] = part.delta[d];
-                        for (std::size_t c = 0; c < 3; ++c)
-                            vl[c][l] = part.v[c];
-                    }
-            },
-            s);
-    }
-
-    /** one cell's row of `count` particles: loadLanes(i0, n, wgt, dl, vl) fills the lanes of the
-     * block of particles [i0, i0 + n) (i0 from first, step B), padded lanes weight 0. Summed in
-     * the row accumulator (rowOffset_), shared by rowSpan consecutive rows along the last dim
-     */
-    template<typename Cell, typename LoadLanes>
-    [[gnu::always_inline]] inline void runCore_(Cell const& cell0, std::size_t const count,
-                                                LoadLanes&& loadLanes, std::size_t const first)
-    {
-        auto const s = first, e = first + count;
-        std::array<int, dim> cell;
-        for (std::size_t d = 0; d < dim; ++d)
-            cell[d] = cell0[d];
-        int const ol = rowOffset_(cell);
-
-        std::array<int, dim> lc; // local cell of the row, shared by all its particles
-        for (std::size_t d = 0; d < dim; ++d)
-            lc[d] = cell0[d] + a2l_[d];
-        std::size_t i0 = s;
-        // KB blocks per pass over the accumulator: one load and store per node and moment
-        for (; i0 + KB * B <= e; i0 += KB * B)
-        {
-            alignas(64) double wgt[KB][B], dl[KB][dim][B], vl[KB][3][B];
-            for (std::size_t k = 0; k < KB; ++k)
-                loadLanes(i0 + k * B, B, wgt[k], dl[k], vl[k]);
-            accBlocks_<KB, rowL>(rowAcc_, lc, wgt, dl, vl, ol);
-        }
-        for (; i0 < e; i0 += B)
-        {
-            std::size_t const n = std::min(B, e - i0);
-            alignas(64) double wgt[1][B], dl[1][dim][B], vl[1][3][B];
-            loadLanes(i0, n, wgt[0], dl[0], vl[0]);
-            accBlocks_<1, rowL>(rowAcc_, lc, wgt, dl, vl, ol);
-        }
-    }
-
     /** depositRow in 3D at order 1: the sums of the 4 nodes of an x plane (16 registers) stay in
      * registers over the blocks, the node weights are split from the particle weight one direction
      * after the other */
@@ -497,18 +390,15 @@ private:
 
     static constexpr std::size_t KB = 2;
 
-    /** weights per union row (ws) and moment weights (dM) of a block of lanes in the local cell lc
-     */
-    [[gnu::always_inline]] inline void prep_(std::array<int, dim> const& lc, double const (&wgt)[B],
-                                             double const (&dl)[dim][B], double const (&vl)[3][B],
-                                             double (&ws)[dim][U][B], double (&dM)[4][B])
+    /** weights per union row (ws) and moment weights (dM) of a block */
+    [[gnu::always_inline]] static inline void prep_(RowBlock const& block, double (&ws)[dim][U][B],
+                                                    double (&dM)[4][B])
     {
         for (std::size_t d = 0; d < dim; ++d)
         {
-            int const c = lc[d];
             for (std::size_t l = 0; l < B; ++l)
             {
-                double const dd = dl[d][l];
+                double const dd = block.delta[d][l];
                 int const sh
                     = Interp::template computeStartLeftShift<QtyCentering, QtyCentering::primal>(
                         dd);
@@ -529,19 +419,21 @@ private:
         }
         for (std::size_t l = 0; l < B; ++l)
         {
-            dM[0][l] = 1. * wgt[l];
-            dM[1][l] = vl[0][l] * wgt[l];
-            dM[2][l] = vl[1][l] * wgt[l];
-            dM[3][l] = vl[2][l] * wgt[l];
+            dM[0][l] = block.weight[l];
+            dM[1][l] = block.v[0][l] * block.weight[l];
+            dM[2][l] = block.v[1][l] * block.weight[l];
+            dM[3][l] = block.v[2][l] * block.weight[l];
         }
     }
 
     /** K prepared blocks (same offset ol) into the accumulator: each node and moment loaded
      * once, K fmas in block order (per lane, the chain of one block at a time), stored once */
-    template<std::size_t K, int Wl, typename Acc>
-    [[gnu::always_inline]] inline void applyK_(Acc&& acc, double const (*ws)[dim][U][B],
-                                               double const (*dM)[4][B], int const ol)
+    template<std::size_t K>
+    [[gnu::always_inline]] inline void applyK_(double const (&ws)[K][dim][U][B],
+                                               double const (&dM)[K][4][B], int const ol)
     {
+        constexpr int Wl = rowL;
+        auto& acc        = rowAcc_;
         if constexpr (dim == 1)
         {
             for (int rx = 0; rx < U; ++rx)
@@ -590,16 +482,14 @@ private:
         }
     }
 
-    template<std::size_t K, int Wl, typename Acc>
-    [[gnu::always_inline]] inline void
-    accBlocks_(Acc&& acc, std::array<int, dim> const& lc, double const (&wgt)[K][B],
-               double const (&dl)[K][dim][B], double const (&vl)[K][3][B], int const ol)
+    template<std::size_t K>
+    [[gnu::always_inline]] inline void accBlocks_(RowBlock const* const blocks, int const ol)
     {
         alignas(64) double ws[K][dim][U][B];
         alignas(64) double dM[K][4][B];
         for (std::size_t k = 0; k < K; ++k)
-            prep_(lc, wgt[k], dl[k], vl[k], ws[k], dM[k]);
-        applyK_<K, Wl>(acc, ws, dM, ol);
+            prep_(blocks[k], ws[k], dM[k]);
+        applyK_<K>(ws, dM, ol);
     }
 
     static constexpr std::size_t NN_ = dim == 1 ? U : dim == 2 ? U * U : U * U * U;
@@ -674,7 +564,7 @@ private:
                std::array<int, dim> const& hi) const
     {
         for (std::size_t d = 0; d < dim; ++d)
-            if (lo[d] < base[d] or hi[d] > base[d] + W_[d])
+            if (lo[d] < base[d] or hi[d] > base[d] + W)
                 return false;
         return true;
     }
@@ -686,7 +576,7 @@ private:
             return;
         active_                 = false;
         double* const fields[4] = {nd_, fx_, fy_, fz_};
-        auto const nN           = static_cast<std::size_t>(nNodes_);
+        auto const nN           = static_cast<std::size_t>(nNodes);
         auto lane_sum           = [](double* __restrict__ a) {
             double const s = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
             for (std::size_t l = 0; l < B; ++l)
@@ -707,7 +597,7 @@ private:
             auto const ny = static_cast<std::size_t>(shape_[1]);
             for (int x = tlo_[0]; x < thi_[0]; ++x)
                 for (int y = tlo_[1]; y < thi_[1]; ++y)
-                    addNode(static_cast<std::size_t>(x * W_[1] + y),
+                    addNode(static_cast<std::size_t>(x * W + y),
                             static_cast<std::size_t>(base_[0] + x) * ny
                                 + static_cast<std::size_t>(base_[1] + y));
         }
@@ -718,7 +608,7 @@ private:
             for (int x = tlo_[0]; x < thi_[0]; ++x)
                 for (int y = tlo_[1]; y < thi_[1]; ++y)
                     for (int z = tlo_[2]; z < thi_[2]; ++z)
-                        addNode(static_cast<std::size_t>((x * W_[1] + y) * W_[2] + z),
+                        addNode(static_cast<std::size_t>((x * W + y) * W + z),
                                 (static_cast<std::size_t>(base_[0] + x) * ny
                                  + static_cast<std::size_t>(base_[1] + y))
                                         * nz
@@ -790,8 +680,7 @@ private:
 
     std::vector<L8> acc_;
     double *nd_ = nullptr, *fx_ = nullptr, *fy_ = nullptr, *fz_ = nullptr;
-    std::array<int, dim> a2l_{}, shape_{}, W_{}, shift_{}, base_{}, tlo_{}, thi_{};
-    int nNodes_  = 0;
+    std::array<int, dim> a2l_{}, shape_{}, base_{}, tlo_{}, thi_{};
     bool active_ = false;
     // row accumulator: lane-private sums over the unions of the cells rowCell_ to
     // rowCell_ + rowSpan - 1 along the last dim (zero when inactive); rowHi_: last cell offset
