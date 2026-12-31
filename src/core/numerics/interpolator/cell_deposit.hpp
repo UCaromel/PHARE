@@ -1,7 +1,7 @@
 #ifndef PHARE_CORE_NUMERICS_INTERPOLATOR_CELL_DEPOSIT_HPP
 #define PHARE_CORE_NUMERICS_INTERPOLATOR_CELL_DEPOSIT_HPP
 
-// Cell deposit of sorted domain arrays (xsimd backend only): density and flux deposit of blocks of
+// Cell deposit of sorted domain arrays (with xsimd only): density and flux deposit of blocks of
 // laneCount particles into a lane-private window of the four moments, reduced over the lanes and
 // added to the grid once per window flush.
 //
@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -70,8 +71,6 @@ class CellDeposit
     }
 
 public:
-    using Block = hyb::LaneBlock<dim>;
-
     /** start a deposit pass on targets (Interpolator::depositTargets); withMargin: the window
      * has a margin of predMargin cells around the key cell (pushed particles keyed on their
      * pre-push cell, or an unsorted array)
@@ -361,34 +360,21 @@ public:
         }
     }
 
-    /** corrector: all particles of a domain array, by CSR rows when the array is sorted (one
-     * row = one cell, blocks of laneCount inside it, last block padded and masked), else by
-     * blocks of laneCount in array order
+    /** corrector: all particles of a sorted domain array, by CSR rows (one row = one cell,
+     * blocks of laneCount inside it, last block padded and masked)
      */
     template<typename Particles, typename Targets>
     [[gnu::noinline]] void depositArray(Particles const& particles, Targets const& t,
                                         std::array<int, dim> const& amrToLocal)
     {
-        // unsorted: the window gets the predictor's margin of cells
-        begin(t, amrToLocal, !particles.csrValid());
-        auto const n     = hyb::rawSize(particles);
-        std::size_t done = 0;
-        if (particles.csrValid())
-        {
-            auto const& csr       = particles.csr();
-            int const* const ends = particles.rowEnds();
-            int const K           = particles.nbrCells();
-            for (int k = 0; k < K; ++k)
-            {
-                auto const s = static_cast<std::size_t>(csr[k]);
-                auto const e = static_cast<std::size_t>(ends[k]);
-                if (s == e)
-                    continue;
-                depositRun_(particles, s, e);
-            }
-            done = particles.csrPrefix();
-        }
-        range_(particles, done, n);
+        assert(particles.csrValid() and particles.csrPrefix() == hyb::rawSize(particles));
+        begin(t, amrToLocal, /*withMargin=*/false);
+        auto const& csr       = particles.csr();
+        int const* const ends = particles.rowEnds();
+        for (int k = 0; k < particles.nbrCells(); ++k)
+            if (csr[k] != ends[k])
+                depositRun_(particles, static_cast<std::size_t>(csr[k]),
+                            static_cast<std::size_t>(ends[k]));
         end();
     }
 
@@ -618,33 +604,6 @@ private:
 
     static constexpr std::size_t NN_ = dim == 1 ? U : dim == 2 ? U * U : U * U * U;
 
-    template<typename Particles>
-    void range_(Particles const& particles, std::size_t const s, std::size_t const e)
-    {
-        for (std::size_t i0 = s; i0 < e; i0 += B)
-        {
-            std::size_t const n = std::min(B, e - i0);
-            int mask[B];
-            for (std::size_t l = 0; l < B; ++l)
-            {
-                auto const& part = hyb::rawAt(particles, i0 + std::min(l, n - 1));
-                mask[l]          = l < n;
-                blk_.weight[l]   = part.weight;
-                for (std::size_t d = 0; d < dim; ++d)
-                {
-                    blk_.cell[d][l]  = part.iCell[d];
-                    blk_.delta[d][l] = part.delta[d];
-                }
-                for (std::size_t c = 0; c < 3; ++c)
-                    blk_.v[c][l] = part.v[c];
-            }
-            std::array<int, dim> key;
-            for (std::size_t d = 0; d < dim; ++d)
-                key[d] = blk_.cell[d][0];
-            block(blk_, mask, key);
-        }
-    }
-
     void flushRow_()
     {
         if (!rowActive_)
@@ -830,7 +789,6 @@ private:
     }
 
     std::vector<L8> acc_;
-    Block blk_;
     double *nd_ = nullptr, *fx_ = nullptr, *fy_ = nullptr, *fz_ = nullptr;
     std::array<int, dim> a2l_{}, shape_{}, W_{}, shift_{}, base_{}, tlo_{}, thi_{};
     int nNodes_  = 0;

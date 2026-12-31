@@ -751,13 +751,13 @@ public:
     }
 
     /**\brief deposit of all particles of L by blocks of hyb::laneCount: start indices and
-     * weights of a block computed in lane loops (vectorised by Backend), then each lane
+     * weights of a block computed in lane loops (explicit registers with xsimd), then each lane
      * deposited in particle order with the per-particle kernel (same result as depositOn).
      * L: L.size particles, L.depositLanes(i0, scratch) gives the lanes of block i0 (members
      * weight, cell, delta, v as [component][lane] arrays; lanes past the end repeat the last
      * particle).
      */
-    template<typename Backend, typename Store, typename Targets, typename GridLayout>
+    template<typename Store, typename Targets, typename GridLayout>
     [[gnu::noinline]] static void depositRangeBlocked(Store const& L, Targets const& targets,
                                                       GridLayout const& layout, double coef = 1.)
     {
@@ -768,20 +768,20 @@ public:
         {
             auto const n = std::min(hyb::laneCount, L.size - i0);
             auto&& lanes = L.depositLanes(i0, scratch);
-            depositLanes_<Backend>(lanes, n, a2l, targets, coef, keepAll);
+            depositLanes_(lanes, n, a2l, targets, coef, keepAll);
         }
     }
 
     /**\brief deposit of lanes [0, n) of a block (see depositLanes_), out of line: called by
      * the predictor push on each pushed block
      */
-    template<typename Backend, typename Lanes, typename Targets, typename Keep>
+    template<typename Lanes, typename Targets, typename Keep>
     [[gnu::noinline]] static void depositLanesOOL(Lanes const& in, std::size_t const n,
                                                   std::array<int, dimension> const& amrToLocal,
                                                   Targets const& t, double const coef,
                                                   Keep const& keep)
     {
-        depositLanes_<Backend>(in, n, amrToLocal, t, coef, keep);
+        depositLanes_(in, n, amrToLocal, t, coef, keep);
     }
 
 
@@ -933,10 +933,10 @@ private:
     /** density and flux deposit of lanes [0, n) of a block (in: members weight, cell (AMR),
      * delta, v, each indexable [component][lane] over hyb::laneCount lanes, lanes >= n hold
      * valid copies), lane l only if keep(cell of l). Start indices and weights in lane loops
-     * (as primalIndexAndWeights_, vectorised by Backend), then the lanes deposited one by one,
-     * in order, by the per-particle kernel.
+     * (as primalIndexAndWeights_, explicit registers with xsimd), then the lanes deposited one by
+     * one, in order, by the per-particle kernel.
      */
-    template<typename Backend, typename Lanes, typename Targets, typename Keep>
+    template<typename Lanes, typename Targets, typename Keep>
     PHARE_ALWAYS_INLINE static void depositLanes_(Lanes const& in, std::size_t const n,
                                                   std::array<int, dimension> const& amrToLocal,
                                                   Targets const& t, double const coef,
@@ -947,7 +947,7 @@ private:
 
         int starts[dimension][B];
         double w[dimension][nbrPts][B];
-        laneStartsAndWeights_<Backend>(in, amrToLocal, starts, w);
+        laneStartsAndWeights_(in, amrToLocal, starts, w);
 
         for (std::size_t l = 0; l < n; ++l)
         {
@@ -971,31 +971,26 @@ private:
     }
 
     // primal start indices and weights of the hyb::laneCount lanes of a block
-    template<typename Backend, typename Lanes, std::size_t nbrPts>
+    template<typename Lanes, std::size_t nbrPts>
     PHARE_ALWAYS_INLINE static void
     laneStartsAndWeights_(Lanes const& in, std::array<int, dimension> const& amrToLocal,
                           int (&starts)[dimension][hyb::laneCount],
                           double (&w)[dimension][nbrPts][hyb::laneCount])
     {
 #if PHARE_HYB_XSIMD
-        if constexpr (std::is_same_v<Backend, hyb::Xsimd>)
+        using namespace hyb::xs;
+        for (auto iDim = 0u; iDim < dimension; ++iDim)
         {
-            using namespace hyb::xs;
-            for (auto iDim = 0u; iDim < dimension; ++iDim)
-            {
-                bd const d  = ld(&in.delta[iDim][0]);
-                bi const lc = ldi(&in.cell[iDim][0]) + bi(amrToLocal[iDim]);
-                bi s;
-                bd wl[nbrPts];
-                startAndWeights<static_cast<int>(interpOrder)>(lc, d, s, wl);
-                sti(&starts[iDim][0], s);
-                for (std::size_t k = 0; k < nbrPts; ++k)
-                    st(&w[iDim][k][0], wl[k]);
-            }
-            return;
+            bd const d  = ld(&in.delta[iDim][0]);
+            bi const lc = ldi(&in.cell[iDim][0]) + bi(amrToLocal[iDim]);
+            bi s;
+            bd wl[nbrPts];
+            startAndWeights<static_cast<int>(interpOrder)>(lc, d, s, wl);
+            sti(&starts[iDim][0], s);
+            for (std::size_t k = 0; k < nbrPts; ++k)
+                st(&w[iDim][k][0], wl[k]);
         }
-#endif
-        static_assert(std::is_same_v<Backend, hyb::AutoVec> or std::is_same_v<Backend, hyb::Xsimd>);
+#else
         for (auto iDim = 0u; iDim < dimension; ++iDim)
         {
             int const a2l = amrToLocal[iDim];
@@ -1012,6 +1007,7 @@ private:
                     w[iDim][k][l] = wl[k];
             }
         }
+#endif
     }
 };
 

@@ -5,13 +5,13 @@
 // structures, the kernels stage blocks of laneCount particles into lanes ([component][lane]
 // arrays or SIMD registers) and run the same arithmetic on all lanes.
 //
-// Backend (compile time, hyb_xsimd.hpp PHARE_HYB_XSIMD): explicit xsimd batches of 8 doubles
-// (AVX-512), or the AutoVec lane loops left to the compiler.
+// At compile time (hyb_xsimd.hpp PHARE_HYB_XSIMD): explicit xsimd batches of 8 doubles (AVX-512),
+// or lane loops left to the compiler.
 // Push: blocks of 8 (boris.hpp pushBlock_); the xsimd field gather loads one contiguous row of
 // 4 doubles per lane and stencil row, transposed in registers (hyb_xsimd.hpp loadRows).
 // Deposit: per particle at interpolation order 1, by blocks (start indices and weights in lane
 // loops, then the lanes deposited in particle order) from order 2 on.
-// Cell kernels (xsimd backend, domain arrays kept sorted by cell, IonUpdater particle_sort):
+// Cell kernels (with xsimd, domain arrays kept sorted by cell, IonUpdater particle_sort):
 // blocks are formed per cell row; a block whose lanes all stay in the row's cell at mid step
 // interpolates the fields from the cell's stencil union, loaded once per cell (boris.hpp
 // pushBlockCell_), and the deposit accumulates in a lane-private window per cell
@@ -29,16 +29,6 @@ namespace PHARE::core::hyb
 // 2^dim-node stencil)
 template<std::size_t interpOrder>
 inline constexpr bool blockedDeposit = interpOrder >= 2;
-
-// vectorisation backend of the lane kernels (template parameter): the lane loops left to the
-// compiler, or explicit xsimd batches (hyb_xsimd.hpp, which sets hyb::Backend)
-struct AutoVec
-{
-};
-struct Xsimd
-{
-};
-
 
 inline constexpr std::size_t laneCount = 8;
 

@@ -3,7 +3,7 @@
 // to the summation order. The predictor (BorisPusher::pushEachDepositCell) against
 // push + deposit of a copy of each particle. The corrector that deposits while it pushes
 // (BorisPusher::moveInPlaceDepositCell) against moveInPlace + deposit, then in the ion updater.
-// The E and B read of the push kernels, whatever the backend, against the interpolator's.
+// The E and B read of the push kernels, with xsimd or not, against the interpolator's.
 
 #include "core/data/particles/particle_array.hpp"
 #include "core/numerics/ion_updater/ion_updater.hpp"
@@ -161,14 +161,14 @@ void cellDepositMatchesPerParticle(ArrayLayout const layout)
     EXPECT_LE(relDiff(cellDeposited.z, reference.z), tol);
 #else
     (void)layout;
-    GTEST_SKIP() << "cell kernels need the xsimd backend";
+    GTEST_SKIP() << "cell kernels need xsimd";
 #endif
 }
 
 template<std::size_t dim, std::size_t interp>
 void allLayouts()
 {
-    for (auto layout : {ArrayLayout::unsorted, ArrayLayout::rows, ArrayLayout::bags})
+    for (auto layout : {ArrayLayout::rows, ArrayLayout::bags})
     {
         SCOPED_TRACE("dim " + std::to_string(dim) + " interp " + std::to_string(interp) + " layout "
                      + std::to_string(static_cast<int>(layout)));
@@ -247,7 +247,6 @@ struct PredictorSetup
 
         double const dt = test.maxMove / cells;
         pusher.setMeshAndTimeStep(ConstArray<double, dim>(1. / cells), dt);
-        pusher.cellKernels(true);
         coef = pusher.accelerationCoef(1., 1.);
     }
 
@@ -303,7 +302,7 @@ void predictorMatchesPerParticle(PredictorCase const& test)
     }
 #else
     (void)test;
-    GTEST_SKIP() << "cell kernels need the xsimd backend";
+    GTEST_SKIP() << "cell kernels need xsimd";
 #endif
 }
 
@@ -318,7 +317,6 @@ void allPredictorCases()
         {.name = "outside keep", .maxMove = .3, .ppc = 21, .trimmedKeep = true},
         {.name = "unsorted tail", .maxMove = .1, .ppc = 9, .unsortedTail = 77},
         {.name = "packed rows", .maxMove = .1, .ppc = 9, .layout = ArrayLayout::rows},
-        {.name = "never sorted", .maxMove = .1, .ppc = 9, .layout = ArrayLayout::unsorted},
     };
     for (auto const& test : cases)
         predictorMatchesPerParticle<dim, interp>(test);
@@ -362,7 +360,7 @@ double pushDiff(Particle<dim> const& a, Particle<dim> const& b)
 // order 1.
 constexpr double strongFields = .5;
 
-template<std::size_t dim, std::size_t interp, typename Backend>
+template<std::size_t dim, std::size_t interp>
 void blocksReadTheFieldsAsTheInterpolator(ArrayLayout const arrayLayout)
 {
     SCOPED_TRACE("dim " + std::to_string(dim) + " interp " + std::to_string(interp) + " layout "
@@ -378,7 +376,7 @@ void blocksReadTheFieldsAsTheInterpolator(ArrayLayout const arrayLayout)
 
     std::size_t i = 0;
     double diff   = 0;
-    s.pusher.template pushEach_<Backend>(
+    s.pusher.pushEach(
         s.particles, s.em, s.interpolator, s.layout, strongFields,
         [&](auto const& pushed) { diff = std::max(diff, pushDiff(pushed, expected.at(i++))); });
     EXPECT_EQ(i, expected.size());
@@ -438,11 +436,9 @@ void ghostParticlesReadTheFieldsAsTheInterpolator()
 template<std::size_t dim, std::size_t interp>
 void kernelsReadTheFieldsAsTheInterpolator()
 {
-    // hyb::Backend is hyb::AutoVec without xsimd
-    blocksReadTheFieldsAsTheInterpolator<dim, interp, hyb::AutoVec>(ArrayLayout::unsorted);
-    blocksReadTheFieldsAsTheInterpolator<dim, interp, hyb::Backend>(ArrayLayout::unsorted);
-    blocksReadTheFieldsAsTheInterpolator<dim, interp, hyb::Backend>(ArrayLayout::rows);
-    blocksReadTheFieldsAsTheInterpolator<dim, interp, hyb::Backend>(ArrayLayout::bags);
+    blocksReadTheFieldsAsTheInterpolator<dim, interp>(ArrayLayout::unsorted);
+    blocksReadTheFieldsAsTheInterpolator<dim, interp>(ArrayLayout::rows);
+    blocksReadTheFieldsAsTheInterpolator<dim, interp>(ArrayLayout::bags);
     ghostParticlesReadTheFieldsAsTheInterpolator<dim, interp>();
 }
 
@@ -479,7 +475,7 @@ void throwsOnTooFastParticle()
     EXPECT_ANY_THROW(s.pusher.pushEachDepositCell(s.particles, s.em, s.interpolator, s.layout,
                                                   s.coef, moments.targets(), cellDeposit, keep));
 #else
-    GTEST_SKIP() << "cell kernels need the xsimd backend";
+    GTEST_SKIP() << "cell kernels need xsimd";
 #endif
 }
 
@@ -554,7 +550,7 @@ void correctorMatchesPushThenDeposit(PredictorCase const& test)
     EXPECT_LE(relDiff(deposited.z, reference.z), tol);
 #else
     (void)test;
-    GTEST_SKIP() << "cell kernels need the xsimd backend";
+    GTEST_SKIP() << "cell kernels need xsimd";
 #endif
 }
 
@@ -633,7 +629,7 @@ void throwsAsMoveInPlace(std::size_t const c, double const v)
     EXPECT_EQ(cause(true), expected);
 #else
     (void)c, (void)v;
-    GTEST_SKIP() << "cell kernels need the xsimd backend";
+    GTEST_SKIP() << "cell kernels need xsimd";
 #endif
 }
 

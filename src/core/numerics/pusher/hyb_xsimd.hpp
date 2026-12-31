@@ -1,10 +1,10 @@
 #ifndef PHARE_CORE_PUSHER_HYB_XSIMD_HPP
 #define PHARE_CORE_PUSHER_HYB_XSIMD_HPP
 
-// PHARE_HYB_XSIMD (1 or 0) selects the backend of the hybrid lane kernels at compile time:
+// PHARE_HYB_XSIMD (1 or 0) selects the hybrid lane kernels at compile time:
 // explicit xsimd batches of hyb::laneCount = 8 doubles, which needs xsimd and AVX-512 (F, VL
 // and DQ: the kernels also use 256-bit masked loads and 128-bit extracts), or the lane loops
-// left to the compiler (hyb::AutoVec). PHARE_WITH_XSIMD is set by CMake (option withXsimd);
+// left to the compiler. PHARE_WITH_XSIMD is set by CMake (option withXsimd);
 // without it the xsimd header is used if it is on the include path.
 #ifndef PHARE_WITH_XSIMD
 #if __has_include(<xsimd/xsimd.hpp>)
@@ -22,16 +22,9 @@
 
 #include "core/numerics/pusher/particle_lanes.hpp"
 
-#include <type_traits>
-
-namespace PHARE::core::hyb
-{
-using Backend = std::conditional_t<PHARE_HYB_XSIMD, Xsimd, AutoVec>;
-}
-
 #if PHARE_HYB_XSIMD
 
-// xsimd 13 lane helpers of the hyb::Xsimd backend. One block of hyb::laneCount = 8 particles
+// xsimd 13 lane helpers. One block of hyb::laneCount = 8 particles
 // is one batch:
 //   doubles: xsimd::batch<double> (default arch, avx512)
 //   ints   : xsimd::batch<int32_t, avx2> (8 x int32, the lane storage type)
@@ -49,7 +42,7 @@ namespace PHARE::core::hyb::xs
 using bd = xsimd::batch<double>;
 using bi = xsimd::batch<std::int32_t, xsimd::avx2>;
 using bm = xsimd::batch_bool<double>;
-static_assert(bd::size == laneCount, "hyb::Xsimd needs 8 double lanes (avx512)");
+static_assert(bd::size == laneCount, "hyb::xs needs 8 double lanes (avx512)");
 static_assert(bi::size == laneCount);
 
 [[gnu::always_inline]] inline bd ld(double const* p)
@@ -150,11 +143,11 @@ template<std::size_t K>
  * Interpolator::primalIndexAndWeights_, same expression order.
  * lc: local cell, d: delta.
  */
-// the multiply-adds are explicit fma where GCC contracts the AutoVec lane loops
+// the multiply-adds are explicit fma where GCC contracts the compiler-vectorised lane loops
 template<int order, std::size_t nbrPts>
 [[gnu::always_inline]] inline void startAndWeights(bi const lc, bd const d, bi& s, bd (&w)[nbrPts])
 {
-    static_assert(order >= 1 and order <= 3, "hyb::Xsimd: interp order 1, 2 or 3");
+    static_assert(order >= 1 and order <= 3, "hyb::xs: interp order 1, 2 or 3");
     if constexpr (order == 1)
         s = lc;
     else if constexpr (order == 3)
@@ -193,7 +186,7 @@ template<int order, std::size_t nbrPts>
         bd const coef2 = delta;
         bd const coef3 = bd(0.5) - delta;
         w[0]           = bd(0.5) * coef1 * coef1;
-        w[1]           = xsimd::fnma(coef2, coef2, bd(0.75)); // contracted in AutoVec too
+        w[1]           = xsimd::fnma(coef2, coef2, bd(0.75)); // contracted by the compiler too
         w[2]           = bd(0.5) * coef3 * coef3;
     }
 }

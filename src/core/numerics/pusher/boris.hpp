@@ -147,21 +147,13 @@ public:
      * Kept out of line: inlined into the caller, the compiler forms different FMAs than in
      * move(), and the result is no longer bitwise identical.
      */
-    ParticleRange moveInPlace(ParticleRange& range, Electromag const& emFields, double charge,
-                              double mass, Interpolator& interpolator, GridLayout const& layout,
-                              ParticleSelector const& selector)
+    [[gnu::noinline]] ParticleRange moveInPlace(ParticleRange& range, Electromag const& emFields,
+                                                double charge, double mass,
+                                                Interpolator& interpolator,
+                                                GridLayout const& layout,
+                                                ParticleSelector const& selector)
     {
         PHARE_LOG_SCOPE(3, "Boris::moveInPlace");
-        return moveInPlace_<hyb::Backend>(range, emFields, charge, mass, interpolator, layout,
-                                          selector);
-    }
-
-    template<typename Backend>
-    [[gnu::noinline]] ParticleRange
-    moveInPlace_(ParticleRange& range, Electromag const& emFields, double charge, double mass,
-                 Interpolator& interpolator, GridLayout const& layout,
-                 ParticleSelector const& selector)
-    {
         double const coef1 = accelerationCoef(charge, mass);
         auto& particles    = range.array();
         auto const end     = range.iend();
@@ -171,19 +163,20 @@ public:
 
         auto const fields = blockFields_(emFields, layout);
         PushBlock block;
-        pushBlocks_<Interpolator, Backend>(
-            particles, range.ibegin(), end, fields, coef1, block,
-            [&](std::size_t const idx, std::size_t const n, bool const ok) {
-                if (!ok) [[unlikely]]
-                {
-                    // a particle of the block ends a half step more than 2 cells from the origin
-                    // of its starting cell: the scalar path throws the same exception as move()
-                    for (auto i = idx; i < idx + n; ++i)
-                        moveOneInPlace_(range, i, emFields, interpolator, layout, coef1);
-                    return;
-                }
-                writeBackBlock_(particles, idx, n, block);
-            });
+        pushBlocks_<Interpolator>(particles, range.ibegin(), end, fields, coef1, block,
+                                  [&](std::size_t const idx, std::size_t const n, bool const ok) {
+                                      if (!ok) [[unlikely]]
+                                      {
+                                          // a particle of the block ends a half step more than 2
+                                          // cells from the origin of its starting cell: the scalar
+                                          // path throws the same exception as move()
+                                          for (auto i = idx; i < idx + n; ++i)
+                                              moveOneInPlace_(range, i, emFields, interpolator,
+                                                              layout, coef1);
+                                          return;
+                                      }
+                                      writeBackBlock_(particles, idx, n, block);
+                                  });
 
         if (particles.mapValid()) // a sorted array does not keep its cell map
         {
@@ -233,11 +226,6 @@ public:
 
 
 
-    /** use the cell kernels (same-cell gather, pushBlockCell_) on the sorted arrays; set by
-     * the ion updater when it keeps its domain arrays sorted
-     */
-    void cellKernels(bool const on) { cellKernels_ = on; }
-
     /** charge * dt / (2 * mass), the coefficient of E and B in the Boris acceleration */
     double accelerationCoef(double const charge, double const mass) const
     {
@@ -276,17 +264,9 @@ public:
      * the origin of its starting cell is redone with push(), which throws.
      */
     template<typename Particles, typename OnPushed>
-    void pushEach(Particles const& particles, Electromag const& emFields,
-                  Interpolator& interpolator, GridLayout const& layout, double const coef1,
-                  OnPushed&& onPushed)
-    {
-        pushEach_<hyb::Backend>(particles, emFields, interpolator, layout, coef1, onPushed);
-    }
-
-    template<typename Backend, typename Particles, typename OnPushed>
-    [[gnu::noinline]] void pushEach_(Particles const& particles, Electromag const& emFields,
-                                     Interpolator& interpolator, GridLayout const& layout,
-                                     double const coef1, OnPushed&& onPushed)
+    [[gnu::noinline]] void pushEach(Particles const& particles, Electromag const& emFields,
+                                    Interpolator& interpolator, GridLayout const& layout,
+                                    double const coef1, OnPushed&& onPushed)
     {
         using Particle_t = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
 
@@ -299,28 +279,27 @@ public:
         auto const fields = blockFields_(emFields, layout);
         auto const end    = hyb::rawSize(particles);
         PushBlock block;
-        pushBlocks_<Interpolator, Backend>(
-            particles, 0, end, fields, coef1, block,
-            [&](std::size_t const idx, std::size_t const n, bool const ok) {
-                if (!ok) [[unlikely]]
-                {
-                    for (auto i = idx; i < idx + n; ++i)
-                        pushOne(i);
-                    return;
-                }
-                for (std::size_t l = 0; l < n; ++l)
-                {
-                    Particle_t pushed = hyb::rawAt(particles, idx + l);
-                    for (std::size_t iDim = 0; iDim < dim; ++iDim)
-                    {
-                        pushed.iCell[iDim] = block.cell[iDim][l];
-                        pushed.delta[iDim] = block.delta[iDim][l];
-                    }
-                    for (std::size_t c = 0; c < 3; ++c)
-                        pushed.v[c] = block.v[c][l];
-                    onPushed(pushed);
-                }
-            });
+        pushBlocks_<Interpolator>(particles, 0, end, fields, coef1, block,
+                                  [&](std::size_t const idx, std::size_t const n, bool const ok) {
+                                      if (!ok) [[unlikely]]
+                                      {
+                                          for (auto i = idx; i < idx + n; ++i)
+                                              pushOne(i);
+                                          return;
+                                      }
+                                      for (std::size_t l = 0; l < n; ++l)
+                                      {
+                                          Particle_t pushed = hyb::rawAt(particles, idx + l);
+                                          for (std::size_t iDim = 0; iDim < dim; ++iDim)
+                                          {
+                                              pushed.iCell[iDim] = block.cell[iDim][l];
+                                              pushed.delta[iDim] = block.delta[iDim][l];
+                                          }
+                                          for (std::size_t c = 0; c < 3; ++c)
+                                              pushed.v[c] = block.v[c][l];
+                                          onPushed(pushed);
+                                      }
+                                  });
     }
 
 
@@ -330,18 +309,51 @@ public:
      * Interpolator::depositTargets.
      */
     template<typename Particles, typename Targets, typename Keep>
-    void pushEachDeposit(Particles const& particles, Electromag const& emFields,
-                         Interpolator& interpolator, GridLayout const& layout, double const coef1,
-                         Targets const& targets, Keep const& keep)
+    [[gnu::noinline]] void pushEachDeposit(Particles const& particles, Electromag const& emFields,
+                                           Interpolator& interpolator, GridLayout const& layout,
+                                           double const coef1, Targets const& targets,
+                                           Keep const& keep)
     {
-        pushEachDeposit_<hyb::Backend>(particles, emFields, interpolator, layout, coef1, targets,
-                                       keep);
+        using Particle_t = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
+
+        auto const fields = blockFields_(emFields, layout);
+        auto const end    = hyb::rawSize(particles);
+        PushBlock block;
+        double weight[blockSize];
+        hyb::LanePtrs<dim> lanes;
+        for (std::size_t iDim = 0; iDim < dim; ++iDim)
+        {
+            lanes.delta[iDim] = block.delta[iDim];
+            lanes.cell[iDim]  = block.cell[iDim];
+        }
+        for (std::size_t c = 0; c < 3; ++c)
+            lanes.v[c] = block.v[c];
+        lanes.weight = weight;
+
+        pushBlocks_<Interpolator>(
+            particles, 0, end, fields, coef1, block,
+            [&](std::size_t const idx, std::size_t const n, bool const ok) {
+                if (!ok) [[unlikely]]
+                {
+                    for (auto i = idx; i < idx + n; ++i)
+                    {
+                        Particle_t pushed = hyb::rawAt(particles, i);
+                        push(pushed, emFields, interpolator, layout, coef1);
+                        if (keep(pushed.iCell))
+                            interpolator.depositOn(pushed, targets, layout);
+                    }
+                    return;
+                }
+                for (std::size_t l = 0; l < blockSize; ++l)
+                    weight[l] = hyb::rawAt(particles, idx + std::min(l, n - 1)).weight;
+                Interpolator::depositLanesOOL(lanes, n, fields.amrToLocal, targets, 1.,
+                                                       keep);
+            });
     }
 
 #if PHARE_HYB_XSIMD
-    /** pushEach with the deposit of the pushed copies, if keep(new AMR cell), through a
-     * CellDeposit: by cell rows for a sorted array with the cell kernels, else by blocks in its
-     * window
+    /** pushEach of a sorted array with the deposit of the pushed copies, if keep(new AMR cell),
+     * through a CellDeposit
      */
     template<typename Particles, typename Targets, typename CellDep, typename Keep>
     void pushEachDepositCell(Particles const& particles, Electromag const& emFields,
@@ -349,15 +361,11 @@ public:
                              double const coef1, Targets const& targets, CellDep& cellDep,
                              Keep const& keep)
     {
-        if (cellKernels_ and particles.csrValid())
-            pushEachDepositRows_<hyb::Backend>(particles, emFields, interpolator, layout, coef1,
-                                               targets, cellDep, keep);
-        else
-            pushEachDepositCell_<hyb::Backend>(particles, emFields, interpolator, layout, coef1,
-                                               targets, cellDep, keep);
+        pushEachDepositRows_<>(particles, emFields, interpolator, layout, coef1, targets, cellDep,
+                               keep);
     }
 
-    /** moveInPlace of a whole sorted array (cell kernels, no cell map) that also deposits the
+    /** moveInPlace of a whole sorted array (no cell map) that also deposits the
      * pushed particles whose new AMR cell is kept, instead of reading them again afterwards
      */
     template<typename Particles, typename Targets, typename CellDep, typename Keep>
@@ -367,20 +375,20 @@ public:
                                 Keep const& keep)
     {
         PHARE_LOG_SCOPE(3, "Boris::moveInPlaceDepositCell");
-        assert(cellKernels_ and particles.csrValid() and !particles.mapValid());
+        assert(!particles.mapValid());
         preCrossings_.clear();
         postCrossings_.clear();
-        pushEachDepositRows_<hyb::Backend, /*inPlace=*/true>(particles, emFields, interpolator,
-                                                             layout, coef1, targets, cellDep, keep);
+        pushEachDepositRows_</*inPlace=*/true>(particles, emFields, interpolator, layout, coef1,
+                                               targets, cellDep, keep);
     }
 
-    /** pushEachDepositCell for a sorted array: the pushed lanes of a cell row are buffered, then
+    /** the pushed lanes of a cell row are buffered, then
      * deposited together (CellDeposit::depositRow). Lanes that left the row's cell are deposited
      * one by one. inPlace: the pushed particles are also written back, their cell changes
      * recorded as in moveInPlace.
      */
-    template<typename Backend, bool inPlace = false, typename Particles, typename Targets,
-             typename CellDep, typename Keep>
+    template<bool inPlace = false, typename Particles, typename Targets, typename CellDep,
+             typename Keep>
     [[gnu::noinline]] void
     pushEachDepositRows_(Particles& particles, Electromag const& emFields,
                          Interpolator& interpolator, GridLayout const& layout, double const coef1,
@@ -388,6 +396,7 @@ public:
     {
         using namespace hyb::xs;
         using Particle_t = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
+        assert(particles.csrValid());
 
         auto const fields = blockFields_(emFields, layout);
         PushBlock block;
@@ -528,8 +537,7 @@ public:
         for (auto i = particles.csrPrefix(); i < end; i += blockSize)
         {
             auto const n = std::min(blockSize, end - i);
-            if (!pushBlock_<Interpolator, Backend>(particles, i, n, fields, coef1, block))
-                [[unlikely]]
+            if (!pushBlock_<Interpolator>(particles, i, n, fields, coef1, block)) [[unlikely]]
             {
                 scalarBlock(i, n);
                 continue;
@@ -543,106 +551,7 @@ public:
         cellDep.end();
     }
 
-    template<typename Backend, typename Particles, typename Targets, typename CellDep,
-             typename Keep>
-    [[gnu::noinline]] void
-    pushEachDepositCell_(Particles const& particles, Electromag const& emFields,
-                         Interpolator& interpolator, GridLayout const& layout, double const coef1,
-                         Targets const& targets, CellDep& cellDep, Keep const& keep)
-    {
-        using Particle_t = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
-
-        auto const fields = blockFields_(emFields, layout);
-        auto const end    = hyb::rawSize(particles);
-        PushBlock block;
-        double weight[blockSize];
-        int mask[blockSize];
-        hyb::LanePtrs<dim> lanes;
-        for (std::size_t iDim = 0; iDim < dim; ++iDim)
-        {
-            lanes.delta[iDim] = block.delta[iDim];
-            lanes.cell[iDim]  = block.cell[iDim];
-        }
-        for (std::size_t c = 0; c < 3; ++c)
-            lanes.v[c] = block.v[c];
-        lanes.weight = weight;
-
-        cellDep.begin(targets, fields.amrToLocal, /*withMargin=*/true);
-        // the window is keyed on the cell of the block's first particle (pre-push)
-        pushBlocks_<Interpolator, Backend>(
-            particles, 0, end, fields, coef1, block,
-            [&](std::size_t const idx, std::size_t const n, bool const ok) {
-                if (!ok) [[unlikely]]
-                {
-                    for (auto i = idx; i < idx + n; ++i)
-                    {
-                        Particle_t pushed = hyb::rawAt(particles, i);
-                        push(pushed, emFields, interpolator, layout, coef1);
-                        if (keep(pushed.iCell))
-                            interpolator.depositOn(pushed, targets, layout);
-                    }
-                    return;
-                }
-                std::array<int, dim> key;
-                for (std::size_t iDim = 0; iDim < dim; ++iDim)
-                    key[iDim] = hyb::rawAt(particles, idx).iCell[iDim];
-                for (std::size_t l = 0; l < blockSize; ++l)
-                {
-                    weight[l] = hyb::rawAt(particles, idx + std::min(l, n - 1)).weight;
-                    std::array<int, dim> cell;
-                    for (std::size_t iDim = 0; iDim < dim; ++iDim)
-                        cell[iDim] = block.cell[iDim][l];
-                    mask[l] = l < n and keep(cell);
-                }
-                cellDep.block(lanes, mask, key);
-            },
-            /*runs=*/true);
-        cellDep.end();
-    }
 #endif // PHARE_HYB_XSIMD
-
-    template<typename Backend, typename Particles, typename Targets, typename Keep>
-    [[gnu::noinline]] void pushEachDeposit_(Particles const& particles, Electromag const& emFields,
-                                            Interpolator& interpolator, GridLayout const& layout,
-                                            double const coef1, Targets const& targets,
-                                            Keep const& keep)
-    {
-        using Particle_t = std::decay_t<decltype(hyb::rawAt(particles, 0))>;
-
-        auto const fields = blockFields_(emFields, layout);
-        auto const end    = hyb::rawSize(particles);
-        PushBlock block;
-        double weight[blockSize];
-        hyb::LanePtrs<dim> lanes;
-        for (std::size_t iDim = 0; iDim < dim; ++iDim)
-        {
-            lanes.delta[iDim] = block.delta[iDim];
-            lanes.cell[iDim]  = block.cell[iDim];
-        }
-        for (std::size_t c = 0; c < 3; ++c)
-            lanes.v[c] = block.v[c];
-        lanes.weight = weight;
-
-        pushBlocks_<Interpolator, Backend>(
-            particles, 0, end, fields, coef1, block,
-            [&](std::size_t const idx, std::size_t const n, bool const ok) {
-                if (!ok) [[unlikely]]
-                {
-                    for (auto i = idx; i < idx + n; ++i)
-                    {
-                        Particle_t pushed = hyb::rawAt(particles, i);
-                        push(pushed, emFields, interpolator, layout, coef1);
-                        if (keep(pushed.iCell))
-                            interpolator.depositOn(pushed, targets, layout);
-                    }
-                    return;
-                }
-                for (std::size_t l = 0; l < blockSize; ++l)
-                    weight[l] = hyb::rawAt(particles, idx + std::min(l, n - 1)).weight;
-                Interpolator::template depositLanesOOL<Backend>(lanes, n, fields.amrToLocal,
-                                                                targets, 1., keep);
-            });
-    }
 
     /** see Pusher::move() documentation*/
     void setMeshAndTimeStep(std::array<double, dim> ms, double const ts) override
@@ -1076,7 +985,7 @@ private:
      * a particle ends a half step more than 2 cells from the origin of its starting cell.
      */
     // out of line: one copy of the block kernel, shared by the push loops
-    template<typename Interpolator_t, typename Backend, typename Particles>
+    template<typename Interpolator_t, typename Particles>
     [[gnu::noinline]] bool pushBlock_(Particles const& particles, std::size_t const first,
                                       std::size_t const n, BlockFields const& f, double const coef1,
                                       PushBlock& b) const
@@ -1095,7 +1004,7 @@ private:
                 b.v[c][l] = part.v[c];
         }
 
-        return pushLanes_<Interpolator_t, Backend>(b, b.midCell, f, coef1);
+        return pushLanes_<Interpolator_t>(b, b.midCell, f, coef1);
     }
 
 
@@ -1103,18 +1012,15 @@ private:
      * IN PLACE from t=n to t=n+1, with the arithmetic of push(); the cells after the first half
      * step go to midCell. Returns false if a lane ends a half step more than 2 cells from the
      * origin of its starting cell (b is then partially updated).
-     * Backend: vectorisation backend (hyb::AutoVec: lane loops left to the compiler;
-     * hyb::Xsimd: pushLanesXs_).
+     * In explicit registers with xsimd (pushLanesXs_), else lane loops left to the compiler.
      */
-    template<typename Interpolator_t, typename Backend, typename Lanes, typename MidCell>
+    template<typename Interpolator_t, typename Lanes, typename MidCell>
     [[gnu::always_inline]] inline bool pushLanes_(Lanes& b, MidCell& midCell, BlockFields const& f,
                                                   double const coef1) const
     {
 #if PHARE_HYB_XSIMD
-        if constexpr (std::is_same_v<Backend, hyb::Xsimd>)
-            return pushLanesXs_<Interpolator_t>(b, midCell, f, coef1);
-#endif
-        static_assert(std::is_same_v<Backend, hyb::AutoVec> or std::is_same_v<Backend, hyb::Xsimd>);
+        return pushLanesXs_<Interpolator_t>(b, midCell, f, coef1);
+#else
         constexpr std::size_t nbrPts = nbrPointsSupport(Interpolator_t::interp_order);
         using Scalar                 = HybridQuantity::Scalar;
 
@@ -1165,13 +1071,14 @@ private:
 
         tooFar |= advanceBlock_(halfDtOverDl, b.delta, b.cell, b.v);
         return !tooFar;
+#endif
     }
 
 
 
 #if PHARE_HYB_XSIMD
-    // ---- hyb::Xsimd backend: the lane core of pushLanes_ on explicit xsimd batches ----
-    // same per-lane arithmetic and expression order as the AutoVec lane loops
+    // ---- with xsimd: the lane core of pushLanes_ on explicit xsimd batches ----
+    // same per-lane arithmetic and expression order as the compiler-vectorised lane loops
 
     // half-step advance of the lanes (advanceBlock_), registers in and out
     [[gnu::always_inline]] static bool advanceXs_(std::array<double, dim> const& halfDtOverDl,
@@ -1202,8 +1109,8 @@ private:
 
     /** one component interpolated on the lanes (gatherBlock_): the stencil rows along the last
      * (contiguous) index loaded as one row of doubles per lane and transposed
-     * (hyb::xs::loadRows), the fma chain as GCC contracts gatherBlock_ (bitwise with the AutoVec
-     * backend). Row loads are faster than indexed loads (vgatherdpd) at all orders.
+     * (hyb::xs::loadRows), the fma chain as GCC contracts gatherBlock_ (bitwise with the lane
+     * loops). Row loads are faster than indexed loads (vgatherdpd) at all orders.
      */
     template<std::array<std::size_t, dim> nbrNodes>
     [[gnu::always_inline]] static hyb::xs::bd gatherXs_(BlockField const& f,
@@ -1288,7 +1195,7 @@ private:
         bd const ry = coef1 * EB[4];
         bd const rz = coef1 * EB[5];
 
-        // the contractions GCC forms in the AutoVec lane loop, made explicit (bitwise with that
+        // the contractions GCC forms in the lane loops, made explicit (bitwise with that
         // backend): every r_i r_j product fused into its sum, rotation rows as
         // fma(m_z, v_z, fma(m_x, v_x, m_y * v_y))
         using xsimd::fma;
@@ -2105,28 +2012,21 @@ private:
 
     /** the particles [begin, end) pushed by blocks of blockSize into block, after(idx, n, ok)
      * called for each block in ascending idx (ok: pushBlock_'s return).
-     * By rows on a sorted ParticleArray (CSR valid, whole array) with the cell kernels on, with
-     * runs = true (cell deposit of the predictor), or on a bag layout (holes between the rows):
-     * blocks per row, the last block of a row partial, then blocks over the unsorted appends.
-     * Row blocks take pushBlockCell_ with the cell kernels, else pushBlock_.
+     * By rows on a whole sorted ParticleArray (CSR valid) if it has a bag layout (holes between the
+     * rows) or with xsimd: blocks per row, the last block of a row partial, then blocks over the
+     * unsorted appends. Row blocks take pushBlockCell_ with xsimd, else pushBlock_.
      */
-    template<typename Interpolator_t, typename Backend, typename Particles, typename After>
+    template<typename Interpolator_t, typename Particles, typename After>
     [[gnu::always_inline]] void pushBlocks_(Particles const& particles, std::size_t const begin,
                                             std::size_t const end, BlockFields const& f,
-                                            double const coef1, PushBlock& block, After&& after,
-                                            bool const runs = false)
+                                            double const coef1, PushBlock& block, After&& after)
     {
         std::size_t idx = begin;
         if constexpr (requires { particles.bagged(); })
         {
-#if PHARE_HYB_XSIMD
-            bool const cellGather = cellKernels_;
-#else
-            bool const cellGather = false;
-#endif
             assert(!particles.bagged()
                    or (begin == 0 and end == hyb::rawSize(particles) and particles.csrValid()));
-            if ((cellGather or runs or particles.bagged()) and begin == 0
+            if ((PHARE_HYB_XSIMD or particles.bagged()) and begin == 0
                 and end == hyb::rawSize(particles) and particles.csrValid())
             {
 #if PHARE_HYB_XSIMD
@@ -2149,17 +2049,12 @@ private:
                     {
                         auto const n = std::min(blockSize, e - i);
 #if PHARE_HYB_XSIMD
-                        if (cellGather)
-                        {
-                            after(i, n,
-                                  pushBlockCell_<Interpolator_t>(particles, i, n, cell, cache, f,
-                                                                 coef1, block));
-                            continue;
-                        }
+                        after(i, n,
+                              pushBlockCell_<Interpolator_t>(particles, i, n, cell, cache, f, coef1,
+                                                             block));
+#else
+                        after(i, n, pushBlock_<Interpolator_t>(particles, i, n, f, coef1, block));
 #endif
-                        after(
-                            i, n,
-                            pushBlock_<Interpolator_t, Backend>(particles, i, n, f, coef1, block));
                     }
                     for (int d = static_cast<int>(dim) - 1; d >= 0; --d)
                     {
@@ -2174,7 +2069,7 @@ private:
         for (; idx < end; idx += blockSize)
         {
             auto const n = std::min(blockSize, end - idx);
-            after(idx, n, pushBlock_<Interpolator_t, Backend>(particles, idx, n, f, coef1, block));
+            after(idx, n, pushBlock_<Interpolator_t>(particles, idx, n, f, coef1, block));
         }
     }
 
@@ -2190,8 +2085,6 @@ private:
         std::array<int, dim> oldCell, newCell;
     };
     std::vector<CellCrossing> preCrossings_, postCrossings_;
-
-    bool cellKernels_ = false; // see cellKernels()
 };
 
 } // namespace PHARE::core
