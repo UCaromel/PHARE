@@ -700,8 +700,8 @@ public:
 
         Starts startIndex;
         Weights weights;
-        primalIndexAndWeights_(
-            layout.AMRToLocal(Point{part.iCell}), part.delta, startIndex, weights);
+        primalIndexAndWeights_(layout.AMRToLocal(Point{part.iCell}), part.delta, startIndex,
+                               weights);
 
         particleToMesh_(particleDensity, xFlux, yFlux, zFlux, part, startIndex, weights, coef);
     }
@@ -744,8 +744,8 @@ public:
     {
         Starts startIndex;
         Weights weights;
-        primalIndexAndWeights_(
-            layout.AMRToLocal(Point{part.iCell}), part.delta, startIndex, weights);
+        primalIndexAndWeights_(layout.AMRToLocal(Point{part.iCell}), part.delta, startIndex,
+                               weights);
         ParticleToMesh<dimension>::deposit(targets, startIndex, weights, part.weight * coef,
                                            part.v);
     }
@@ -1031,8 +1031,7 @@ public:
 
         this->forEachParticle(particleRange, [&](auto const& particle) {
             auto const* const currPart = &particle;
-            this->primalIndexAndWeights_(
-                layout, currPart->iCell, currPart->delta);
+            this->primalIndexAndWeights_(layout, currPart->iCell, currPart->delta);
 
             this->particleToMesh_(
                 xx, *currPart, [](auto const& part) { return part.v[0] * part.v[0]; }, startIndex_,

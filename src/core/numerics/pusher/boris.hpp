@@ -1644,10 +1644,9 @@ private:
     // the lanes of `lanes` (bits), wherever they are: EB replaced, lane by lane, by the
     // interpolator
     template<typename Interpolator_t>
-    [[gnu::noinline]] static void gatherLanes_(unsigned lanes, BlockFields const& f,
-                                               hyb::xs::bi const (&cell)[dim],
-                                               hyb::xs::bd const (&delta)[dim],
-                                               hyb::xs::bd (&EB)[6])
+    [[gnu::noinline]] static void
+    gatherLanes_(unsigned lanes, BlockFields const& f, hyb::xs::bi const (&cell)[dim],
+                 hyb::xs::bd const (&delta)[dim], hyb::xs::bd (&EB)[6])
     {
         using namespace hyb::xs;
         alignas(64) double out[6][blockSize], x[dim][blockSize];
@@ -1822,10 +1821,9 @@ private:
                     });
         else
         {
-            auto unionGather
-                = [&](bi const(&mid)[dim], bd const(&midDelta)[dim],
-                      bd const(&dW)[dim][nbrPts + 1], bd const(&pW)[dim][nbrPts],
-                      bd(&EB)[6]) __attribute__((always_inline)) -> bool {
+            auto unionGather = [&](bi const(&mid)[dim], bd const(&midDelta)[dim],
+                                   bd const(&dW)[dim][nbrPts + 1], bd const(&pW)[dim][nbrPts],
+                                   bd(&EB)[6]) __attribute__((always_inline)) -> bool {
                 return unionGatherXs_<Interpolator_t, nbrPts>(rowCell, cache, f, mid, midDelta, dW,
                                                               pW, EB);
             };

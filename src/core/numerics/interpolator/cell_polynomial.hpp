@@ -42,10 +42,10 @@ struct CellBasis<1> // 1, d
 template<>
 struct CellBasis<2> // 1, d, d^2, ((d - 1/2)+)^2: the stencil moves by one node at d = 1/2
 {
-    static constexpr int size                      = 4;
-    static constexpr int firstNode                 = -1;
-    static constexpr double nodeToCoef[size][size] = {
-        {.125, .75, .125, 0.}, {-.5, 0., .5, 0.}, {.5, -1., .5, 0.}, {-.5, 1.5, -1.5, .5}};
+    static constexpr int size      = 4;
+    static constexpr int firstNode = -1;
+    static constexpr double nodeToCoef[size][size]
+        = {{.125, .75, .125, 0.}, {-.5, 0., .5, 0.}, {.5, -1., .5, 0.}, {-.5, 1.5, -1.5, .5}};
 
     [[gnu::always_inline]] static void functions(xs::bd const d, xs::bd (&f)[size])
     {
