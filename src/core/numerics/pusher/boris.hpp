@@ -1743,11 +1743,9 @@ private:
         }
     }
 
-    // xsimd: crossings and lanes written back by writeBackLanesAoS_ (register transpose),
-    // where it is faster than the per-lane write-back: GCC in 2D and 3D, clang in 3D
-#if PHARE_HYB_XSIMD and defined(__clang__)
-    static constexpr bool vectorWriteBack = dim == 3;
-#elif PHARE_HYB_XSIMD
+#if PHARE_HYB_XSIMD
+    // crossings and lanes written back by writeBackLanesAoS_ (register transpose), written for the
+    // particles of 2D and 3D
     static constexpr bool vectorWriteBack = dim > 1;
 #endif
 
