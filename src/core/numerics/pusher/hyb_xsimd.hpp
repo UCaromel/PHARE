@@ -30,7 +30,7 @@
 //   ints   : xsimd::batch<int32_t, avx2> (8 x int32, the lane storage type)
 // int <-> double and the field row loads use AVX-512 intrinsics on the batch registers.
 // Only exact operations (abs, compare + select, int <-> double of integral values) replace
-// scalar library calls; no xsimd min/max (they differ from std on ties/NaN).
+// scalar library calls here; no xsimd min/max (they differ from std on ties/NaN).
 
 #include <xsimd/xsimd.hpp>
 #include <immintrin.h>

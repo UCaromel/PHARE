@@ -8,7 +8,7 @@
 // read the same `size` moment nodes, and the weights are combinations of the same `size` functions
 // of the position d in [0, 1): the component is a sum of coefficients, made once per cell, times
 // products of these functions. The six components then have the same form in every direction.
-// Equal to the weighted sums up to rounding.
+// Equal to the weighted sums up to rounding. The cell deposit takes the weights of the same nodes.
 
 #include "core/numerics/pusher/hyb_xsimd.hpp"
 
@@ -25,7 +25,9 @@ namespace PHARE::core::hyb
 
 /** functions of d along one direction, the first one being 1, and the coefficients of the weights
  * on them: function k is multiplied by the sum over n of nodeToCoef[k][n] * node n, node 0 being
- * firstNode cells right of the primal node of the cell */
+ * firstNode cells right of the primal node of the cell.
+ * weights: those of the same nodes, for the deposit (as Weighter, 0 on a node out of the stencil)
+ */
 template<int order>
 struct CellBasis;
 
@@ -37,6 +39,12 @@ struct CellBasis<1> // 1, d
     static constexpr double nodeToCoef[size][size] = {{1., 0.}, {-1., 1.}};
 
     [[gnu::always_inline]] static void functions(xs::bd const d, xs::bd (&f)[size]) { f[1] = d; }
+
+    [[gnu::always_inline]] static void weights(xs::bd const d, xs::bd (&w)[size])
+    {
+        w[0] = xs::bd(1.) - d;
+        w[1] = d;
+    }
 };
 
 template<>
@@ -53,6 +61,18 @@ struct CellBasis<2> // 1, d, d^2, ((d - 1/2)+)^2: the stencil moves by one node 
         f[1]               = d;
         f[2]               = d * d;
         f[3]               = upper * upper;
+    }
+
+    [[gnu::always_inline]] static void weights(xs::bd const d, xs::bd (&w)[size])
+    {
+        using xs::bd;
+        bd const half(.5), zero(0.), minusThree(-3.);
+        bd const lower = xsimd::max(half - d, zero), upper = xsimd::max(d - half, zero);
+        bd const left = bd(1.5) - d, right = half + d;
+        w[0] = half * lower * lower;
+        w[1] = half * xsimd::fma(minusThree * lower, lower, left * left);
+        w[2] = half * xsimd::fma(minusThree * upper, upper, right * right);
+        w[3] = half * upper * upper;
     }
 };
 
@@ -71,6 +91,17 @@ struct CellBasis<3> // 1, d, d^2, d^3
         f[1] = d;
         f[2] = d * d;
         f[3] = f[2] * d;
+    }
+
+    [[gnu::always_inline]] static void weights(xs::bd const d, xs::bd (&w)[size])
+    {
+        using xs::bd;
+        bd const half(.5), sixth(1. / 6.), twoThirds(2. / 3.);
+        bd const e = bd(1.) - d, d2 = d * d, e2 = e * e;
+        w[0] = sixth * e2 * e;
+        w[1] = xsimd::fma(d2, xsimd::fms(half, d, bd(1.)), twoThirds);
+        w[2] = xsimd::fma(e2, xsimd::fms(half, e, bd(1.)), twoThirds);
+        w[3] = sixth * d2 * d;
     }
 };
 

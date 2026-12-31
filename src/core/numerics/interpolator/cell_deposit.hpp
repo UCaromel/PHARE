@@ -16,10 +16,10 @@
 // stencil offset). Otherwise the window is flushed and re-anchored on the block's key cell, clamped
 // so that the block fits. A block wider than the window is deposited lane by lane on the grid.
 //
-// Per lane the products are the scalar deposit's (dN * xw * yw then multiply-add with the last
-// weight); only the summation order differs (lane-private partial sums, then the lane sum).
+// Equal to the per-particle deposit up to rounding (order of the products and of the sums).
 
 #include "core/numerics/interpolator/interpolator.hpp"
+#include "core/numerics/interpolator/cell_polynomial.hpp"
 #include "core/numerics/pusher/particle_lanes.hpp"
 #include "core/numerics/pusher/hyb_xsimd.hpp"
 
@@ -30,7 +30,6 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
-#include <cstring>
 #include <vector>
 
 namespace PHARE::core
@@ -41,11 +40,10 @@ class CellDeposit
 {
     static constexpr std::size_t B = hyb::laneCount;
     static constexpr int nbrPts    = nbrPointsSupport(interpOrder);
-    // primal start = cell - leftShift, leftShift in [minShift, maxShift]
-    static constexpr int maxShift = interpOrder == 1 ? 0 : 1;
-    static constexpr int minShift = interpOrder == 3 ? 1 : 0;
-    // union of the stencils of the particles of one cell, per dim
-    static constexpr int U = nbrPts + maxShift - minShift;
+    using Basis                    = hyb::CellBasis<static_cast<int>(interpOrder)>;
+    // nodes of the stencils of the particles of one cell, per dim, from cell - leftNodes
+    static constexpr int U         = Basis::size;
+    static constexpr int leftNodes = -Basis::firstNode;
     // window: the cell's union and the cells around it, where a particle moves in a push
     static constexpr int margin = 1;
     static constexpr int W      = U + 2 * margin;
@@ -65,6 +63,7 @@ class CellDeposit
     using bd = hyb::xs::bd;
     static_assert(bd::size == B);
     [[gnu::always_inline]] static inline bd ld_(double const* p) { return bd::load_unaligned(p); }
+    [[gnu::always_inline]] static inline bd ld_(bd const inRegister) { return inRegister; }
     [[gnu::always_inline]] static inline void fmaLanes_(double* a, bd const x, bd const y)
     {
         xsimd::fma(x, y, bd::load_unaligned(a)).store_unaligned(a);
@@ -94,7 +93,7 @@ public:
     }
 
     // blocks buffered at a time; a longer row is deposited in several parts
-    static constexpr std::size_t maxRowBlocks = 32;
+    static constexpr std::size_t maxRowBlocks = 16;
 
     /** one block of pushed lanes of a cell row, weight 0 in the lanes not to deposit */
     struct RowBlock
@@ -104,22 +103,75 @@ public:
         double v[3][B];
     };
 
-    /** n blocks of lanes, all in the AMR cell `cell`, into the row accumulator (rowOffset_) */
+    /** n <= maxRowBlocks blocks of lanes, all in the AMR cell `cell`, into the row accumulator
+     * (rowOffset_). The nodes are taken 4 at a time: their 16 sums (density and flux) stay in
+     * registers over all the blocks.
+     */
     void depositRow(std::array<int, dim> const& cell, RowBlock const* const blocks,
                     std::size_t const n)
     {
-        if constexpr (dim == 3 and interpOrder == 1)
+        auto const ol = static_cast<std::size_t>(rowOffset_(cell));
+
+        // per direction, the weights of the U nodes (the particle weight in the first direction)
+        auto nodeWeights
+            = [&](RowBlock const& block, bd(&w)[dim][U]) __attribute__((always_inline)) {
+                  for (std::size_t d = 0; d < dim; ++d)
+                      Basis::weights(ld_(block.delta[d]), w[d]);
+                  for (auto& weight : w[0])
+                      weight = weight * ld_(block.weight);
+              };
+        // kept from one pass to the next, unless there are so few that making them again is faster
+        constexpr bool keepWeights = nbrLines / linesPerPass > 2;
+        alignas(64) double kept[keepWeights ? maxRowBlocks : 1][dim][U][B];
+        if constexpr (keepWeights)
+            for (std::size_t k = 0; k < n; ++k)
+            {
+                bd w[dim][U];
+                nodeWeights(blocks[k], w);
+                for (std::size_t d = 0; d < dim; ++d)
+                    for (std::size_t i = 0; i < U; ++i)
+                        w[d][i].store_aligned(kept[k][d][i]);
+            }
+
+        for (std::size_t first = 0; first < nbrLines; first += linesPerPass)
         {
-            depositRowLinear_(cell, blocks, n);
-            return;
+            bd sum[linesPerPass * U][4];
+            auto at = [&](std::size_t const node, std::size_t const m) {
+                return rowAcc_[m][(first + node / U) * rowL + node % U + ol];
+            };
+#pragma GCC unroll 4
+            for (std::size_t node = 0; node < linesPerPass * U; ++node)
+#pragma GCC unroll 4
+                for (std::size_t m = 0; m < 4; ++m)
+                    sum[node][m] = ld_(at(node, m));
+            for (std::size_t k = 0; k < n; ++k)
+            {
+                bd made[dim][U];
+                if constexpr (!keepWeights)
+                    nodeWeights(blocks[k], made);
+                auto const& w = [&]() -> auto const& {
+                    if constexpr (keepWeights)
+                        return kept[k];
+                    else
+                        return made;
+                }();
+                bd const v[3] = {ld_(blocks[k].v[0]), ld_(blocks[k].v[1]), ld_(blocks[k].v[2])};
+#pragma GCC unroll 4
+                for (std::size_t node = 0; node < linesPerPass * U; ++node)
+                {
+                    bd const nodeWeight = nodeWeight_(w, first + node / U, node % U);
+                    sum[node][0]        = sum[node][0] + nodeWeight;
+#pragma GCC unroll 3
+                    for (std::size_t c = 0; c < 3; ++c)
+                        sum[node][c + 1] = xsimd::fma(v[c], nodeWeight, sum[node][c + 1]);
+                }
+            }
+#pragma GCC unroll 4
+            for (std::size_t node = 0; node < linesPerPass * U; ++node)
+#pragma GCC unroll 4
+                for (std::size_t m = 0; m < 4; ++m)
+                    sum[node][m].store_unaligned(at(node, m));
         }
-        int const ol = rowOffset_(cell);
-        // KB blocks per pass over the accumulator: one load and store per node and moment
-        std::size_t k = 0;
-        for (; k + KB <= n; k += KB)
-            accBlocks_<KB>(blocks + k, ol);
-        for (; k < n; ++k)
-            accBlocks_<1>(blocks + k, ol);
     }
 
     /** lane l of `in` (members as in block()) deposited on the grid, as scalarLanes_ */
@@ -237,7 +289,7 @@ public:
             std::array<int, dim> nb;
             for (std::size_t d = 0; d < dim; ++d)
             {
-                int const kb = key[d] + a2l_[d] - maxShift - margin;
+                int const kb = key[d] + a2l_[d] - leftNodes - margin;
                 nb[d]        = std::clamp(kb, hi[d] - W, lo[d]);
             }
             flush_();
@@ -343,156 +395,22 @@ public:
     }
 
 private:
-    /** depositRow in 3D at order 1: the sums of the 4 nodes of an x plane (16 registers) stay in
-     * registers over the blocks, the node weights are split from the particle weight one direction
-     * after the other */
-    void depositRowLinear_(std::array<int, dim> const& cell, RowBlock const* const blocks,
-                           std::size_t const n)
-        requires(dim == 3 and interpOrder == 1)
-    {
-        auto const ol = static_cast<std::size_t>(rowOffset_(cell));
-        for (std::size_t x = 0; x < 2; ++x)
-        {
-            bd sum[4][4]; // node (y, z), moment
-            auto at = [&](std::size_t const node, std::size_t const m) {
-                return rowAcc_[m][(x * 2 + node / 2) * rowL + node % 2 + ol];
-            };
-            for (std::size_t node = 0; node < 4; ++node)
-                for (std::size_t m = 0; m < 4; ++m)
-                    sum[node][m] = ld_(at(node, m));
-            for (std::size_t k = 0; k < n; ++k)
-            {
-                auto const& b = blocks[k];
-                bd const y = ld_(b.delta[1]), z = ld_(b.delta[2]);
-                bd const weight = ld_(b.weight), upper = weight * ld_(b.delta[0]);
-                bd const wx  = x == 1 ? upper : weight - upper;
-                bd const wy1 = wx * y, wy0 = wx - wy1;
-                bd w[4];
-                w[1]          = wy0 * z;
-                w[0]          = wy0 - w[1];
-                w[3]          = wy1 * z;
-                w[2]          = wy1 - w[3];
-                bd const v[3] = {ld_(b.v[0]), ld_(b.v[1]), ld_(b.v[2])};
-#pragma GCC unroll 4
-                for (std::size_t node = 0; node < 4; ++node)
-                {
-                    sum[node][0] = sum[node][0] + w[node];
-#pragma GCC unroll 3
-                    for (std::size_t c = 0; c < 3; ++c)
-                        sum[node][c + 1] = xsimd::fma(v[c], w[node], sum[node][c + 1]);
-                }
-            }
-            for (std::size_t node = 0; node < 4; ++node)
-                for (std::size_t m = 0; m < 4; ++m)
-                    sum[node][m].store_unaligned(at(node, m));
-        }
-    }
+    // lines of U nodes along the last dim of the stencils of one cell
+    static constexpr std::size_t nbrLines     = dim == 1 ? 1 : dim == 2 ? U : U * U;
+    static constexpr std::size_t linesPerPass = std::min<std::size_t>(4 / U, nbrLines);
 
-    static constexpr std::size_t KB = 2;
-
-    /** weights per union row (ws) and moment weights (dM) of a block */
-    [[gnu::always_inline]] static inline void prep_(RowBlock const& block, double (&ws)[dim][U][B],
-                                                    double (&dM)[4][B])
+    // product over the directions for node i of a line
+    template<typename Weights>
+    [[gnu::always_inline]] static inline bd nodeWeight_(Weights const& w, std::size_t const line,
+                                                        std::size_t const i)
     {
-        for (std::size_t d = 0; d < dim; ++d)
-        {
-            for (std::size_t l = 0; l < B; ++l)
-            {
-                double const dd = block.delta[d][l];
-                int const sh
-                    = Interp::template computeStartLeftShift<QtyCentering, QtyCentering::primal>(
-                        dd);
-                std::array<double, nbrPts> wl;
-                Weighter<interpOrder>{}.computeWeight(
-                    PHARE::core::detail::interpolator_relative_position<QtyCentering::primal>(dd,
-                                                                                              sh),
-                    wl);
-                int const off = maxShift - sh;
-                for (int r = 0; r < U; ++r)
-                {
-                    double v = 0.;
-                    for (int q = 0; q < nbrPts; ++q)
-                        v = r - off == q ? wl[q] : v;
-                    ws[d][r][l] = v;
-                }
-            }
-        }
-        for (std::size_t l = 0; l < B; ++l)
-        {
-            dM[0][l] = block.weight[l];
-            dM[1][l] = block.v[0][l] * block.weight[l];
-            dM[2][l] = block.v[1][l] * block.weight[l];
-            dM[3][l] = block.v[2][l] * block.weight[l];
-        }
-    }
-
-    /** K prepared blocks (same offset ol) into the accumulator: each node and moment loaded
-     * once, K fmas in block order (per lane, the chain of one block at a time), stored once */
-    template<std::size_t K>
-    [[gnu::always_inline]] inline void applyK_(double const (&ws)[K][dim][U][B],
-                                               double const (&dM)[K][4][B], int const ol)
-    {
-        constexpr int Wl = rowL;
-        auto& acc        = rowAcc_;
         if constexpr (dim == 1)
-        {
-            for (int rx = 0; rx < U; ++rx)
-                for (std::size_t m = 0; m < 4; ++m)
-                {
-                    bd a = ld_(acc[m][rx + ol]);
-                    for (std::size_t k = 0; k < K; ++k)
-                        a = xsimd::fma(ld_(dM[k][m]), ld_(ws[k][0][rx]), a);
-                    a.store_unaligned(acc[m][rx + ol]);
-                }
-        }
+            return ld_(w[0][i]);
         else if constexpr (dim == 2)
-        {
-            for (int rx = 0; rx < U; ++rx)
-                for (std::size_t m = 0; m < 4; ++m)
-                {
-                    bd px[K];
-                    for (std::size_t k = 0; k < K; ++k)
-                        px[k] = ld_(dM[k][m]) * ld_(ws[k][0][rx]);
-                    for (int ry = 0; ry < U; ++ry)
-                    {
-                        bd a = ld_(acc[m][rx * Wl + ry + ol]);
-                        for (std::size_t k = 0; k < K; ++k)
-                            a = xsimd::fma(px[k], ld_(ws[k][1][ry]), a);
-                        a.store_unaligned(acc[m][rx * Wl + ry + ol]);
-                    }
-                }
-        }
+            return ld_(w[0][line]) * ld_(w[1][i]);
         else
-        {
-            for (int rx = 0; rx < U; ++rx)
-                for (int ry = 0; ry < U; ++ry)
-                    for (std::size_t m = 0; m < 4; ++m)
-                    {
-                        bd pxy[K];
-                        for (std::size_t k = 0; k < K; ++k)
-                            pxy[k] = ld_(dM[k][m]) * ld_(ws[k][0][rx]) * ld_(ws[k][1][ry]);
-                        for (int rz = 0; rz < U; ++rz)
-                        {
-                            bd a = ld_(acc[m][(rx * U + ry) * Wl + rz + ol]);
-                            for (std::size_t k = 0; k < K; ++k)
-                                a = xsimd::fma(pxy[k], ld_(ws[k][2][rz]), a);
-                            a.store_unaligned(acc[m][(rx * U + ry) * Wl + rz + ol]);
-                        }
-                    }
-        }
+            return ld_(w[0][line / U]) * ld_(w[1][line % U]) * ld_(w[2][i]);
     }
-
-    template<std::size_t K>
-    [[gnu::always_inline]] inline void accBlocks_(RowBlock const* const blocks, int const ol)
-    {
-        alignas(64) double ws[K][dim][U][B];
-        alignas(64) double dM[K][4][B];
-        for (std::size_t k = 0; k < K; ++k)
-            prep_(blocks[k], ws[k], dM[k]);
-        applyK_<K>(ws, dM, ol);
-    }
-
-    static constexpr std::size_t NN_ = dim == 1 ? U : dim == 2 ? U * U : U * U * U;
 
     void flushRow_()
     {
@@ -501,7 +419,7 @@ private:
         rowActive_ = false;
         std::array<std::size_t, dim> lo;
         for (std::size_t d = 0; d < dim; ++d)
-            lo[d] = static_cast<std::size_t>(rowCell_[d] + a2l_[d] - maxShift);
+            lo[d] = static_cast<std::size_t>(rowCell_[d] + a2l_[d] - leftNodes);
         double* const fields[4] = {nd_, fx_, fy_, fz_};
         auto const nl           = static_cast<std::size_t>(rowHi_ + U); // touched nodes, last dim
         auto addLine            = [&](std::size_t const node, std::size_t const gi) {
@@ -687,7 +605,7 @@ private:
     // used. A longer span means fewer flushes per row.
     static constexpr int rowSpan            = 16;
     static constexpr std::size_t rowL       = U + rowSpan - 1;
-    static constexpr std::size_t rowNN      = NN_ / U * rowL;
+    static constexpr std::size_t rowNN      = nbrLines * rowL;
     alignas(64) double rowAcc_[4][rowNN][B] = {};
     std::array<int, dim> rowCell_{};
     int rowHi_      = 0;
